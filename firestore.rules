@@ -1,0 +1,857 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'Thafr35@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(data) {
+      return isSignedIn() && data.ownerId == request.auth.uid;
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptSoftDelete(data) {
+      return (!('isDeleted' in data) || data.isDeleted is bool)
+        && isOptStr(data, 'deletedAt', 40);
+    }
+
+    function isValidCurrency(c) {
+      return c in ['YER', 'SAR', 'USD'];
+    }
+
+    function isValidWarehouse(w) {
+      return w in ['main', 'mohsen', 'maintenance_parts', 'showroom'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+
+    function isValidCreditLimitsMap(data) {
+      return !('creditLimits' in data) || (
+        data.creditLimits is map
+        && data.creditLimits.keys().hasOnly(['YER', 'SAR', 'USD'])
+        && (!('YER' in data.creditLimits) || (data.creditLimits.YER is number && data.creditLimits.YER >= 0))
+        && (!('SAR' in data.creditLimits) || (data.creditLimits.SAR is number && data.creditLimits.SAR >= 0))
+        && (!('USD' in data.creditLimits) || (data.creditLimits.USD is number && data.creditLimits.USD >= 0))
+      );
+    }
+
+    function isValidAccount(data) {
+      return data.keys().hasAll(['ownerId', 'code', 'name', 'type', 'isGroup', 'currency', 'balance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'code', 'name', 'parentCode', 'type', 'isGroup', 'currency', 'balance', 'openingBalances', 'creditLimits', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.code, 1, 32) && data.code.matches('^[0-9A-Za-z\\-]+$')
+        && isValidStr(data.name, 1, 120)
+        && isOptStr(data, 'parentCode', 32)
+        && data.type in ['asset', 'liability', 'equity', 'revenue', 'expense']
+        && data.isGroup is bool
+        && isValidCurrency(data.currency)
+        && data.balance is number
+        && (!('openingBalances' in data) || (
+          data.openingBalances is map
+          && data.openingBalances.keys().hasOnly(['YER', 'SAR', 'USD'])
+          && (!('YER' in data.openingBalances) || data.openingBalances.YER is number)
+          && (!('SAR' in data.openingBalances) || data.openingBalances.SAR is number)
+          && (!('USD' in data.openingBalances) || data.openingBalances.USD is number)
+        ))
+        && isValidCreditLimitsMap(data)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidParty(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'partyType', 'priceTier', 'creditLimit', 'loyaltyPoints', 'balance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'partyType', 'category', 'phone', 'email', 'address', 'accountCode', 'priceTier', 'creditLimit', 'creditLimits', 'loyaltyPoints', 'balance', 'openingBalances', 'notes', 'debtReminderEnabled', 'debtReminderFrequency', 'debtReminderChannel', 'debtNotifyStaff', 'nextReminderDate', 'lastReminderSentAt', 'debtReminderNote', 'smsReminderEnabled', 'smsReminderFrequency', 'smsReminderSimSlot', 'nextSmsReminderDate', 'lastSmsSentAt', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.name, 1, 120)
+        && data.partyType in ['customer', 'supplier', 'both']
+        && isOptStr(data, 'category', 80)
+        && isOptStr(data, 'phone', 40)
+        && isOptStr(data, 'email', 120)
+        && isOptStr(data, 'address', 200)
+        && isOptStr(data, 'accountCode', 32)
+        && data.priceTier in ['retail', 'semi_wholesale', 'wholesale']
+        && data.creditLimit is number && data.creditLimit >= 0
+        && isValidCreditLimitsMap(data)
+        && data.loyaltyPoints is number && data.loyaltyPoints >= 0
+        && data.balance is number
+        && (!('openingBalances' in data) || (
+          data.openingBalances is map
+          && data.openingBalances.keys().hasOnly(['YER', 'SAR', 'USD'])
+          && (!('YER' in data.openingBalances) || data.openingBalances.YER is number)
+          && (!('SAR' in data.openingBalances) || data.openingBalances.SAR is number)
+          && (!('USD' in data.openingBalances) || data.openingBalances.USD is number)
+        ))
+        && isOptStr(data, 'notes', 500)
+        && (!('debtReminderEnabled' in data) || data.debtReminderEnabled is bool)
+        && (!('debtReminderFrequency' in data) || data.debtReminderFrequency in ['none', 'daily', 'every_2_days', 'weekly', 'monthly'])
+        && (!('debtReminderChannel' in data) || data.debtReminderChannel in ['whatsapp', 'sms', 'both'])
+        && (!('debtNotifyStaff' in data) || data.debtNotifyStaff is bool)
+        && isOptStr(data, 'nextReminderDate', 32)
+        && isOptStr(data, 'lastReminderSentAt', 40)
+        && isOptStr(data, 'debtReminderNote', 300)
+        && (!('smsReminderEnabled' in data) || data.smsReminderEnabled is bool)
+        && (!('smsReminderFrequency' in data) || data.smsReminderFrequency in ['none', 'daily', 'every_2_days', 'weekly', 'monthly'])
+        && (!('smsReminderSimSlot' in data) || data.smsReminderSimSlot in ['default', 'sim1', 'sim2'])
+        && isOptStr(data, 'nextSmsReminderDate', 32)
+        && isOptStr(data, 'lastSmsSentAt', 40)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['ownerId', 'sku', 'name', 'category', 'warehouse', 'requiresImei', 'costPrice', 'retailPrice', 'stockQty', 'minStock', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'sku', 'barcode', 'name', 'category', 'brand', 'warehouse', 'unit', 'supplierId', 'supplierName', 'requiresImei', 'costPrice', 'retailPrice', 'semiWholesalePrice', 'wholesalePrice', 'stockQty', 'minStock', 'warrantyMonths', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.sku, 1, 64)
+        && isOptStr(data, 'barcode', 64)
+        && isValidStr(data.name, 1, 160)
+        && data.category in ['smartphone', 'electronics', 'spare_part', 'accessory']
+        && isOptStr(data, 'brand', 80)
+        && isValidWarehouse(data.warehouse)
+        && isOptStr(data, 'unit', 32)
+        && isOptStr(data, 'supplierId', 128)
+        && isOptStr(data, 'supplierName', 120)
+        && data.requiresImei is bool
+        && data.costPrice is number && data.costPrice >= 0
+        && data.retailPrice is number && data.retailPrice >= 0
+        && (!('semiWholesalePrice' in data) || (data.semiWholesalePrice is number && data.semiWholesalePrice >= 0))
+        && (!('wholesalePrice' in data) || (data.wholesalePrice is number && data.wholesalePrice >= 0))
+        && data.stockQty is number
+        && data.minStock is number && data.minStock >= 0
+        && (!('warrantyMonths' in data) || (data.warrantyMonths is number && data.warrantyMonths >= 0))
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidImeiRecord(data) {
+      return data.keys().hasAll(['ownerId', 'imei', 'productId', 'productName', 'status', 'purchasePrice', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'imei', 'imei2', 'productId', 'productName', 'brand', 'color', 'storage', 'status', 'supplierName', 'purchaseInvoiceNo', 'purchaseDate', 'purchasePrice', 'customerName', 'saleInvoiceNo', 'saleDate', 'salePrice', 'warrantyExpiry', 'notes', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.imei, 4, 40)
+        && isOptStr(data, 'imei2', 40)
+        && isValidStr(data.productId, 1, 128)
+        && isValidStr(data.productName, 1, 160)
+        && isOptStr(data, 'brand', 80)
+        && isOptStr(data, 'color', 40)
+        && isOptStr(data, 'storage', 40)
+        && data.status in ['in_stock', 'sold', 'in_repair', 'returned', 'defective']
+        && isOptStr(data, 'supplierName', 120)
+        && isOptStr(data, 'purchaseInvoiceNo', 40)
+        && isOptStr(data, 'purchaseDate', 32)
+        && data.purchasePrice is number && data.purchasePrice >= 0
+        && isOptStr(data, 'customerName', 120)
+        && isOptStr(data, 'saleInvoiceNo', 40)
+        && isOptStr(data, 'saleDate', 32)
+        && (!('salePrice' in data) || (data.salePrice is number && data.salePrice >= 0))
+        && isOptStr(data, 'warrantyExpiry', 32)
+        && isOptStr(data, 'notes', 400)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCashbox(c) {
+      return c in ['main', 'jeeb', 'jawali', 'jawali_customer', 'onecash', 'flousak', 'abuomar', 'kuraimi', 'maintenance', 'bank'];
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['ownerId', 'invoiceNo', 'invoiceType', 'paymentMethod', 'partyName', 'warehouse', 'currency', 'items', 'total', 'paidAmount', 'remainingAmount', 'status', 'date', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'invoiceNo', 'invoiceType', 'paymentMethod', 'partyId', 'partyName', 'partyPhone', 'partyEmail', 'warehouse', 'cashbox', 'currency', 'exchangeRate', 'exchangeRateAtTime', 'items', 'subtotal', 'discount', 'taxRate', 'tax', 'total', 'paidAmount', 'remainingAmount', 'templateStyle', 'emailSentAt', 'whatsappSentAt', 'status', 'sourcePlatform', 'originalNo', 'renumberedAt', 'lastEditedByDeviceId', 'recordedBy', 'notes', 'date', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.invoiceNo, 1, 40)
+        && data.invoiceType in ['sale', 'purchase', 'sale_return', 'purchase_return']
+        && data.paymentMethod in ['cash', 'card', 'credit', 'installment']
+        && isOptStr(data, 'partyId', 128)
+        && isValidStr(data.partyName, 1, 120)
+        && isOptStr(data, 'partyPhone', 40)
+        && isOptStr(data, 'partyEmail', 120)
+        && isValidWarehouse(data.warehouse)
+        && (!('cashbox' in data) || isValidCashbox(data.cashbox))
+        && isValidCurrency(data.currency)
+        && (!('exchangeRate' in data) || (data.exchangeRate is number && data.exchangeRate > 0))
+        && (!('exchangeRateAtTime' in data) || (data.exchangeRateAtTime is number && data.exchangeRateAtTime > 0))
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 150 && data.items[0] is map
+        && (!('subtotal' in data) || (data.subtotal is number && data.subtotal >= 0))
+        && (!('discount' in data) || (data.discount is number && data.discount >= 0))
+        && (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0))
+        && (!('tax' in data) || (data.tax is number && data.tax >= 0))
+        && data.total is number && data.total >= 0
+        && data.paidAmount is number && data.paidAmount >= 0
+        && data.remainingAmount is number && data.remainingAmount >= 0
+        && (!('templateStyle' in data) || data.templateStyle in ['crystal', 'classic', 'modern', 'thermal'])
+        && isOptStr(data, 'emailSentAt', 40)
+        && isOptStr(data, 'whatsappSentAt', 40)
+        && data.status in ['posted', 'draft', 'cancelled']
+        && (!('sourcePlatform' in data) || data.sourcePlatform in ['web', 'apk', 'exe'])
+        && isOptStr(data, 'originalNo', 40)
+        && isOptStr(data, 'renumberedAt', 40)
+        && isOptStr(data, 'lastEditedByDeviceId', 80)
+        && isOptStr(data, 'recordedBy', 80)
+        && isOptStr(data, 'notes', 500)
+        && isValidStr(data.date, 1, 32)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRepairCard(data) {
+      return data.keys().hasAll(['ownerId', 'ticketNo', 'cardType', 'customerName', 'deviceModel', 'reportedFault', 'status', 'totalCost', 'advancePaid', 'remainingAmount', 'warrantyDays', 'partsUsed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ticketNo', 'cardType', 'customerId', 'customerName', 'customerPhone', 'deviceBrand', 'deviceModel', 'imei', 'passcode', 'accessoriesReceived', 'reportedFault', 'technicalDiagnosis', 'technicianName', 'status', 'estimatedCost', 'partsCost', 'laborCost', 'totalCost', 'advancePaid', 'remainingAmount', 'currency', 'exchangeRate', 'warrantyDays', 'partsUsed', 'expectedDeliveryDate', 'deliveredAt', 'parentTicketNo', 'smsNotified', 'recordedBy', 'notes', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.ticketNo, 1, 40)
+        && data.cardType in ['device', 'part', 'warranty_return']
+        && isOptStr(data, 'customerId', 128)
+        && isValidStr(data.customerName, 1, 120)
+        && isOptStr(data, 'customerPhone', 40)
+        && isOptStr(data, 'deviceBrand', 80)
+        && isValidStr(data.deviceModel, 1, 120)
+        && isOptStr(data, 'imei', 40)
+        && isOptStr(data, 'passcode', 40)
+        && isOptStr(data, 'accessoriesReceived', 200)
+        && isValidStr(data.reportedFault, 1, 500)
+        && isOptStr(data, 'technicalDiagnosis', 500)
+        && isOptStr(data, 'technicianName', 80)
+        && data.status in ['received', 'diagnosing', 'waiting_parts', 'in_progress', 'ready', 'delivered', 'unrepairable']
+        && (!('estimatedCost' in data) || (data.estimatedCost is number && data.estimatedCost >= 0))
+        && (!('partsCost' in data) || (data.partsCost is number && data.partsCost >= 0))
+        && (!('laborCost' in data) || (data.laborCost is number && data.laborCost >= 0))
+        && data.totalCost is number && data.totalCost >= 0
+        && data.advancePaid is number && data.advancePaid >= 0
+        && data.remainingAmount is number && data.remainingAmount >= 0
+        && (!('currency' in data) || isValidCurrency(data.currency))
+        && (!('exchangeRate' in data) || (data.exchangeRate is number && data.exchangeRate > 0 && data.exchangeRate <= 100000))
+        && data.warrantyDays is number && data.warrantyDays >= 0
+        && data.partsUsed is list && data.partsUsed.size() <= 20 && (data.partsUsed.size() == 0 || data.partsUsed[0] is map)
+        && isOptStr(data, 'expectedDeliveryDate', 32)
+        && isOptStr(data, 'deliveredAt', 32)
+        && isOptStr(data, 'parentTicketNo', 40)
+        && (!('smsNotified' in data) || data.smsNotified is bool)
+        && isOptStr(data, 'recordedBy', 80)
+        && isOptStr(data, 'notes', 500)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInstallment(data) {
+      return data.keys().hasAll(['ownerId', 'contractNo', 'customerName', 'deviceName', 'totalPrice', 'downPayment', 'financedAmount', 'monthsCount', 'monthlyAmount', 'paidTotal', 'remainingTotal', 'status', 'schedule', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'contractNo', 'invoiceNo', 'customerId', 'customerName', 'customerPhone', 'guarantorName', 'guarantorPhone', 'deviceName', 'imei', 'totalPrice', 'downPayment', 'financedAmount', 'monthsCount', 'monthlyAmount', 'paidTotal', 'remainingTotal', 'nextDueDate', 'status', 'schedule', 'recordedBy', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.contractNo, 1, 40)
+        && isOptStr(data, 'invoiceNo', 40)
+        && isOptStr(data, 'customerId', 128)
+        && isValidStr(data.customerName, 1, 120)
+        && isOptStr(data, 'customerPhone', 40)
+        && isOptStr(data, 'guarantorName', 120)
+        && isOptStr(data, 'guarantorPhone', 40)
+        && isValidStr(data.deviceName, 1, 160)
+        && isOptStr(data, 'imei', 40)
+        && data.totalPrice is number && data.totalPrice >= 0
+        && data.downPayment is number && data.downPayment >= 0
+        && data.financedAmount is number && data.financedAmount >= 0
+        && data.monthsCount is number && data.monthsCount >= 1 && data.monthsCount <= 48
+        && data.monthlyAmount is number && data.monthlyAmount >= 0
+        && data.paidTotal is number && data.paidTotal >= 0
+        && data.remainingTotal is number && data.remainingTotal >= 0
+        && isOptStr(data, 'nextDueDate', 32)
+        && data.status in ['active', 'completed', 'overdue']
+        && data.schedule is list && data.schedule.size() >= 1 && data.schedule.size() <= 48 && data.schedule[0] is map
+        && isOptStr(data, 'recordedBy', 80)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoucher(data) {
+      return data.keys().hasAll(['ownerId', 'voucherNo', 'voucherType', 'sourceModule', 'date', 'currency', 'totalAmount', 'description', 'cashbox', 'lines', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'voucherNo', 'voucherType', 'sourceModule', 'sourceRef', 'date', 'currency', 'exchangeRateAtTime', 'totalAmount', 'nativeAmount', 'description', 'cashbox', 'partyId', 'partyName', 'partyPhone', 'whatsappSentAt', 'lines', 'status', 'sourcePlatform', 'originalNo', 'renumberedAt', 'recordedBy', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.voucherNo, 1, 40)
+        && data.voucherType in ['receipt', 'payment', 'journal', 'opening']
+        && data.sourceModule in ['manual', 'invoice', 'repair', 'installment']
+        && isOptStr(data, 'sourceRef', 64)
+        && isValidStr(data.date, 1, 32)
+        && isValidCurrency(data.currency)
+        && (!('exchangeRateAtTime' in data) || (data.exchangeRateAtTime is number && data.exchangeRateAtTime > 0))
+        && data.totalAmount is number && data.totalAmount >= 0
+        && (!('nativeAmount' in data) || (data.nativeAmount is number && data.nativeAmount >= 0))
+        && isValidStr(data.description, 1, 400)
+        && isValidCashbox(data.cashbox)
+        && isOptStr(data, 'partyId', 128)
+        && isOptStr(data, 'partyName', 120)
+        && isOptStr(data, 'partyPhone', 40)
+        && isOptStr(data, 'whatsappSentAt', 40)
+        && data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 200 && data.lines[0] is map
+        && data.status in ['posted', 'reversed']
+        && (!('sourcePlatform' in data) || data.sourcePlatform in ['web', 'apk', 'exe'])
+        && isOptStr(data, 'originalNo', 40)
+        && isOptStr(data, 'renumberedAt', 40)
+        && isOptStr(data, 'recordedBy', 80)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['ownerId', 'companyName', 'baseCurrency', 'taxRate', 'invoiceTemplate', 'technicians', 'separateMaintenanceCashbox', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'companyName', 'companyLogo', 'companyPhone', 'companyEmail', 'companyAddress', 'taxNumber', 'baseCurrency', 'exchangeRates', 'exchangeRatesUpdatedAt', 'exchangeRateHistory', 'taxRate', 'warrantyTerms', 'invoiceTemplate', 'invoiceHeaderNote', 'invoiceFooterNote', 'invoiceAccentColor', 'showTaxOnInvoice', 'showImeiOnInvoice', 'technicians', 'separateMaintenanceCashbox', 'whatsappAutoSendInvoices', 'whatsappAutoSendVouchers', 'whatsappAutoSendRepairReady', 'whatsappCountryCode', 'whatsappFallbackPhone', 'whatsappInvoiceTemplate', 'whatsappVoucherTemplate', 'whatsappDebtReminderTemplate', 'managerReminderPhone', 'staffReminderPhones', 'apkDownloadUrl', 'exeDownloadUrl', 'appVersion', 'appUpdates', 'autoSyncEnabled', 'autoSyncApk', 'autoSyncExe', 'autoSyncOfflineCache', 'autoSyncIntervalSec', 'lastCloudSyncAt', 'syncedDevices', 'customerCategories', 'supplierCategories', 'autoDailyBackupEnabled', 'autoDailyBackupRetentionDays', 'lastDailyBackupDate', 'lastDailyBackupAt', 'staffLoginEnabled', 'staffAccounts', 'pinnedDateEnabled', 'pinnedDate', 'dailyAutoExpenses', 'shareholders', 'whatsappGroupBot', 'autoSchedule', 'autoBackupToWhatsAppGroup', 'backupWhatsAppGroupJid', 'lastWhatsAppGroupBackupDate', 'lastBackupIntegrityStatus', 'lastBackupChecksumSha256', 'supervisorAlertsEnabled', 'supervisorAlertMaxDiscountPct', 'supervisorAlertOnDelete', 'supervisorAlertOnBelowCost', 'supervisorAlertOnOpeningBalance', 'supervisorAlertToGroup', 'autoMirrorOperationsToGroup', 'lastSelfAuditAt', 'lastSelfAuditDate', 'lastBackupRestoreAt', 'lastBackupRestoreBy', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.companyName, 1, 120)
+        && isOptStr(data, 'companyLogo', 150000)
+        && isOptStr(data, 'companyPhone', 40)
+        && isOptStr(data, 'companyEmail', 120)
+        && isOptStr(data, 'companyAddress', 200)
+        && isOptStr(data, 'taxNumber', 60)
+        && isValidCurrency(data.baseCurrency)
+        && (!('exchangeRates' in data) || (data.exchangeRates is map && data.exchangeRates.keys().hasOnly(['YER', 'SAR', 'USD'])))
+        && isOptStr(data, 'exchangeRatesUpdatedAt', 32)
+        && (!('exchangeRateHistory' in data) || (data.exchangeRateHistory is list && data.exchangeRateHistory.size() <= 60 && (data.exchangeRateHistory.size() == 0 || data.exchangeRateHistory[0] is map)))
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
+        && isOptStr(data, 'warrantyTerms', 600)
+        && data.invoiceTemplate in ['crystal', 'classic', 'modern', 'thermal']
+        && isOptStr(data, 'invoiceHeaderNote', 300)
+        && isOptStr(data, 'invoiceFooterNote', 300)
+        && isOptStr(data, 'invoiceAccentColor', 20)
+        && (!('showTaxOnInvoice' in data) || data.showTaxOnInvoice is bool)
+        && (!('showImeiOnInvoice' in data) || data.showImeiOnInvoice is bool)
+        && data.technicians is list && data.technicians.size() <= 20 && (data.technicians.size() == 0 || data.technicians[0] is string)
+        && data.separateMaintenanceCashbox is bool
+        && (!('whatsappAutoSendInvoices' in data) || data.whatsappAutoSendInvoices is bool)
+        && (!('whatsappAutoSendVouchers' in data) || data.whatsappAutoSendVouchers is bool)
+        && (!('whatsappAutoSendRepairReady' in data) || data.whatsappAutoSendRepairReady is bool)
+        && isOptStr(data, 'whatsappCountryCode', 10)
+        && isOptStr(data, 'whatsappFallbackPhone', 40)
+        && isOptStr(data, 'whatsappInvoiceTemplate', 1500)
+        && isOptStr(data, 'whatsappVoucherTemplate', 1500)
+        && isOptStr(data, 'whatsappDebtReminderTemplate', 1500)
+        && isOptStr(data, 'managerReminderPhone', 40)
+        && (!('staffReminderPhones' in data) || (data.staffReminderPhones is list && data.staffReminderPhones.size() <= 10 && (data.staffReminderPhones.size() == 0 || data.staffReminderPhones[0] is string)))
+        && isOptStr(data, 'apkDownloadUrl', 500)
+        && isOptStr(data, 'exeDownloadUrl', 500)
+        && isOptStr(data, 'appVersion', 32)
+        && (!('appUpdates' in data) || (data.appUpdates is list && data.appUpdates.size() <= 30 && (data.appUpdates.size() == 0 || data.appUpdates[0] is map)))
+        && (!('autoSyncEnabled' in data) || data.autoSyncEnabled is bool)
+        && (!('autoSyncApk' in data) || data.autoSyncApk is bool)
+        && (!('autoSyncExe' in data) || data.autoSyncExe is bool)
+        && (!('autoSyncOfflineCache' in data) || data.autoSyncOfflineCache is bool)
+        && (!('autoSyncIntervalSec' in data) || (data.autoSyncIntervalSec is number && data.autoSyncIntervalSec >= 0 && data.autoSyncIntervalSec <= 3600))
+        && isOptStr(data, 'lastCloudSyncAt', 40)
+        && (!('syncedDevices' in data) || (data.syncedDevices is list && data.syncedDevices.size() <= 15 && (data.syncedDevices.size() == 0 || data.syncedDevices[0] is map)))
+        && (!('customerCategories' in data) || (data.customerCategories is list && data.customerCategories.size() <= 30 && (data.customerCategories.size() == 0 || data.customerCategories[0] is string)))
+        && (!('supplierCategories' in data) || (data.supplierCategories is list && data.supplierCategories.size() <= 30 && (data.supplierCategories.size() == 0 || data.supplierCategories[0] is string)))
+        && (!('autoDailyBackupEnabled' in data) || data.autoDailyBackupEnabled is bool)
+        && (!('autoDailyBackupRetentionDays' in data) || (data.autoDailyBackupRetentionDays is number && data.autoDailyBackupRetentionDays >= 7 && data.autoDailyBackupRetentionDays <= 90))
+        && isOptStr(data, 'lastDailyBackupDate', 32)
+        && isOptStr(data, 'lastDailyBackupAt', 40)
+        && (!('staffLoginEnabled' in data) || data.staffLoginEnabled is bool)
+        && (!('staffAccounts' in data) || (data.staffAccounts is list && data.staffAccounts.size() <= 30 && (data.staffAccounts.size() == 0 || data.staffAccounts[0] is map)))
+        && (!('pinnedDateEnabled' in data) || data.pinnedDateEnabled is bool)
+        && isOptStr(data, 'pinnedDate', 32)
+        && (!('dailyAutoExpenses' in data) || (data.dailyAutoExpenses is list && data.dailyAutoExpenses.size() <= 40 && (data.dailyAutoExpenses.size() == 0 || data.dailyAutoExpenses[0] is map)))
+        && (!('shareholders' in data) || (data.shareholders is list && data.shareholders.size() <= 60 && (data.shareholders.size() == 0 || data.shareholders[0] is map)))
+        && (!('whatsappGroupBot' in data) || data.whatsappGroupBot is map)
+        && (!('autoSchedule' in data) || (
+          data.autoSchedule is map
+          && data.autoSchedule.keys().hasAll([
+            'whatsappEnabled', 'whatsappSendTime', 'whatsappChannel', 'whatsappDelaySec',
+            'omarEnabled', 'omarSendTime', 'omarRecipientPhone', 'omarIncludeZeroBalance',
+            'dailyReportEnabled', 'dailyReportScheduleTime', 'dailyReportTargetPhone', 'dailyReportAutoDownload'
+          ])
+          && data.autoSchedule.keys().hasOnly([
+            'whatsappEnabled', 'whatsappSendTime', 'whatsappChannel', 'whatsappDelaySec',
+            'omarEnabled', 'omarSendTime', 'omarRecipientPhone', 'omarIncludeZeroBalance',
+            'dailyReportEnabled', 'dailyReportScheduleTime', 'dailyReportTargetPhone', 'dailyReportAutoDownload',
+            'smsEnabled', 'smsSendTime', 'smsSimSlot', 'smsDelaySec', 'smsTargetMode',
+            'smsMessageTemplate', 'autoTextStateJson', 'updatedAtMs'
+          ])
+          && data.autoSchedule.whatsappEnabled is bool
+          && data.autoSchedule.whatsappSendTime is string && data.autoSchedule.whatsappSendTime.size() <= 10
+          && data.autoSchedule.whatsappChannel in ['whatsapp', 'whatsapp_business']
+          && data.autoSchedule.whatsappDelaySec is number && data.autoSchedule.whatsappDelaySec >= 1 && data.autoSchedule.whatsappDelaySec <= 120
+          && data.autoSchedule.omarEnabled is bool
+          && data.autoSchedule.omarSendTime is string && data.autoSchedule.omarSendTime.size() <= 10
+          && data.autoSchedule.omarRecipientPhone is string && data.autoSchedule.omarRecipientPhone.size() <= 40
+          && data.autoSchedule.omarIncludeZeroBalance is bool
+          && data.autoSchedule.dailyReportEnabled is bool
+          && data.autoSchedule.dailyReportScheduleTime is string && data.autoSchedule.dailyReportScheduleTime.size() <= 10
+          && data.autoSchedule.dailyReportTargetPhone is string && data.autoSchedule.dailyReportTargetPhone.size() <= 40
+          && data.autoSchedule.dailyReportAutoDownload is bool
+          && (!('smsEnabled' in data.autoSchedule) || data.autoSchedule.smsEnabled is bool)
+          && (!('smsSendTime' in data.autoSchedule) || (data.autoSchedule.smsSendTime is string && data.autoSchedule.smsSendTime.size() <= 10))
+          && (!('smsSimSlot' in data.autoSchedule) || data.autoSchedule.smsSimSlot in ['default', 'sim1', 'sim2'])
+          && (!('smsDelaySec' in data.autoSchedule) || (data.autoSchedule.smsDelaySec is number && data.autoSchedule.smsDelaySec >= 1 && data.autoSchedule.smsDelaySec <= 120))
+          && (!('smsTargetMode' in data.autoSchedule) || data.autoSchedule.smsTargetMode in ['due_scheduled', 'all_debtors'])
+          && (!('smsMessageTemplate' in data.autoSchedule) || (data.autoSchedule.smsMessageTemplate is string && data.autoSchedule.smsMessageTemplate.size() <= 600))
+          && (!('autoTextStateJson' in data.autoSchedule) || (data.autoSchedule.autoTextStateJson is string && data.autoSchedule.autoTextStateJson.size() <= 80000))
+          && (!('updatedAtMs' in data.autoSchedule) || (data.autoSchedule.updatedAtMs is number && data.autoSchedule.updatedAtMs >= 0))
+        ))
+        && (!('autoBackupToWhatsAppGroup' in data) || data.autoBackupToWhatsAppGroup is bool)
+        && isOptStr(data, 'backupWhatsAppGroupJid', 120)
+        && isOptStr(data, 'lastWhatsAppGroupBackupDate', 32)
+        && (!('lastBackupIntegrityStatus' in data) || data.lastBackupIntegrityStatus in ['verified', 'warning', 'missing', 'unknown'])
+        && isOptStr(data, 'lastBackupChecksumSha256', 128)
+        && (!('supervisorAlertsEnabled' in data) || data.supervisorAlertsEnabled is bool)
+        && (!('supervisorAlertMaxDiscountPct' in data) || (data.supervisorAlertMaxDiscountPct is number && data.supervisorAlertMaxDiscountPct >= 0 && data.supervisorAlertMaxDiscountPct <= 100))
+        && (!('supervisorAlertOnDelete' in data) || data.supervisorAlertOnDelete is bool)
+        && (!('supervisorAlertOnBelowCost' in data) || data.supervisorAlertOnBelowCost is bool)
+        && (!('supervisorAlertOnOpeningBalance' in data) || data.supervisorAlertOnOpeningBalance is bool)
+        && (!('supervisorAlertToGroup' in data) || data.supervisorAlertToGroup is bool)
+        && (!('autoMirrorOperationsToGroup' in data) || data.autoMirrorOperationsToGroup is bool)
+        && isOptStr(data, 'lastSelfAuditAt', 40)
+        && isOptStr(data, 'lastSelfAuditDate', 32)
+        && isOptStr(data, 'lastBackupRestoreAt', 40)
+        && isOptStr(data, 'lastBackupRestoreBy', 80)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupManifest(data) {
+      return data.keys().hasAll(['ownerId', 'backupDate', 'backupTime', 'triggerType', 'platform', 'counts', 'sectionKeys', 'totalRecords', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'backupDate', 'backupTime', 'triggerType', 'platform', 'deviceName', 'googleEmail', 'appVersion', 'counts', 'sectionKeys', 'totalRecords', 'status', 'checksumSha256', 'integrityStatus', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.backupDate, 8, 32)
+        && isValidStr(data.backupTime, 4, 32)
+        && data.triggerType in ['auto_daily', 'manual', 'pre_restore']
+        && data.platform in ['web', 'apk', 'exe']
+        && isOptStr(data, 'deviceName', 80)
+        && isOptStr(data, 'googleEmail', 120)
+        && isOptStr(data, 'appVersion', 32)
+        && data.counts is map
+        && data.counts.keys().hasOnly(['accounts', 'parties', 'products', 'imeis', 'invoices', 'repairs', 'installments', 'vouchers'])
+        && data.sectionKeys is list && data.sectionKeys.size() >= 1 && data.sectionKeys.size() <= 200 && data.sectionKeys[0] is string
+        && data.totalRecords is number && data.totalRecords >= 0
+        && data.status in ['completed']
+        && isOptStr(data, 'checksumSha256', 128)
+        && (!('integrityStatus' in data) || data.integrityStatus in ['verified', 'warning', 'missing'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupSection(data, parentBackupId) {
+      return data.keys().hasAll(['ownerId', 'backupId', 'collectionName', 'pageIndex', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'backupId', 'collectionName', 'pageIndex', 'records', 'settingsData', 'createdAt'])
+        && data.ownerId == request.auth.uid
+        && isValidId(data.backupId) && data.backupId == parentBackupId
+        && data.collectionName in ['accounts', 'parties', 'products', 'imeis', 'invoices', 'repairs', 'installments', 'vouchers', 'settings']
+        && data.pageIndex is number && data.pageIndex >= 0 && data.pageIndex <= 150
+        && (!('records' in data) || (data.records is list && data.records.size() <= 100 && (data.records.size() == 0 || data.records[0] is map)))
+        && (!('settingsData' in data) || data.settingsData is map)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'action', 'module', 'summary', 'actorName', 'actorRole', 'date', 'time', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'action', 'module', 'docRef', 'summary', 'actorName', 'actorRole', 'date', 'time', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.action in ['create', 'delete', 'edit', 'update', 'shift_close', 'expense', 'stocktake', 'stock_audit', 'stock_transfer', 'inventory_wac_recalculate', 'transfer', 'quotation', 'settings', 'staff']
+        && isValidStr(data.module, 1, 80)
+        && isOptStr(data, 'docRef', 80)
+        && isValidStr(data.summary, 1, 350)
+        && isValidStr(data.actorName, 1, 80)
+        && data.actorRole in ['manager', 'employee']
+        && isValidStr(data.date, 1, 32)
+        && isValidStr(data.time, 1, 16)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShiftClose(data) {
+      return data.keys().hasAll(['ownerId', 'shiftNo', 'date', 'closedBy', 'currency', 'items', 'totalBook', 'totalActual', 'totalVariance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'shiftNo', 'date', 'closedBy', 'currency', 'items', 'totalBook', 'totalActual', 'totalVariance', 'varianceVoucherNo', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.shiftNo, 1, 40)
+        && isValidStr(data.date, 1, 32)
+        && isValidStr(data.closedBy, 1, 80)
+        && isValidCurrency(data.currency)
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 20 && data.items[0] is map
+        && data.totalBook is number
+        && data.totalActual is number
+        && data.totalVariance is number
+        && isOptStr(data, 'varianceVoucherNo', 40)
+        && isOptStr(data, 'notes', 400)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuotation(data) {
+      return data.keys().hasAll(['ownerId', 'quotationNo', 'partyName', 'currency', 'items', 'subtotal', 'discount', 'taxRate', 'tax', 'total', 'validUntil', 'status', 'date', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'quotationNo', 'partyId', 'partyName', 'partyPhone', 'currency', 'exchangeRate', 'items', 'subtotal', 'discount', 'taxRate', 'tax', 'total', 'validUntil', 'status', 'convertedInvoiceNo', 'notes', 'date', 'recordedBy', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.quotationNo, 1, 40)
+        && isOptStr(data, 'partyId', 128)
+        && isValidStr(data.partyName, 1, 120)
+        && isOptStr(data, 'partyPhone', 40)
+        && isValidCurrency(data.currency)
+        && (!('exchangeRate' in data) || (data.exchangeRate is number && data.exchangeRate > 0))
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 150 && data.items[0] is map
+        && data.subtotal is number && data.subtotal >= 0
+        && data.discount is number && data.discount >= 0
+        && data.taxRate is number && data.taxRate >= 0
+        && data.tax is number && data.tax >= 0
+        && data.total is number && data.total >= 0
+        && isValidStr(data.validUntil, 1, 32)
+        && data.status in ['open', 'converted', 'expired', 'cancelled']
+        && isOptStr(data, 'convertedInvoiceNo', 40)
+        && isOptStr(data, 'notes', 500)
+        && isValidStr(data.date, 1, 32)
+        && isOptStr(data, 'recordedBy', 80)
+        && isOptSoftDelete(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWaSession(data) {
+      return data.keys().hasAll(['ownerId', 'bundleGzipB64', 'fileCount', 'revision', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'bundleGzipB64', 'connectedPhone', 'connectedName', 'fileCount', 'revision', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidStr(data.bundleGzipB64, 1, 750000)
+        && isOptStr(data, 'connectedPhone', 40)
+        && isOptStr(data, 'connectedName', 120)
+        && data.fileCount is number && data.fileCount >= 1 && data.fileCount <= 600
+        && data.revision is number && data.revision >= 1 && data.revision <= 100000000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrashItem(data) {
+      return data.keys().hasAll(['ownerId', 'entityType', 'originalId', 'title', 'deletedBy', 'deletedAt', 'expiresAtMs', 'payload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'entityType', 'originalId', 'title', 'subtitle', 'amountSummary', 'deletedBy', 'deletedAt', 'expiresAtMs', 'payload', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.entityType in ['invoice', 'voucher', 'repair', 'product', 'party', 'quotation', 'account', 'installment']
+        && isValidStr(data.originalId, 1, 128)
+        && isValidStr(data.title, 1, 240)
+        && isOptStr(data, 'subtitle', 300)
+        && isOptStr(data, 'amountSummary', 160)
+        && isValidStr(data.deletedBy, 1, 80)
+        && isValidStr(data.deletedAt, 1, 40)
+        && data.expiresAtMs is number && data.expiresAtMs > 0
+        && data.payload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Match Rules
+    // -------------------------------------------------------------------------
+
+    match /accounts/{accountId} {
+      allow get: if isSignedIn() && isValidId(accountId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(accountId) && isValidAccount(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(accountId) && isValidAccount(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'parentCode', 'type', 'isGroup', 'currency', 'balance', 'openingBalances', 'creditLimits', 'isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(accountId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /parties/{partyId} {
+      allow get: if isSignedIn() && isValidId(partyId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(partyId) && isValidParty(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(partyId) && isValidParty(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'partyType', 'category', 'phone', 'email', 'address', 'accountCode', 'priceTier', 'creditLimit', 'creditLimits', 'loyaltyPoints', 'balance', 'openingBalances', 'notes', 'debtReminderEnabled', 'debtReminderFrequency', 'debtReminderChannel', 'debtNotifyStaff', 'nextReminderDate', 'lastReminderSentAt', 'debtReminderNote', 'smsReminderEnabled', 'smsReminderFrequency', 'smsReminderSimSlot', 'nextSmsReminderDate', 'lastSmsSentAt', 'isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(partyId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /products/{productId} {
+      allow get: if isSignedIn() && isValidId(productId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(productId) && isValidProduct(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(productId) && isValidProduct(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'category', 'brand', 'warehouse', 'unit', 'supplierId', 'supplierName', 'requiresImei', 'costPrice', 'retailPrice', 'semiWholesalePrice', 'wholesalePrice', 'stockQty', 'minStock', 'warrantyMonths', 'isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(productId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /imeis/{imeiId} {
+      allow get: if isSignedIn() && isValidId(imeiId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(imeiId) && isValidImeiRecord(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(imeiId) && isValidImeiRecord(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['imei2', 'color', 'storage', 'status', 'customerName', 'purchaseInvoiceNo', 'saleInvoiceNo', 'saleDate', 'salePrice', 'warrantyExpiry', 'notes', 'isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(imeiId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isSignedIn() && isValidId(invoiceId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(invoiceId) && isValidInvoice(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(invoiceId) && isValidInvoice(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status != 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'invoiceNo', 'originalNo', 'renumberedAt', 'lastEditedByDeviceId',
+              'invoiceType', 'paymentMethod', 'partyId', 'partyName', 'partyPhone', 'partyEmail',
+              'warehouse', 'cashbox', 'currency', 'exchangeRate', 'exchangeRateAtTime', 'items', 'subtotal', 'discount',
+              'taxRate', 'tax', 'total', 'paidAmount', 'remainingAmount', 'templateStyle',
+              'emailSentAt', 'whatsappSentAt', 'status', 'sourcePlatform', 'recordedBy', 'notes', 'date', 'isDeleted', 'deletedAt', 'updatedAt'
+            ])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(invoiceId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /repairs/{repairId} {
+      allow get: if isSignedIn() && isValidId(repairId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(repairId) && isValidRepairCard(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(repairId) && isValidRepairCard(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status != 'delivered' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'cardType', 'status', 'customerId', 'customerName', 'customerPhone',
+              'deviceBrand', 'deviceModel', 'imei', 'passcode', 'accessoriesReceived',
+              'reportedFault', 'technicalDiagnosis', 'technicianName', 'partsUsed',
+              'estimatedCost', 'partsCost', 'laborCost', 'totalCost', 'advancePaid',
+              'remainingAmount', 'currency', 'exchangeRate', 'warrantyDays',
+              'expectedDeliveryDate', 'deliveredAt', 'parentTicketNo', 'smsNotified',
+              'recordedBy', 'notes', 'isDeleted', 'deletedAt', 'updatedAt'
+            ])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['smsNotified', 'notes', 'isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(repairId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /installments/{installmentId} {
+      allow get: if isSignedIn() && isValidId(installmentId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(installmentId) && isValidInstallment(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(installmentId) && isValidInstallment(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status != 'completed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['paidTotal', 'remainingTotal', 'nextDueDate', 'status', 'schedule', 'recordedBy', 'isDeleted', 'deletedAt', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(installmentId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /vouchers/{voucherId} {
+      allow get: if isSignedIn() && isValidId(voucherId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(voucherId) && isValidVoucher(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(voucherId) && isValidVoucher(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status != 'reversed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'voucherNo', 'originalNo', 'renumberedAt', 'sourceRef',
+              'date', 'currency', 'exchangeRateAtTime', 'totalAmount', 'nativeAmount', 'description',
+              'cashbox', 'partyId', 'partyName', 'partyPhone', 'whatsappSentAt',
+              'lines', 'status', 'sourcePlatform', 'recordedBy', 'isDeleted', 'deletedAt', 'updatedAt'
+            ])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(voucherId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /settings/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId
+        && isValidSettings(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin())
+        && isValidSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /backups/{backupId} {
+      allow get: if isSignedIn() && isValidId(backupId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(backupId) && isValidBackupManifest(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(backupId) && (isOwner(existing()) || isAdmin());
+
+      match /sections/{sectionId} {
+        allow get: if isSignedIn() && isValidId(backupId) && isValidId(sectionId)
+          && (isOwner(existing()) || isAdmin())
+          && get(/databases/$(database)/documents/backups/$(backupId)).data.ownerId == existing().ownerId;
+        allow list: if isSignedIn() && isValidId(backupId)
+          && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+        allow create: if isVerifiedUser() && isValidId(backupId) && isValidId(sectionId)
+          && isValidBackupSection(incoming(), backupId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/backups/$(backupId))
+          && getAfter(/databases/$(database)/documents/backups/$(backupId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(backupId) && isValidId(sectionId)
+          && (isOwner(existing()) || isAdmin());
+      }
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(logId) && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /shiftCloses/{shiftId} {
+      allow get: if isSignedIn() && isValidId(shiftId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(shiftId) && isValidShiftClose(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /quotations/{quotationId} {
+      allow get: if isSignedIn() && isValidId(quotationId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(quotationId) && isValidQuotation(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(quotationId) && isValidQuotation(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status == 'open' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'convertedInvoiceNo', 'recordedBy', 'isDeleted', 'deletedAt', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(quotationId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /waSessions/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId
+        && isValidWaSession(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin())
+        && isValidWaSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['bundleGzipB64', 'connectedPhone', 'connectedName', 'fileCount', 'revision', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
+    match /trashItems/{trashId} {
+      allow get: if isSignedIn() && isValidId(trashId) && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedUser() && isValidId(trashId) && isValidTrashItem(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(trashId) && isValidTrashItem(incoming())
+        && (isOwner(existing()) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(trashId) && (isOwner(existing()) || isAdmin());
+    }
+
+    match /admins/{adminId} {
+      allow read: if isSignedIn() && request.auth.uid == adminId;
+      allow write: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if isSignedIn() && docId == 'connection';
+      allow write: if false;
+    }
+  }
+}

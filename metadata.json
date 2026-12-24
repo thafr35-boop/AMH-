@@ -1,0 +1,6 @@
+{
+  "name": "AMH للمحاسبة",
+  "description": "نظام AMH المتكامل للمحاسبة والمستودعات وإدارة محلات الإلكترونيات والهواتف الذكية وورش الصيانة وتتبع أرقام IMEI والتقسيط.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

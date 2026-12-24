@@ -1,0 +1,348 @@
+import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from './appPackager';
+import { isLocalhostOrigin } from './firebase';
+
+export interface MobileAuthBridgeSession {
+  sid: string;
+  pollSecret: string;
+  bridgeOrigin: string;
+  chromeFallbackUrl: string;
+  chromeIntentUrl: string;
+  expiresAt: number;
+  clientType?: 'android-apk' | 'windows-exe';
+}
+
+export interface MobileAuthBridgeTokens {
+  idToken: string;
+  accessToken: string;
+  email: string;
+}
+
+const STALE_BRIDGE_HOST_FRAGMENT = 'amh-studio-561263072763.europe-west2.run.app';
+
+function normalizeHttpsOrigin(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!/^https:\/\//i.test(trimmed)) return '';
+  if (trimmed.includes(STALE_BRIDGE_HOST_FRAGMENT)) return '';
+  return trimmed;
+}
+
+export function resolveAuthBridgeOrigin(): string {
+  const defaultOrigin = AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN.replace(/\/+$/, '');
+  if (typeof window === 'undefined') {
+    return defaultOrigin;
+  }
+  const proto = window.location.protocol;
+  if ((proto === 'https:' || proto === 'http:') && !isLocalhostOrigin()) {
+    return window.location.origin.replace(/\/+$/, '');
+  }
+  return defaultOrigin;
+}
+
+/**
+ * When running inside the Windows Desktop Setup EXE (`http://localhost:45731`),
+ * reads `/__amh_config` to discover the live HTTPS `cloudOrigin` patched at download time,
+ * falling back cleanly to `AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN`.
+ */
+export async function resolveDesktopAuthBridgeCandidates(): Promise<string[]> {
+  const fallback = resolveAuthBridgeOrigin();
+  const candidates: string[] = [];
+
+  if (typeof window !== 'undefined' && isLocalhostOrigin()) {
+    try {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 1500);
+      try {
+        const res = await fetch('/__amh_config', {
+          cache: 'no-store',
+          signal: ctrl.signal,
+        });
+        if (res.ok) {
+          const cfg = (await res.json()) as { cloudOrigin?: unknown };
+          const patched = normalizeHttpsOrigin(cfg?.cloudOrigin);
+          if (patched) {
+            candidates.push(patched);
+          }
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    } catch {
+      // Ignore local config read failure; fall back to default live HTTPS origin
+    }
+  }
+
+  if (fallback && !candidates.includes(fallback)) {
+    candidates.push(fallback);
+  }
+  return candidates;
+}
+
+/**
+ * Builds an Android Intent URI that AMH-Accounting.apk's MainActivity.shouldOverrideUrlLoading
+ * natively parses via Intent.parseUri(...) to launch REAL Google Chrome (bypassing Android WebView's
+ * X-Requested-With / 403 disallowed_useragent block on accounts.google.com).
+ */
+export function buildAndroidChromeIntentUrl(httpsUrl: string): string {
+  try {
+    const parsed = new URL(httpsUrl);
+    const hostAndPath = `${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const scheme = parsed.protocol.replace(/:$/, '') || 'https';
+    return `intent://${hostAndPath}#Intent;scheme=${scheme};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(
+      httpsUrl
+    )};end`;
+  } catch {
+    return httpsUrl;
+  }
+}
+
+/**
+ * Builds an Android Intent URI to return the user from Chrome directly back into AMH-Accounting.apk.
+ */
+export function buildReturnToAmhApkIntentUrl(): string {
+  return 'intent:#Intent;package=com.amh.accounting;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end';
+}
+
+export async function startMobileAuthBridgeSession(
+  forceAccountPicker = false
+): Promise<MobileAuthBridgeSession> {
+  const candidates = await resolveDesktopAuthBridgeCandidates();
+  let chosenOrigin = candidates[0] || resolveAuthBridgeOrigin();
+  let data: { sid?: string; pollSecret?: string; expiresInMs?: number } | null = null;
+
+  for (const origin of candidates) {
+    try {
+      const res = await fetch(`${origin}/api/auth-bridge/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client: 'android-apk' }),
+      });
+      if (res.ok) {
+        const parsed = (await res.json()) as {
+          sid?: string;
+          pollSecret?: string;
+          expiresInMs?: number;
+        };
+        if (parsed?.sid && parsed?.pollSecret) {
+          chosenOrigin = origin;
+          data = parsed;
+          break;
+        }
+      }
+    } catch {
+      // Try next origin candidate
+    }
+  }
+
+  if (!data?.sid || !data?.pollSecret) {
+    throw new Error('تعذر إنشاء جلسة تسجيل الدخول عبر المتصفح. تأكد من الاتصال بالإنترنت.');
+  }
+
+  const query = new URLSearchParams({
+    authBridge: '1',
+    mobile: '1',
+    sid: data.sid,
+  });
+  if (forceAccountPicker) {
+    query.set('prompt', 'select_account');
+  }
+  const chromeFallbackUrl = `${chosenOrigin}/?${query.toString()}`;
+  const chromeIntentUrl = buildAndroidChromeIntentUrl(chromeFallbackUrl);
+
+  return {
+    sid: data.sid,
+    pollSecret: data.pollSecret,
+    bridgeOrigin: chosenOrigin,
+    chromeFallbackUrl,
+    chromeIntentUrl,
+    expiresAt: Date.now() + (Number(data.expiresInMs) || 5 * 60 * 1000),
+    clientType: 'android-apk',
+  };
+}
+
+/**
+ * Starts a secure Cloud Auth Bridge session for the Windows Desktop Setup EXE (`http://localhost:45731`),
+ * enabling 1-click Google Sign-In on the authorized HTTPS domain with automatic relay back to localhost
+ * via server polling + `window.opener.postMessage` + `returnOrigin` hash redirect.
+ */
+export async function startDesktopAuthBridgeSession(
+  forceAccountPicker = false
+): Promise<MobileAuthBridgeSession> {
+  const candidates = await resolveDesktopAuthBridgeCandidates();
+  const returnOrigin =
+    typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+
+  let chosenOrigin = candidates[0] || resolveAuthBridgeOrigin();
+  let sid = '';
+  let pollSecret = '';
+  let expiresInMs = 5 * 60 * 1000;
+
+  for (const origin of candidates) {
+    try {
+      const res = await fetch(`${origin}/api/auth-bridge/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client: 'windows-exe' }),
+      });
+      if (res.ok) {
+        const parsed = (await res.json()) as {
+          sid?: string;
+          pollSecret?: string;
+          expiresInMs?: number;
+        };
+        if (parsed?.sid && parsed?.pollSecret) {
+          chosenOrigin = origin;
+          sid = parsed.sid;
+          pollSecret = parsed.pollSecret;
+          expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
+          break;
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  // Fallback through same-origin local-server.ps1 proxy if direct HTTPS fetch failed
+  if (!sid && typeof window !== 'undefined' && isLocalhostOrigin()) {
+    try {
+      const proxyRes = await fetch('/api/auth-bridge/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client: 'windows-exe' }),
+      });
+      if (proxyRes.ok) {
+        const parsed = (await proxyRes.json()) as {
+          sid?: string;
+          pollSecret?: string;
+          expiresInMs?: number;
+        };
+        if (parsed?.sid && parsed?.pollSecret) {
+          sid = parsed.sid;
+          pollSecret = parsed.pollSecret;
+          expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
+        }
+      }
+    } catch {
+      // Even without sid, postMessage + returnOrigin redirect still work cleanly!
+    }
+  }
+
+  const query = new URLSearchParams({
+    authBridge: '1',
+    desktop: '1',
+  });
+  if (sid) {
+    query.set('sid', sid);
+  }
+  if (returnOrigin) {
+    query.set('returnOrigin', returnOrigin);
+  }
+  if (forceAccountPicker) {
+    query.set('prompt', 'select_account');
+  }
+
+  const bridgeUrl = `${chosenOrigin}/?${query.toString()}`;
+
+  return {
+    sid,
+    pollSecret,
+    bridgeOrigin: chosenOrigin,
+    chromeFallbackUrl: bridgeUrl,
+    chromeIntentUrl: bridgeUrl,
+    expiresAt: Date.now() + expiresInMs,
+    clientType: 'windows-exe',
+  };
+}
+
+/**
+ * Triggers launching the real Chrome browser from inside the Android WebView APK.
+ */
+export function launchExternalChromeAuth(session: MobileAuthBridgeSession): void {
+  if (typeof window === 'undefined') return;
+  const win = window as unknown as {
+    AMHNativeSms?: { openExternalAuthUrl?: (url: string) => boolean };
+  };
+  if (typeof win.AMHNativeSms?.openExternalAuthUrl === 'function') {
+    try {
+      const opened = win.AMHNativeSms.openExternalAuthUrl(session.chromeFallbackUrl);
+      if (opened) return;
+    } catch {
+      // Fall through to intent URI
+    }
+  }
+
+  const isAndroid = /android/i.test(navigator.userAgent || '');
+  if (isAndroid) {
+    // MainActivity.shouldOverrideUrlLoading intercepts intent: via Intent.parseUri -> opens real Chrome
+    window.location.href = session.chromeIntentUrl;
+    return;
+  }
+
+  window.open(session.chromeFallbackUrl, '_blank', 'noopener,noreferrer');
+}
+
+export async function pollMobileAuthBridgeSession(
+  session: MobileAuthBridgeSession
+): Promise<{ status: 'pending' | 'ready' | 'expired'; tokens?: MobileAuthBridgeTokens }> {
+  if (!session.sid || !session.pollSecret) {
+    return { status: 'pending' };
+  }
+  const url = `${session.bridgeOrigin}/api/auth-bridge/poll?sid=${encodeURIComponent(session.sid)}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: {
+      'X-AMH-Poll-Secret': session.pollSecret,
+    },
+  });
+  if (res.status === 404 || res.status === 410) {
+    return { status: 'expired' };
+  }
+  if (!res.ok) {
+    return { status: 'pending' };
+  }
+  const data = (await res.json()) as {
+    status?: string;
+    idToken?: string;
+    accessToken?: string;
+    email?: string;
+  };
+  if (data.status === 'ready' && (data.idToken || data.accessToken)) {
+    return {
+      status: 'ready',
+      tokens: {
+        idToken: String(data.idToken || ''),
+        accessToken: String(data.accessToken || ''),
+        email: String(data.email || ''),
+      },
+    };
+  }
+  if (data.status === 'expired') {
+    return { status: 'expired' };
+  }
+  return { status: 'pending' };
+}
+
+export async function completeMobileAuthBridgeSession(
+  sid: string,
+  tokens: MobileAuthBridgeTokens
+): Promise<boolean> {
+  const cleanSid = String(sid || '').trim();
+  if (!cleanSid || (!tokens.idToken && !tokens.accessToken)) return false;
+  try {
+    const res = await fetch('/api/auth-bridge/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sid: cleanSid,
+        idToken: tokens.idToken || '',
+        accessToken: tokens.accessToken || '',
+        email: tokens.email || '',
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
