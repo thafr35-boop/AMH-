@@ -1,24 +1,34 @@
-name: Publish AMH Desktop EXE & Android APK Releases
+name: Build & Publish AMH EXE & APK Releases
 
 on:
   push:
     branches:
-      - main
-      - master
-    paths:
-      - 'public/downloads/**'
-      - 'version-meta.json'
+      - '**'
   workflow_dispatch:
+
+concurrency:
+  group: amh-release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  publish-release:
+  build-and-publish:
+    name: Build AMH EXE & APK and Publish Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install project dependencies
+        run: npm ci || npm install
 
       - name: Read app version
         id: meta
@@ -27,27 +37,75 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Verify binaries exist
+      - name: Check whether prebuilt signed APKs are present
+        id: apk_check
+        run: |
+          if node scripts/build-android-apk.mjs --check-only; then
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Java 17 (when building APK from source)
+        if: steps.apk_check.outputs.need_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK (when building APK from source)
+        if: steps.apk_check.outputs.need_build == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Build production Web UI
+        env:
+          AMH_SKIP_AUTO_BUMP: '1'
+        run: npm run build
+
+      - name: Prepare or compile Android APKs
+        run: node scripts/build-android-apk.mjs
+
+      - name: Build self-contained Windows Desktop EXEs
+        env:
+          AMH_SKIP_AUTO_BUMP: '1'
+        run: npx tsx scripts/build-windows-exe.ts
+
+      - name: Verify all 4 release binaries exist
         run: |
           ls -lh public/downloads/
-          test -f public/downloads/AMH-Accounting-Setup.exe
-          test -f public/downloads/AMH-Accounting.exe
-          test -f public/downloads/AMH-Accounting.apk
-          test -f public/downloads/AMH-Debt-Collector.apk
+          test -s public/downloads/AMH-Accounting-Setup.exe
+          test -s public/downloads/AMH-Accounting.exe
+          test -s public/downloads/AMH-Accounting.apk
+          test -s public/downloads/AMH-Debt-Collector.apk
 
-      - name: Create or Update GitHub Release with EXE & APK assets
+      - name: Upload workflow artifacts (EXE + APK)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMH-Accounting-Apps-${{ steps.meta.outputs.tag }}
+          path: |
+            public/downloads/AMH-Accounting-Setup.exe
+            public/downloads/AMH-Accounting.exe
+            public/downloads/AMH-Accounting.apk
+            public/downloads/AMH-Debt-Collector.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with direct downloads
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "AMH Accounting ${{ steps.meta.outputs.tag }}"
+          overwrite_files: true
+          make_latest: true
           body: |
-            إصدار نظام **AMH للمحاسبة** (${{ steps.meta.outputs.tag }})
-            - تثبيت ويندوز: `AMH-Accounting-Setup.exe` / `AMH-Accounting.exe`
-            - تطبيق أندرويد: `AMH-Accounting.apk`
-            - تطبيق التحصيل: `AMH-Debt-Collector.apk`
+            ## إصدار نظام AMH للمحاسبة (${{ steps.meta.outputs.tag }})
+
+            جميع التطبيقات مدمجة الواجهة بالكامل ومتوافقة مع المزامنة السحابية:
+            - **برنامج الكمبيوتر (التثبيت الكامل لويندوز):** `AMH-Accounting-Setup.exe`
+            - **برنامج الكمبيوتر (تشغيل/تثبيت ويندوز):** `AMH-Accounting.exe`
+            - **تطبيق الأندرويد الكامل:** `AMH-Accounting.apk`
+            - **تطبيق تحصيل الديون فقط (أندرويد):** `AMH-Debt-Collector.apk`
           files: |
             public/downloads/AMH-Accounting-Setup.exe
             public/downloads/AMH-Accounting.exe
             public/downloads/AMH-Accounting.apk
             public/downloads/AMH-Debt-Collector.apk
-          make_latest: true

@@ -1,0 +1,795 @@
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import { execSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import JSZip from 'jszip';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+const PUBLIC_DOWNLOADS = path.join(ROOT_DIR, 'public', 'downloads');
+const DIST_DOWNLOADS = path.join(ROOT_DIR, 'dist', 'downloads');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const META_PATH = path.join(ROOT_DIR, 'version-meta.json');
+const ICON_PATH = path.join(ROOT_DIR, 'public', 'pwa-512x512.png');
+
+const CHECK_ONLY = process.argv.includes('--check-only');
+const FORCE_REBUILD = process.argv.includes('--force');
+
+function readAppVersion() {
+  try {
+    if (fs.existsSync(META_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(META_PATH, 'utf8'));
+      if (typeof parsed.version === 'string' && /^\d+\.\d+\.\d+/.test(parsed.version.trim())) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  return '2.44.4';
+}
+
+function computeAndroidVersionCode(semver) {
+  const [maj = 2, min = 44, pat = 4] = semver
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+  return Math.max(1, maj * 10000 + min * 100 + pat);
+}
+
+async function isValidApkFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 10_000) return false;
+    const buf = fs.readFileSync(filePath);
+    const zip = await JSZip.loadAsync(buf);
+    const hasManifest = Boolean(zip.files['AndroidManifest.xml']);
+    const hasDex = Object.keys(zip.files).some((k) => k.endsWith('.dex'));
+    const hasSig = Object.keys(zip.files).some(
+      (k) => k.startsWith('META-INF/') && (k.endsWith('.RSA') || k.endsWith('.DSA') || k.endsWith('.EC'))
+    );
+    return hasManifest && hasDex && hasSig;
+  } catch {
+    return false;
+  }
+}
+
+function copyDirClean(srcDir, destDir, options = {}) {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === 'downloads') continue;
+    if (entry.name === 'aistudio' && path.basename(srcDir) === 'assets') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirClean(srcPath, dstPath, options);
+    } else if (options.injectDebtCollectorBoot && entry.name === 'index.html') {
+      let html = fs.readFileSync(srcPath, 'utf8');
+      if (!html.includes('__AMH_APP_MODE__')) {
+        const bootTag =
+          '<script>window.__AMH_APP_MODE__="debt-collector";window.__AMH_APP_LOCKED__=true;</script>';
+        html = html.includes('</head>')
+          ? html.replace('</head>', `  ${bootTag}\n</head>`)
+          : `${bootTag}\n${html}`;
+      }
+      fs.writeFileSync(dstPath, html, 'utf8');
+    } else {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function buildMainActivityJava(packageName, isDebtCollector) {
+  const reqCode = isDebtCollector ? 4574 : 4573;
+  const authReturnUrl = isDebtCollector
+    ? 'https://localhost/?app=debt-collector&autosync=1#'
+    : 'https://localhost/?platform=apk&autosync=1#';
+
+  return `package ${packageName};
+
+import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.telephony.SmsManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import android.util.Base64;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.URLUtil;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.widget.Toast;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends BridgeActivity {
+    private static final int AMH_PERMISSION_REQ_CODE = ${reqCode};
+
+    public class NativeSmsBridge {
+        @JavascriptInterface
+        public boolean openExternalAuthUrl(String url) {
+            if (url == null || !url.startsWith("https://")) return false;
+            try {
+                Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(browserIntent);
+                return true;
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isReady() {
+            return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean requestSmsPermission() {
+            final List<String> perms = new ArrayList<>();
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.SEND_SMS);
+            }
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_PHONE_STATE);
+            }
+            if (!perms.isEmpty()) {
+                runOnUiThread(() -> ActivityCompat.requestPermissions(MainActivity.this, perms.toArray(new String[0]), AMH_PERMISSION_REQ_CODE));
+                return false;
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public String getActiveSimsJson() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return "[]";
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                return "[]";
+            }
+            try {
+                SubscriptionManager sm = (SubscriptionManager) getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+                if (sm == null) return "[]";
+                List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+                if (list == null || list.isEmpty()) return "[]";
+                StringBuilder sb = new StringBuilder("[");
+                for (int i = 0; i < list.size(); i++) {
+                    SubscriptionInfo info = list.get(i);
+                    if (i > 0) sb.append(",");
+                    String name = info.getDisplayName() != null ? info.getDisplayName().toString().replace("\\"", "'") : ("SIM " + (info.getSimSlotIndex() + 1));
+                    sb.append("{\\"slot\\":").append(info.getSimSlotIndex())
+                      .append(",\\"subId\\":").append(info.getSubscriptionId())
+                      .append(",\\"name\\":\\"").append(name).append("\\"}");
+                }
+                sb.append("]");
+                return sb.toString();
+            } catch (Exception ignored) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean sendSms(String phone, String message) {
+            return sendSmsWithSim(phone, message, -1);
+        }
+
+        @JavascriptInterface
+        public boolean sendSmsWithSim(String phone, String message, int simSlot) {
+            if (phone == null || phone.trim().isEmpty() || message == null || message.trim().isEmpty()) {
+                return false;
+            }
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                requestSmsPermission();
+                return false;
+            }
+            try {
+                SmsManager smsManager = resolveSmsManager(simSlot);
+                if (smsManager == null) return false;
+                String dest = phone.trim();
+                ArrayList<String> parts = smsManager.divideMessage(message);
+                if (parts != null && parts.size() > 1) {
+                    smsManager.sendMultipartTextMessage(dest, null, parts, null, null);
+                } else {
+                    smsManager.sendTextMessage(dest, null, message, null, null);
+                }
+                return true;
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        private SmsManager resolveSmsManager(int simSlot) {
+            SmsManager defaultMgr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    ? getSystemService(SmsManager.class)
+                    : SmsManager.getDefault();
+            if (simSlot < 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
+                return defaultMgr;
+            }
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                return defaultMgr;
+            }
+            try {
+                SubscriptionManager sm = (SubscriptionManager) getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+                if (sm == null) return defaultMgr;
+                List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+                if (list == null || list.isEmpty()) return defaultMgr;
+                SubscriptionInfo matched = null;
+                for (SubscriptionInfo info : list) {
+                    if (info.getSimSlotIndex() == simSlot) {
+                        matched = info;
+                        break;
+                    }
+                }
+                if (matched == null && simSlot < list.size()) {
+                    matched = list.get(simSlot);
+                }
+                if (matched != null) {
+                    int subId = matched.getSubscriptionId();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && defaultMgr != null) {
+                        return defaultMgr.createForSubscriptionId(subId);
+                    }
+                    return SmsManager.getSmsManagerForSubscriptionId(subId);
+                }
+            } catch (Exception ignored) {
+                // fallback to default SIM
+            }
+            return defaultMgr;
+        }
+    }
+
+    public class NativeNotifyBridge {
+        private static final String CHANNEL_ID = "amh_alerts";
+
+        private void ensureChannel() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID,
+                        "AMH Alerts & Reminders",
+                        NotificationManager.IMPORTANCE_HIGH
+                    );
+                    channel.setDescription("AMH Accounting & Debt Collection Notifications");
+                    nm.createNotificationChannel(channel);
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public boolean showNotification(String title, String body, String tag) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    return false;
+                }
+                ensureChannel();
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) return false;
+                Intent launchIntent = new Intent(MainActivity.this, MainActivity.class);
+                launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent pendingIntent = PendingIntent.getActivity(MainActivity.this, 0, launchIntent, piFlags);
+                String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "AMH";
+                String safeBody = body != null ? body : "";
+                int notifId = (tag != null && !tag.trim().isEmpty()) ? tag.hashCode() : (int) (System.currentTimeMillis() & 0x7fffffff);
+                NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
+                    .setSmallIcon(getApplicationInfo().icon)
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pendingIntent);
+                nm.notify(notifId, builder.build());
+                return true;
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+    }
+
+    public class NativeFileBridge {
+        private String sanitizeName(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return "AMH-Export.csv";
+            StringBuilder sb = new StringBuilder();
+            String trimmed = raw.trim();
+            for (int i = 0; i < trimmed.length(); i++) {
+                char ch = trimmed.charAt(i);
+                if (ch < 32 || ch == '/' || ch == 92 || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                    sb.append('_');
+                } else {
+                    sb.append(ch);
+                }
+            }
+            String cleaned = sb.toString().trim();
+            return cleaned.isEmpty() ? "AMH-Export.csv" : cleaned;
+        }
+
+        private String normalizeMime(String mimeType) {
+            if (mimeType == null || mimeType.trim().isEmpty()) return "application/octet-stream";
+            String base = mimeType.split(";")[0].trim().toLowerCase();
+            return base.isEmpty() ? "application/octet-stream" : base;
+        }
+
+        private String withTimestampSuffix(String safeName) {
+            int dot = safeName.lastIndexOf('.');
+            String stamp = "_" + (System.currentTimeMillis() % 100000);
+            if (dot > 0) return safeName.substring(0, dot) + stamp + safeName.substring(dot);
+            return safeName + stamp;
+        }
+
+        private boolean writeViaMediaStore(Uri collectionUri, String relativeDir, String displayName, String mime, byte[] bytes) {
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                ContentResolver resolver = getContentResolver();
+                Uri uri = resolver.insert(collectionUri, values);
+                if (uri == null) return false;
+                try (OutputStream out = resolver.openOutputStream(uri)) {
+                    if (out == null) {
+                        resolver.delete(uri, null, null);
+                        return false;
+                    }
+                    out.write(bytes);
+                    out.flush();
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(uri, done, null, null);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        private boolean writeBytesToDownloads(String fileName, String mimeType, byte[] bytes) {
+            String safeName = sanitizeName(fileName);
+            String cleanMime = normalizeMime(mimeType);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    List<String> mimes = new ArrayList<>();
+                    mimes.add(cleanMime);
+                    if ("text/csv".equals(cleanMime)) {
+                        mimes.add("text/comma-separated-values");
+                        mimes.add("text/plain");
+                    }
+                    mimes.add("application/octet-stream");
+                    String dlDir = Environment.DIRECTORY_DOWNLOADS + "/AMH";
+                    String docDir = Environment.DIRECTORY_DOCUMENTS + "/AMH";
+                    String savedName = safeName;
+                    boolean ok = false;
+                    for (String m : mimes) {
+                        if (writeViaMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dlDir, safeName, m, bytes)) {
+                            ok = true;
+                            break;
+                        }
+                        String uniqueName = withTimestampSuffix(safeName);
+                        if (writeViaMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dlDir, uniqueName, m, bytes)) {
+                            savedName = uniqueName;
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        for (String m : mimes) {
+                            if (writeViaMediaStore(MediaStore.Files.getContentUri("external"), docDir, safeName, m, bytes)) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok) return false;
+                    final String toastName = savedName;
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "تم حفظ الملف في التنزيلات/AMH: " + toastName, Toast.LENGTH_LONG).show());
+                    return true;
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AMH");
+                    if (!dir.exists()) dir.mkdirs();
+                    File target = new File(dir, safeName);
+                    if (target.exists()) target = new File(dir, withTimestampSuffix(safeName));
+                    try (FileOutputStream fos = new FileOutputStream(target)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    MediaScannerConnection.scanFile(MainActivity.this, new String[]{target.getAbsolutePath()}, new String[]{cleanMime}, null);
+                    final String toastName = target.getName();
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "تم حفظ الملف في التنزيلات/AMH: " + toastName, Toast.LENGTH_LONG).show());
+                    return true;
+                }
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean saveFile(String fileName, String mimeType, String content) {
+            if (content == null) return false;
+            return writeBytesToDownloads(fileName, mimeType, content.getBytes(StandardCharsets.UTF_8));
+        }
+
+        @JavascriptInterface
+        public boolean saveBase64File(String fileName, String mimeType, String base64Data) {
+            if (base64Data == null || base64Data.trim().isEmpty()) return false;
+            try {
+                String clean = base64Data.contains(",") ? base64Data.substring(base64Data.indexOf(",") + 1) : base64Data;
+                byte[] decoded = Base64.decode(clean, Base64.DEFAULT);
+                return writeBytesToDownloads(fileName, mimeType, decoded);
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+    }
+
+    private void configureWebViewForAuth(WebView webView) {
+        WebSettings settings = webView.getSettings();
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setSupportMultipleWindows(false);
+        String ua = settings.getUserAgentString();
+        if (ua != null) {
+            settings.setUserAgentString(ua.replace("; wv)", ")").replace("Version/4.0 ", ""));
+        }
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+        }
+    }
+
+    private void forwardAuthIntentToWebView(Intent intent) {
+        if (intent == null || intent.getData() == null || this.bridge == null || this.bridge.getWebView() == null) {
+            return;
+        }
+        Uri data = intent.getData();
+        if ("amh".equals(data.getScheme()) && "auth".equals(data.getHost())) {
+            final String fragment = data.getFragment();
+            if (fragment != null && (fragment.contains("amh_id_token=") || fragment.contains("amh_access_token="))) {
+                runOnUiThread(() -> {
+                    WebView wv = this.bridge.getWebView();
+                    if (wv != null) {
+                        wv.loadUrl("${authReturnUrl}" + fragment);
+                    }
+                });
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        forwardAuthIntentToWebView(intent);
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestAllEmbeddedPermissions();
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            WebView wv = this.bridge.getWebView();
+            configureWebViewForAuth(wv);
+            NativeFileBridge fileBridge = new NativeFileBridge();
+            wv.addJavascriptInterface(new NativeSmsBridge(), "AMHNativeSms");
+            wv.addJavascriptInterface(new NativeNotifyBridge(), "AMHNativeNotify");
+            wv.addJavascriptInterface(fileBridge, "AMHNativeFiles");
+            wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+                if (url == null) return;
+                String rawMime = (mimetype != null && !mimetype.trim().isEmpty()) ? mimetype : "application/octet-stream";
+                String cleanMime = rawMime.split(";")[0].trim().toLowerCase();
+                String guessed = URLUtil.guessFileName(url, contentDisposition, cleanMime);
+                if (guessed == null || guessed.trim().isEmpty() || "downloadfile.bin".equalsIgnoreCase(guessed) || guessed.endsWith(".bin")) {
+                    String ext = ".dat";
+                    if (cleanMime.contains("csv")) ext = ".csv";
+                    else if (cleanMime.contains("json")) ext = ".json";
+                    else if (cleanMime.contains("pdf")) ext = ".pdf";
+                    else if (cleanMime.contains("text/plain")) ext = ".txt";
+                    guessed = "AMH-Export-" + System.currentTimeMillis() + ext;
+                }
+                if (url.startsWith("data:")) {
+                    if (url.contains(";base64,")) {
+                        fileBridge.saveBase64File(guessed, cleanMime, url);
+                    } else {
+                        int comma = url.indexOf(",");
+                        if (comma >= 0) {
+                            fileBridge.saveFile(guessed, cleanMime, Uri.decode(url.substring(comma + 1)));
+                        }
+                    }
+                    return;
+                }
+                if (url.startsWith("blob:")) {
+                    String safeUrl = url.replace("'", "");
+                    String safeName = guessed.replace("'", "");
+                    String safeMime = cleanMime.replace("'", "");
+                    String js = "(function(){fetch('" + safeUrl + "').then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){if(window.AMHNativeFiles){window.AMHNativeFiles.saveBase64File('" + safeName + "','" + safeMime + "',fr.result);}};fr.readAsDataURL(b);}).catch(function(){});})();";
+                    runOnUiThread(() -> wv.evaluateJavascript(js, null));
+                }
+            });
+            wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                @Override
+                public void onPermissionRequest(final PermissionRequest request) {
+                    runOnUiThread(() -> request.grant(request.getResources()));
+                }
+            });
+            forwardAuthIntentToWebView(getIntent());
+        }
+    }
+
+    private void requestAllEmbeddedPermissions() {
+        List<String> needed = new ArrayList<>();
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.SEND_SMS);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_PHONE_STATE);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            }
+        }
+        if (!needed.isEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), AMH_PERMISSION_REQ_CODE);
+        }
+    }
+}
+`;
+}
+
+function patchAndroidProject(workDir, spec, version, versionCode) {
+  const manifestPath = path.join(workDir, 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+  if (fs.existsSync(manifestPath)) {
+    let xml = fs.readFileSync(manifestPath, 'utf8');
+    const requiredPermissions = [
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+      '<uses-permission android:name="android.permission.CAMERA" />',
+      '<uses-permission android:name="android.permission.SEND_SMS" />',
+      '<uses-permission android:name="android.permission.READ_PHONE_STATE" />',
+      '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+      '<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />',
+      '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+      '<uses-permission android:name="android.permission.VIBRATE" />',
+      '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+      '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+      '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+      '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+      '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+      '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
+      '<uses-feature android:name="android.hardware.telephony" android:required="false" />',
+    ];
+    const missing = requiredPermissions.filter((line) => {
+      const m = line.match(/android:name="([^"]+)"/);
+      return m ? !xml.includes(m[1]) : false;
+    });
+    if (missing.length > 0) {
+      xml = xml.replace('<application', missing.join('\n    ') + '\n\n    <application');
+    }
+    if (xml.includes('android:launchMode=')) {
+      xml = xml.replace(/android:launchMode="[^"]*"/, 'android:launchMode="singleTask"');
+    } else {
+      xml = xml.replace('<activity', '<activity android:launchMode="singleTask"');
+    }
+    if (!xml.includes('android:alwaysRetainTaskState=')) {
+      xml = xml.replace('<activity', '<activity android:alwaysRetainTaskState="true"');
+    }
+    if (!xml.includes('android:scheme="amh"')) {
+      const authIntentFilter = `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="amh" android:host="auth" />
+            </intent-filter>`;
+      xml = xml.replace('</activity>', `${authIntentFilter}\n        </activity>`);
+    }
+    fs.writeFileSync(manifestPath, xml, 'utf8');
+  }
+
+  const gradlePath = path.join(workDir, 'android', 'app', 'build.gradle');
+  if (fs.existsSync(gradlePath)) {
+    let gradle = fs.readFileSync(gradlePath, 'utf8');
+    gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+    gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${version}"`);
+    fs.writeFileSync(gradlePath, gradle, 'utf8');
+  }
+
+  const pkgRelPath = spec.appId.split('.');
+  const mainActivityPath = path.join(workDir, 'android', 'app', 'src', 'main', 'java', ...pkgRelPath, 'MainActivity.java');
+  if (fs.existsSync(mainActivityPath)) {
+    fs.writeFileSync(mainActivityPath, buildMainActivityJava(spec.appId, spec.isDebtCollector), 'utf8');
+  }
+
+  if (fs.existsSync(ICON_PATH)) {
+    const resDir = path.join(workDir, 'android', 'app', 'src', 'main', 'res');
+    if (fs.existsSync(resDir)) {
+      for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name.startsWith('mipmap-')) {
+          const mipDir = path.join(resDir, entry.name);
+          fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher.png'));
+          fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher_round.png'));
+          fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher_foreground.png'));
+        }
+      }
+    }
+  }
+}
+
+function buildCapacitorApk(spec, version, versionCode) {
+  if (!fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+    throw new Error('dist/index.html not found! Run `npm run build` before building APKs.');
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `${spec.slug}-`));
+  try {
+    console.log(`[APK] Preparing Capacitor workspace for ${spec.outputFilename} (${spec.appId})...`);
+    const pkgJson = {
+      name: spec.slug,
+      version,
+      private: true,
+      dependencies: {
+        '@capacitor/android': '^6.2.0',
+        '@capacitor/core': '^6.2.0',
+      },
+      devDependencies: {
+        '@capacitor/cli': '^6.2.0',
+      },
+    };
+    const capConfig = {
+      appId: spec.appId,
+      appName: spec.appName,
+      webDir: 'www',
+      server: {
+        androidScheme: 'https',
+        hostname: 'localhost',
+        cleartext: false,
+        allowNavigation: [
+          '*.google.com',
+          '*.firebaseapp.com',
+          '*.googleapis.com',
+          '*.gstatic.com',
+          'wa.me',
+          'api.whatsapp.com',
+        ],
+      },
+      android: {
+        allowMixedContent: false,
+        captureInput: true,
+        webContentsDebuggingEnabled: false,
+      },
+    };
+
+    fs.writeFileSync(path.join(workDir, 'package.json'), JSON.stringify(pkgJson, null, 2));
+    fs.writeFileSync(path.join(workDir, 'capacitor.config.json'), JSON.stringify(capConfig, null, 2));
+    copyDirClean(DIST_DIR, path.join(workDir, 'www'), {
+      injectDebtCollectorBoot: spec.isDebtCollector,
+    });
+
+    execSync('npm install --no-audit --no-fund', { cwd: workDir, stdio: 'inherit' });
+    execSync('npx cap add android', { cwd: workDir, stdio: 'inherit' });
+    patchAndroidProject(workDir, spec, version, versionCode);
+    execSync('npx cap sync android', { cwd: workDir, stdio: 'inherit' });
+
+    const androidDir = path.join(workDir, 'android');
+    const gradlewPath = path.join(androidDir, 'gradlew');
+    if (fs.existsSync(gradlewPath)) {
+      fs.chmodSync(gradlewPath, 0o755);
+    }
+    const gradleCmd = process.platform === 'win32' ? 'gradlew.bat assembleDebug' : './gradlew assembleDebug';
+    execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
+
+    const builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+    if (!fs.existsSync(builtApk)) {
+      throw new Error(`Compiled APK missing at ${builtApk}`);
+    }
+
+    fs.mkdirSync(PUBLIC_DOWNLOADS, { recursive: true });
+    fs.mkdirSync(DIST_DOWNLOADS, { recursive: true });
+    fs.copyFileSync(builtApk, path.join(PUBLIC_DOWNLOADS, spec.outputFilename));
+    fs.copyFileSync(builtApk, path.join(DIST_DOWNLOADS, spec.outputFilename));
+    console.log(`[APK] Built ${spec.outputFilename} successfully!`);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const specs = [
+    {
+      slug: 'amh-accounting-android',
+      appId: 'com.amh.accounting',
+      appName: 'AMH للمحاسبة',
+      outputFilename: 'AMH-Accounting.apk',
+      isDebtCollector: false,
+    },
+    {
+      slug: 'amh-debt-collector-android',
+      appId: 'com.amh.debtcollector',
+      appName: 'تطبيق تحصيل الديون فقط',
+      outputFilename: 'AMH-Debt-Collector.apk',
+      isDebtCollector: true,
+    },
+  ];
+
+  const version = readAppVersion();
+  const versionCode = computeAndroidVersionCode(version);
+
+  const missingOrInvalid = [];
+  for (const spec of specs) {
+    const publicPath = path.join(PUBLIC_DOWNLOADS, spec.outputFilename);
+    const valid = !FORCE_REBUILD && (await isValidApkFile(publicPath));
+    if (!valid) {
+      missingOrInvalid.push(spec);
+    } else if (fs.existsSync(DIST_DIR)) {
+      fs.mkdirSync(DIST_DOWNLOADS, { recursive: true });
+      fs.copyFileSync(publicPath, path.join(DIST_DOWNLOADS, spec.outputFilename));
+    }
+  }
+
+  if (CHECK_ONLY) {
+    console.log(
+      missingOrInvalid.length === 0
+        ? 'AMH_APKS_OK=true'
+        : `AMH_APKS_OK=false missing=${missingOrInvalid.map((s) => s.outputFilename).join(',')}`
+    );
+    process.exit(missingOrInvalid.length === 0 ? 0 : 1);
+  }
+
+  if (missingOrInvalid.length === 0) {
+    console.log('✅ Verified existing signed APKs in public/downloads/ (AMH-Accounting.apk & AMH-Debt-Collector.apk).');
+    return;
+  }
+
+  for (const spec of missingOrInvalid) {
+    buildCapacitorApk(spec, version, versionCode);
+  }
+
+  console.log('✅ All Android APKs ready in public/downloads/ & dist/downloads/.');
+}
+
+main().catch((err) => {
+  console.error('❌ Android APK preparation failed:', err);
+  process.exit(1);
+});
