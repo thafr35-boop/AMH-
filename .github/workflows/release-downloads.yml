@@ -36,24 +36,13 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Check whether prebuilt signed APKs are present
-        id: apk_check
-        run: |
-          if node scripts/build-android-apk.mjs --check-only; then
-            echo "need_build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "need_build=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup Java 17 (when building APK from source)
-        if: steps.apk_check.outputs.need_build == 'true'
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK (when building APK from source)
-        if: steps.apk_check.outputs.need_build == 'true'
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Build production Web UI
@@ -61,8 +50,8 @@ jobs:
           AMH_SKIP_AUTO_BUMP: '1'
         run: npm run build
 
-      - name: Prepare or compile Android APKs
-        run: node scripts/build-android-apk.mjs
+      - name: Compile fresh Android APKs
+        run: node scripts/build-android-apk.mjs --force
 
       - name: Build self-contained Windows Desktop EXEs
         env:
