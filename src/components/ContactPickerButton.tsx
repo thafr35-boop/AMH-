@@ -540,7 +540,7 @@ export function ContactPickerButton({
             }}
           >
             <div
-              className="bg-white border border-slate-200 rounded-2xl w-full max-w-[96vw] sm:max-w-xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl amh-popover-enter"
+              className="bg-white border border-slate-200 rounded-2xl w-full max-w-[96vw] sm:max-w-xl max-h-[88dvh] flex flex-col overflow-hidden shadow-2xl amh-popover-enter"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="px-4 py-3 border-b border-slate-200 bg-sky-50/70 flex items-center justify-between gap-2">

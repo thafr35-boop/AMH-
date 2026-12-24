@@ -372,7 +372,7 @@ export function InvoicePreviewModal({
       className="amh-print-portal fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto"
       dir="rtl"
     >
-      <div className="bg-white rounded-xl border border-slate-200 w-full max-w-4xl max-h-[94vh] flex flex-col overflow-hidden print-only-container">
+      <div className="bg-white rounded-xl border border-slate-200 w-full max-w-4xl max-h-[94dvh] flex flex-col overflow-hidden print-only-container">
         {/* Top Action Bar (Hidden on Print) */}
         <div className="no-print px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
           <div className="flex flex-wrap items-center gap-3">

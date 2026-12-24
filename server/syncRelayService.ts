@@ -170,7 +170,7 @@ function getRelayFilePath(uid: string): string {
   return path.join(RELAY_STORAGE_ROOT, safeUid, 'relay-state.json.gz');
 }
 
-function resolvePeerRole(
+export function resolvePeerRole(
   platform: string,
   hint?: { deviceRole?: string; userAgent?: string; deviceName?: string }
 ): 'pc_primary' | 'mobile_secondary' {
@@ -595,7 +595,9 @@ export function pushSyncRelayOps(
   sourceDeviceName?: string,
   sourceMeta?: { userAgent?: string; deviceRole?: string; balanceChecksum?: string }
 ): {
-  ok: true;
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
   latestSeq: number;
   rev: number;
   serverRev: number;
@@ -633,6 +635,22 @@ export function pushSyncRelayOps(
     });
     state.updatedAt = now;
     schedulePersist(uid);
+    if (limitedOps.length > 0) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'phone_read_only',
+        latestSeq: state.latestSeq,
+        rev: state.rev || state.latestSeq,
+        serverRev: state.rev || state.latestSeq,
+        ...(state.balanceChecksum ? { balanceChecksum: state.balanceChecksum } : {}),
+        appliedCount: 0,
+        skippedCount: limitedOps.length,
+        conflictSkippedCount: 0,
+        blockedReason: 'phone_read_only',
+        peerSummary: buildPeerSummary(uid),
+      };
+    }
     return {
       ok: true,
       latestSeq: state.latestSeq,
@@ -640,7 +658,7 @@ export function pushSyncRelayOps(
       serverRev: state.rev || state.latestSeq,
       ...(state.balanceChecksum ? { balanceChecksum: state.balanceChecksum } : {}),
       appliedCount: 0,
-      skippedCount: limitedOps.length,
+      skippedCount: 0,
       conflictSkippedCount: 0,
       blockedReason: 'phone_read_only',
       peerSummary: buildPeerSummary(uid),
@@ -793,6 +811,25 @@ export function pushSyncRelayOps(
         skippedCount += 1;
         conflictSkippedCount += 1;
         continue;
+      }
+
+      // Skip exact duplicate upsert payloads (ignoring volatile rev/updatedAt) so retries
+      // never churn seq/rev or append redundant delta events to the relay buffer.
+      if (existing.op === 'upsert' && !existing.isDeleted && existing.data) {
+        const stripVolatileDoc = (obj: Record<string, unknown>) => {
+          const clone: Record<string, unknown> = {};
+          for (const key of Object.keys(obj).sort()) {
+            if (key === 'rev' || key === 'updatedAt' || key === 'isDeleted') continue;
+            clone[key] = obj[key];
+          }
+          return JSON.stringify(clone);
+        };
+        const existingNorm = stripVolatileDoc(existing.data);
+        const incomingNorm = stripVolatileDoc(sanitizedData);
+        if (existingNorm === incomingNorm) {
+          skippedCount += 1;
+          continue;
+        }
       }
     }
 

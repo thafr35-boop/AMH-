@@ -67,6 +67,8 @@ std::string ReadSmallUtf8File(const std::wstring& p) {
 }
 
 std::string ReadCloudOriginFromConfig(const std::wstring& cfgPath) {
+  static const char* kProdOrigin =
+      "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
   std::string raw = ReadSmallUtf8File(cfgPath);
   std::string needle = "\"cloudOrigin\"";
   size_t pos = raw.find(needle);
@@ -76,10 +78,18 @@ std::string ReadCloudOriginFromConfig(const std::wstring& cfgPath) {
     if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
       std::string url = raw.substr(q1 + 1, q2 - q1 - 1);
       while (!url.empty() && url.back() == '/') url.pop_back();
-      if (url.rfind("http", 0) == 0) return url;
+      std::string lower = url;
+      for (auto& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+      bool blocked = (url.rfind("http", 0) != 0) ||
+                     lower.find("ais-dev-") != std::string::npos ||
+                     lower.find("localhost") != std::string::npos ||
+                     lower.find("127.0.0.1") != std::string::npos ||
+                     lower.find("0.0.0.0") != std::string::npos ||
+                     lower.find("amh-studio-") != std::string::npos;
+      if (!blocked) return url;
     }
   }
-  return "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
+  return kProdOrigin;
 }
 
 // Resolve canonical unified data directory so Setup EXE and C++ Desktop EXE share 100% same DB:

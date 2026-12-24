@@ -473,6 +473,7 @@ export function InventoryView({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => openCreateModal()}
             className="px-3.5 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg hover:bg-sky-800 flex items-center gap-1.5 whitespace-nowrap"
           >
@@ -481,6 +482,7 @@ export function InventoryView({
           </button>
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => setPdfImportOpen(true)}
             className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 flex items-center gap-1.5 whitespace-nowrap shadow-xs"
           >
@@ -489,6 +491,7 @@ export function InventoryView({
           </button>
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => setBulkPriceOpen(true)}
             className="px-2.5 py-1.5 text-xs font-semibold bg-amber-50 border border-amber-200 text-amber-900 rounded-lg hover:bg-amber-100 flex items-center gap-1.5 whitespace-nowrap"
           >
@@ -498,6 +501,7 @@ export function InventoryView({
           {onRecalculateWeightedAverageCost && canViewCost && (
             <button
               type="button"
+              data-amh-write="true"
               disabled={recalculatingWac}
               onClick={async () => {
                 setRecalculatingWac(true);
@@ -798,7 +802,7 @@ export function InventoryView({
         ) : (
           <div
             ref={tableScrollRef}
-            className="overflow-x-auto overflow-y-auto max-h-[72vh] min-h-[340px]"
+            className="overflow-x-auto overflow-y-auto max-h-[72dvh] min-h-[340px]"
           >
             <table className="w-full text-xs border-collapse border border-[#252E40]">
               <thead className="sticky top-0 z-10">
@@ -1052,7 +1056,7 @@ export function InventoryView({
               </div>
             )}
 
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs max-h-[75vh] overflow-y-auto">
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs max-h-[75dvh] overflow-y-auto">
               <div className="sm:col-span-2">
                 <label className="block font-medium text-slate-700 mb-1">اسم المنتج *</label>
                 <input

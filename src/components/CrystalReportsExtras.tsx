@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useDeferredValue, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -46,6 +46,12 @@ import {
   isAnyCashboxAccountCode,
   isCreditReturnInvoice,
 } from '../lib/multiCurrencyStatement';
+import {
+  isInvoiceActive,
+  isRecordActive,
+  isRepairActive,
+  isVoucherActive,
+} from '../utils/balanceEngine';
 
 // ============================================================================
 // 1) Crystal Comprehensive Profit Analysis Report (تقرير الأرباح الشامل بدون خلط العملات)
@@ -103,6 +109,7 @@ export function ProfitAnalysisReport({
   const [customerFilter, setCustomerFilter] = useState<string>('all');
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const baseCurrency = settings.baseCurrency;
 
   const productById = useMemo(() => {
@@ -140,11 +147,11 @@ export function ProfitAnalysisReport({
   };
 
   const data = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
 
-    // 1. Filter sales and sales return invoices in period
+    // 1. Filter active sales and sales return invoices in period
     const saleInvsAllCurrencies = invoices.filter((inv) => {
-      if (inv.status === 'cancelled') return false;
+      if (!isInvoiceActive(inv)) return false;
       if (inv.invoiceType !== 'sale' && inv.invoiceType !== 'sale_return') return false;
       if (dateFrom && inv.date < dateFrom) return false;
       if (dateTo && inv.date > dateTo) return false;
@@ -192,10 +199,12 @@ export function ProfitAnalysisReport({
         const unitCost = (Number(it.costPrice) || 0) > 0 ? Number(it.costPrice) : Number(prod?.costPrice) || 0;
         return s + unitCost * (Number(it.qty) || 0);
       }, 0);
+      const invFx =
+        Number(inv.exchangeRateAtTime) > 0 ? Number(inv.exchangeRateAtTime) : inv.exchangeRate;
       const invCostNative = convertBaseCostToInvoiceCurrency(
         invCostBase,
         curCode,
-        inv.exchangeRate
+        invFx
       );
 
       if (inv.invoiceType === 'sale_return') {
@@ -230,7 +239,8 @@ export function ProfitAnalysisReport({
     const invoiceRows = saleInvs
       .map((inv) => {
         const curCode: CurrencyCode = inv.currency || baseCurrency;
-        const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
+        const rawFx = Number(inv.exchangeRateAtTime) > 0 ? Number(inv.exchangeRateAtTime) : Number(inv.exchangeRate);
+        const fx = rawFx > 0 ? rawFx : 1;
         const sign = inv.invoiceType === 'sale_return' ? -1 : 1;
         const netSaleNative = Number((sign * ((Number(inv.total) || 0) - (Number(inv.tax) || 0))).toFixed(2));
         const netSaleBase = Number((sign * convertToBase((Number(inv.total) || 0) - (Number(inv.tax) || 0), fx)).toFixed(2));
@@ -295,10 +305,10 @@ export function ProfitAnalysisReport({
         };
       })
       .filter((r) => {
-        if (!search.trim()) return true;
+        if (!deferredSearch.trim()) return true;
         return (
-          matchesProductWordTokens(search, r.inv.invoiceNo, r.inv.partyName) ||
-          r.inv.items.some((it) => matchesProductWordTokens(search, it.name, it.sku))
+          matchesProductWordTokens(deferredSearch, r.inv.invoiceNo, r.inv.partyName) ||
+          r.inv.items.some((it) => matchesProductWordTokens(deferredSearch, it.name, it.sku))
         );
       })
       .sort((a, b) => b.inv.date.localeCompare(a.inv.date));
@@ -322,7 +332,9 @@ export function ProfitAnalysisReport({
     >();
 
     for (const inv of saleInvs) {
-      const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
+      const fxRaw =
+        Number(inv.exchangeRateAtTime) > 0 ? Number(inv.exchangeRateAtTime) : inv.exchangeRate;
+      const fx = fxRaw && fxRaw > 0 ? fxRaw : 1;
       const isReturn = inv.invoiceType === 'sale_return';
       const sign = isReturn ? -1 : 1;
       for (const it of inv.items) {
@@ -362,7 +374,7 @@ export function ProfitAnalysisReport({
     }
 
     const productRows = Array.from(prodMap.values())
-      .filter((r) => !search.trim() || matchesProductWordTokens(search, r.name, r.sku))
+      .filter((r) => !deferredSearch.trim() || matchesProductWordTokens(deferredSearch, r.name, r.sku))
       .sort((a, b) => b.profit - a.profit);
 
     // 5. Customer Profitability Rows
@@ -419,6 +431,7 @@ export function ProfitAnalysisReport({
 
     // 6. Maintenance / Repair Profit & Operating Expenses in period
     const filteredRepairs = repairs.filter((rep) => {
+      if (!isRepairActive(rep)) return false;
       if (rep.status !== 'ready' && rep.status !== 'delivered') return false;
       const repDate = (rep.deliveredAt || rep.expectedDeliveryDate || '').slice(0, 10);
       if (dateFrom && repDate && repDate < dateFrom) return false;
@@ -463,6 +476,7 @@ export function ProfitAnalysisReport({
     let totalOperatingExpenses = 0;
     const expenseByDay = new Map<string, number>();
     for (const v of vouchers) {
+      if (!isVoucherActive(v)) continue;
       if (dateFrom && v.date < dateFrom) continue;
       if (dateTo && v.date > dateTo) continue;
       let vExp = 0;
@@ -585,7 +599,7 @@ export function ProfitAnalysisReport({
     dateTo,
     currencyFilter,
     customerFilter,
-    search,
+    deferredSearch,
     baseCurrency,
   ]);
 
@@ -1562,12 +1576,13 @@ export function StagnantStockReport({
   onDaysThresholdChange: (d: number) => void;
 }) {
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const currency = settings.baseCurrency;
 
   const data = useMemo(() => {
     const lastSaleByProduct = new Map<string, string>();
     for (const inv of invoices) {
-      if (inv.status === 'cancelled' || inv.invoiceType !== 'sale') continue;
+      if (!isInvoiceActive(inv) || inv.invoiceType !== 'sale') continue;
       for (const it of inv.items) {
         const prev = lastSaleByProduct.get(it.productId);
         if (!prev || inv.date > prev) {
@@ -1577,10 +1592,9 @@ export function StagnantStockReport({
     }
 
     const todayMs = new Date(`${todayISO()}T00:00:00`).getTime();
-    const q = search.trim().toLowerCase();
 
     const rows = products
-      .filter((p) => p.stockQty > 0)
+      .filter((p) => isRecordActive(p) && p.stockQty > 0)
       .map((p) => {
         const lastSaleDate = lastSaleByProduct.get(p.id) || '';
         const daysSinceSale = lastSaleDate
@@ -1603,9 +1617,9 @@ export function StagnantStockReport({
         } else {
           if (r.daysSinceSale !== null && r.daysSinceSale < daysThreshold) return false;
         }
-        if (!search.trim()) return true;
+        if (!deferredSearch.trim()) return true;
         return matchesProductWordTokens(
-          search,
+          deferredSearch,
           r.product.name,
           r.product.sku,
           r.product.barcode,
@@ -1618,7 +1632,7 @@ export function StagnantStockReport({
     const totalQty = rows.reduce((s, r) => s + r.product.stockQty, 0);
 
     return { rows, totalFrozenCapital, totalQty };
-  }, [products, invoices, daysThreshold, search]);
+  }, [products, invoices, daysThreshold, deferredSearch]);
 
   return (
     <div className="space-y-5 amh-report-scope">
@@ -1786,7 +1800,7 @@ export function CashboxReconciliationReport({
   const [reconcileNotes, setReconcileNotes] = useState('');
 
   const summary = useMemo(() => {
-    const account = accounts.find((a) => a.code === cashboxCode);
+    const account = accounts.find((a) => isRecordActive(a) && a.code === cashboxCode);
     const storedBookBalance = Number((account?.balance ?? 0).toFixed(2));
 
     let dayIn = 0;
@@ -1804,6 +1818,7 @@ export function CashboxReconciliationReport({
     }[] = [];
 
     for (const v of vouchers) {
+      if (!isRecordActive(v)) continue;
       if (v.status === 'reversed') {
         if (v.date === selectedDate && (v.lines || []).some((l) => l.accountCode === cashboxCode)) {
           reversedIgnoredCount += 1;
@@ -1814,7 +1829,7 @@ export function CashboxReconciliationReport({
       const linkedInv =
         v.sourceModule === 'invoice' && v.sourceRef
           ? invoices.find((inv) => {
-              if (inv.status === 'cancelled') return false;
+              if (!isInvoiceActive(inv)) return false;
               const ref = String(v.sourceRef || '').trim();
               return (
                 String(inv.invoiceNo || '').trim() === ref ||
@@ -1867,15 +1882,23 @@ export function CashboxReconciliationReport({
     const dayCashSales = invoices
       .filter(
         (i) =>
-          i.status !== 'cancelled' &&
+          isInvoiceActive(i) &&
           i.date === selectedDate &&
           i.invoiceType === 'sale' &&
           i.paymentMethod !== 'credit'
       )
-      .reduce((s, i) => s + convertToBase(i.paidAmount, i.exchangeRate), 0);
+      .reduce(
+        (s, i) =>
+          s +
+          convertToBase(
+            i.paidAmount,
+            Number(i.exchangeRateAtTime) > 0 ? Number(i.exchangeRateAtTime) : i.exchangeRate
+          ),
+        0
+      );
 
     const dayRepairCash = repairs
-      .filter((r) => (r.deliveredAt || '').startsWith(selectedDate))
+      .filter((r) => isRepairActive(r) && (r.deliveredAt || '').startsWith(selectedDate))
       .reduce((s, r) => s + (r.totalCost - r.remainingAmount), 0);
 
     const dayNet = Number((dayIn - dayOut).toFixed(2));

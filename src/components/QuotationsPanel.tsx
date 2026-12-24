@@ -451,7 +451,7 @@ export function QuotationsPanel({
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveQuotation}
-            className="bg-white rounded-2xl max-w-3xl w-full p-5 space-y-4 shadow-xl border border-slate-200 my-auto max-h-[90vh] overflow-y-auto"
+            className="bg-white rounded-2xl max-w-3xl w-full p-5 space-y-4 shadow-xl border border-slate-200 my-auto max-h-[90dvh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="text-base font-bold text-slate-900">إنشاء عرض سعر جديد</h3>

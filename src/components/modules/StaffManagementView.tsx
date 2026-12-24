@@ -407,6 +407,7 @@ export function StaffManagementView({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => {
               setNewName(nextDefaultEmployeeName);
               setShowAddForm(true);

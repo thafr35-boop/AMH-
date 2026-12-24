@@ -16,6 +16,23 @@
 namespace amh {
 
 static constexpr const char* kAmhCppVersion = "2.35.0";
+static constexpr const char* kPermanentProdOrigin =
+    "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
+
+static std::string SanitizeCloudOriginUtf8(std::string raw) {
+  while (!raw.empty() && raw.back() == '/') raw.pop_back();
+  std::string lower = raw;
+  for (auto& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+  if (raw.rfind("http", 0) != 0 ||
+      lower.find("ais-dev-") != std::string::npos ||
+      lower.find("localhost") != std::string::npos ||
+      lower.find("127.0.0.1") != std::string::npos ||
+      lower.find("0.0.0.0") != std::string::npos ||
+      lower.find("amh-studio-") != std::string::npos) {
+    return kPermanentProdOrigin;
+  }
+  return raw;
+}
 
 static std::string WideToUtf8S(const std::wstring& w) {
   if (w.empty()) return "";
@@ -271,7 +288,7 @@ LocalHttpServer::LocalHttpServer(
     downloadsDir_(std::move(downloadsDir)),
     configPath_(std::move(configPath)),
     port_(port),
-    cloudOrigin_(std::move(cloudOrigin)) {
+    cloudOrigin_(SanitizeCloudOriginUtf8(std::move(cloudOrigin))) {
   EnsureDirTreeW(dataDir_);
   backupsDir_ = dataDir_ + L"\\backups";
   EnsureDirTreeW(backupsDir_);
@@ -504,6 +521,7 @@ void LocalHttpServer::HandleClient(SOCKET clientSock) {
     std::string nextOrigin = ExtractJsonStringField(body, "cloudOrigin");
     while (!nextOrigin.empty() && nextOrigin.back() == '/') nextOrigin.pop_back();
     if (nextOrigin.rfind("http", 0) == 0) {
+      nextOrigin = SanitizeCloudOriginUtf8(std::move(nextOrigin));
       {
         std::lock_guard<std::mutex> lk(cloudMutex_);
         cloudOrigin_ = nextOrigin;

@@ -132,7 +132,7 @@ export function BulkPriceUpdateModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden shadow-xl">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 bg-sky-50/70 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">

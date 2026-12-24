@@ -2166,6 +2166,7 @@ export function DebtCollectionsView({
           {onCreateParty && (
             <button
               type="button"
+              data-amh-write="true"
               onClick={openAddCustomerOpeningModal}
               className="amh-header-btn min-h-[34px] px-2.5 py-1 text-[11px] font-semibold rounded-xl inline-flex items-center gap-1 whitespace-nowrap"
             >
@@ -3114,7 +3115,7 @@ export function DebtCollectionsView({
               {/* Single-Column Unified Customer Rows */}
               <div
                 ref={classicListScrollRef}
-                className="grid grid-cols-1 divide-y divide-slate-200 amh-mobile-gpu-list overflow-y-auto max-h-[72vh]"
+                className="grid grid-cols-1 divide-y divide-slate-200 amh-mobile-gpu-list overflow-y-auto max-h-[72dvh]"
               >
                 {virtualClassicParties.topSpacerPx > 0 && (
                   <div aria-hidden="true" style={{ height: `${Math.round(virtualClassicParties.topSpacerPx)}px` }} />

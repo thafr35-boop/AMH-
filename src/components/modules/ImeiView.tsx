@@ -267,6 +267,7 @@ export function ImeiView({
           </button>
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => {
               const first = serialProducts[0];
               setProductId(first?.id || '');

@@ -978,7 +978,10 @@ if ($IsInstalledControlCenter -and (Test-Path $LocalExistingCfg)) {
   try {
     $loadedCfg = ([System.IO.File]::ReadAllText($LocalExistingCfg, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
     if ($loadedCfg -and $loadedCfg.cloudOrigin) {
-      $CloudOrigin = ([string]$loadedCfg.cloudOrigin).Trim().TrimEnd('/')
+      $cfgOrigin = ([string]$loadedCfg.cloudOrigin).Trim().TrimEnd('/')
+      if ($cfgOrigin -match '^https?://' -and $cfgOrigin -notmatch 'ais-dev-|localhost|127\.0\.0\.1|amh-studio-') {
+        $CloudOrigin = $cfgOrigin
+      }
     }
   } catch {}
 }
@@ -993,6 +996,9 @@ function Normalize-CloudOrigin([string]$RawUrl) {
   if ($RawUrl) { $u = $RawUrl.Trim().TrimEnd('/') }
   if (-not $u) { $u = $CloudOrigin }
   if ($u -notmatch '^https?://') { $u = "https://" + $u }
+  if ($u -match 'ais-dev-|localhost|127\.0\.0\.1|amh-studio-') {
+    $u = "${FIXED_ORIGIN_PLACEHOLDER}"
+  }
   return $u
 }
 
@@ -2382,10 +2388,19 @@ public class AMHLocalUiServer {
     { ".map", "application/json; charset=utf-8" }
   };
 
+  private static string SanitizeCloudOrigin(string raw) {
+    string u = (raw ?? "").Trim().TrimEnd('/');
+    if (string.IsNullOrEmpty(u) || !u.StartsWith("http", StringComparison.OrdinalIgnoreCase) ||
+        Regex.IsMatch(u, @"ais-dev-|localhost|127\.0\.0\.1|amh-studio-", RegexOptions.IgnoreCase)) {
+      return "${FIXED_ORIGIN_PLACEHOLDER}";
+    }
+    return u;
+  }
+
   public AMHLocalUiServer(string appDir, string downloadsDir, string cloudOrigin, string configPath, int port) {
     _appDir = Path.GetFullPath(appDir);
     _downloadsDir = string.IsNullOrEmpty(downloadsDir) ? "" : Path.GetFullPath(downloadsDir);
-    _cloudOrigin = (cloudOrigin ?? "").Trim().TrimEnd('/');
+    _cloudOrigin = SanitizeCloudOrigin(cloudOrigin);
     _configPath = configPath ?? "";
     string baseDir = Path.GetDirectoryName(_appDir) ?? _appDir;
     _dataDir = Path.Combine(baseDir, "data");
@@ -2701,7 +2716,7 @@ public class AMHLocalUiServer {
           string bodyStr = take > 0 ? Encoding.UTF8.GetString(allBytes, headerEnd, take) : "";
           var mCloud = Regex.Match(bodyStr, "\"cloudOrigin\"\\s*:\\s*\"(https?://[^\"]+)\"");
           if (mCloud.Success) {
-            _cloudOrigin = mCloud.Groups[1].Value.Trim().TrimEnd('/');
+            _cloudOrigin = SanitizeCloudOrigin(mCloud.Groups[1].Value);
             WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
               Encoding.UTF8.GetBytes("{\"ok\":true,\"cloudOrigin\":\"" + EscapeJson(_cloudOrigin) + "\"}"), "no-store", false);
           } else {
@@ -3543,8 +3558,11 @@ export async function buildWindowsSetupInstallerExe(
  * `/api/*` proxy automatically points to the live server origin while keeping the UI 100% embedded locally.
  */
 export function patchExeWithLiveOrigin(baseExeBuf: Buffer, liveOrigin: string): Buffer {
-  const cleanOrigin = (liveOrigin || FIXED_ORIGIN_PLACEHOLDER).trim().replace(/\/+$/, '');
-  if (!cleanOrigin.startsWith('http')) return baseExeBuf;
+  const rawCandidate = (liveOrigin || FIXED_ORIGIN_PLACEHOLDER).trim().replace(/\/+$/, '');
+  const isBlockedOrigin =
+    !rawCandidate.startsWith('http') ||
+    /ais-dev-|localhost|127\.0\.0\.1|0\.0\.0\.0|amh-studio-/i.test(rawCandidate);
+  const cleanOrigin = isBlockedOrigin ? FIXED_ORIGIN_PLACEHOLDER : rawCandidate;
 
   const buf = Buffer.from(baseExeBuf);
   const oldPaddedAscii = Buffer.from(padFixedAsciiSlot(FIXED_ORIGIN_PLACEHOLDER), 'utf8');

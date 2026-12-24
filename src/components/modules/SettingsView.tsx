@@ -482,6 +482,7 @@ export function SettingsView({
           )}
           <button
             type="submit"
+            data-amh-write="true"
             disabled={saving}
             className="btn-gold px-5 py-2 text-xs font-bold rounded-xl disabled:opacity-50 whitespace-nowrap shadow-sm"
           >
@@ -999,6 +1000,7 @@ export function SettingsView({
             </div>
             <button
               type="button"
+              data-amh-write="true"
               onClick={onSeedDemo}
               disabled={seeding}
               className="px-3.5 py-2 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 whitespace-nowrap"

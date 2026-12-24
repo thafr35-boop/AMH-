@@ -26,6 +26,12 @@ import {
   isCreditReturnInvoice,
   isPureCreditInvoiceZeroPaid,
 } from './multiCurrencyStatement';
+import {
+  isInvoiceActive,
+  isRecordActive,
+  isRepairActive,
+  isVoucherActive,
+} from '../utils/balanceEngine';
 
 export interface SelfAuditInput {
   accounts: Account[];
@@ -107,9 +113,13 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
   const findings: SelfAuditFinding[] = [];
   let totalChecks = 0;
 
-  // 0. Audit Duplicate & Orphan Vouchers / Duplicate Invoices
-  const activeInvoices = invoices.filter((inv) => inv && inv.status !== 'cancelled');
-  const activeVouchers = vouchers.filter((v) => v && v.status !== 'reversed');
+  // 0. Audit Duplicate & Orphan Vouchers / Duplicate Invoices (excluding soft-deleted records)
+  const activeAccounts = accounts.filter(isRecordActive);
+  const activeParties = parties.filter(isRecordActive);
+  const activeProducts = products.filter(isRecordActive);
+  const activeInvoices = invoices.filter(isInvoiceActive);
+  const activeVouchers = vouchers.filter(isVoucherActive);
+  const activeRepairs = repairs.filter(isRepairActive);
   const flaggedVoucherIds = new Set<string>();
 
   // 0a. Orphan invoice auto-vouchers (sourceModule === 'invoice' whose invoice no longer exists)
@@ -451,9 +461,9 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
 
   // 1. Audit Party Balances vs Historical Base Statement Engine (zero FX drift)
   const partyStatementMap = computeAllPartiesMultiCurrencyMap(
-    parties,
-    invoices,
-    vouchers,
+    activeParties,
+    activeInvoices,
+    activeVouchers,
     settings
   );
 
@@ -463,7 +473,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
       .map((v) => String(v.sourceRef).trim())
   );
 
-  for (const party of parties) {
+  for (const party of activeParties) {
     totalChecks += 1;
     const stmt = partyStatementMap.get(party.id);
     if (!stmt) continue;
@@ -484,7 +494,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
 
     const normName = normArabic(party.name);
     let unvoucheredRepairCreditBase = 0;
-    for (const rep of repairs) {
+    for (const rep of activeRepairs) {
       if (rep.status !== 'delivered') continue;
       const rem = Number(rep.remainingAmount) || 0;
       if (rem <= 0) continue;
@@ -564,13 +574,13 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
 
   // 2. Audit ALL Leaf Accounts & Cashboxes (historical base debit/credit vs stored account.balance)
   const accountBaseMap = computeAllAccountsBaseBalanceMap(
-    accounts,
-    vouchers,
-    invoices,
+    activeAccounts,
+    activeVouchers,
+    activeInvoices,
     settings
   );
 
-  for (const acc of accounts) {
+  for (const acc of activeAccounts) {
     if (!acc || acc.isGroup) continue;
     totalChecks += 1;
     const baseInfo = accountBaseMap.get(acc.code);
@@ -615,7 +625,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
   }
 
   // 3. Audit Products Inventory & Cost Integrity
-  for (const prod of products) {
+  for (const prod of activeProducts) {
     totalChecks += 1;
     const stock = Number(prod.stockQty) || 0;
     const cost = Number(prod.costPrice) || 0;
@@ -748,7 +758,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
   }
 
   // 5. Audit Repairs Arithmetic
-  for (const rep of repairs) {
+  for (const rep of activeRepairs) {
     if (rep.status === 'unrepairable') continue;
     totalChecks += 1;
     const total = Math.max(0, Number(rep.totalCost) || 0);

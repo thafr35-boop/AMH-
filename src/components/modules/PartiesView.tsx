@@ -756,6 +756,7 @@ export function PartiesView({
           {isManager && onTransferInvoicesToParty && (
             <button
               type="button"
+              data-amh-write="true"
               onClick={() => {
                 setTransferResult(null);
                 const oldParty = parties.find((p) => p.name.trim() === 'عبدالقادر الاقرعي');
@@ -774,6 +775,7 @@ export function PartiesView({
           {isManager && (
             <button
               type="button"
+              data-amh-write="true"
               onClick={() => setSmartPdfOpen(true)}
               className="amh-header-btn px-3 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 whitespace-nowrap border-amber-500/35"
             >
@@ -783,6 +785,7 @@ export function PartiesView({
           )}
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => {
               setCatManagerTab(filter === 'supplier' ? 'supplier' : 'customer');
               setEditingCatIndex(null);
@@ -795,6 +798,7 @@ export function PartiesView({
           </button>
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => openCreateModal('supplier')}
             className="amh-header-btn px-3 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 whitespace-nowrap"
           >
@@ -1043,7 +1047,7 @@ export function PartiesView({
         ) : (
           <div
             ref={tableScrollRef}
-            className="overflow-x-auto overflow-y-auto max-h-[72vh]"
+            className="overflow-x-auto overflow-y-auto max-h-[72dvh]"
           >
             <table className="w-full text-xs">
               <thead className="sticky top-0 z-10">
@@ -2027,7 +2031,7 @@ export function PartiesView({
               </div>
             )}
 
-            <div className="p-5 max-h-[60vh] overflow-y-auto">
+            <div className="p-5 max-h-[60dvh] overflow-y-auto">
               {activeStatementPayload.rows.length === 0 ? (
                 <p className="text-xs text-slate-500 text-center py-6">
                   لا توجد حركات مسجلة لهذا الحساب بهذه العملة بعد.

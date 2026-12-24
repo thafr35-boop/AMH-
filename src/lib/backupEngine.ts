@@ -419,7 +419,7 @@ export function buildFullBackupPayload(params: {
   });
 
   const resolvedAppVersion: string =
-    params.appVersion || params.settings.appVersion || DEFAULT_SETTINGS.appVersion || '2.44.4';
+    params.appVersion || params.settings.appVersion || DEFAULT_SETTINGS.appVersion || '2.45.0';
 
   let balanceChecksum = '';
   try {

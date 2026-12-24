@@ -2302,7 +2302,7 @@ function AutoTextTaskComposerModal({
     <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-1 sm:p-2.5 overflow-y-auto">
       <form
         onSubmit={handleSubmit}
-        className="bg-white border border-slate-200 rounded-2xl w-full max-w-[98vw] xl:max-w-[1380px] max-h-[96vh] flex flex-col overflow-hidden shadow-2xl"
+        className="bg-white border border-slate-200 rounded-2xl w-full max-w-[98vw] xl:max-w-[1380px] max-h-[96dvh] flex flex-col overflow-hidden shadow-2xl"
       >
         {/* Modal Header */}
         <div className="px-5 py-3.5 border-b border-emerald-200 bg-gradient-to-l from-emerald-50 to-sky-50 flex items-center justify-between gap-2">

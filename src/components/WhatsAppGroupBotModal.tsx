@@ -538,7 +538,7 @@ export function WhatsAppGroupBotModal({
         </div>
 
         {/* Body */}
-        <div className="p-4 sm:p-5 space-y-4 max-h-[82vh] overflow-y-auto text-xs">
+        <div className="p-4 sm:p-5 space-y-4 max-h-[82dvh] overflow-y-auto text-xs">
           {/* Live Status Banner */}
           <div
             className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${

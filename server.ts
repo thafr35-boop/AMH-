@@ -45,10 +45,35 @@ import {
   pullSyncRelaySince,
   pushSyncRelayOps,
   replaceRelayWithAuthoritativeSnapshot,
+  resolvePeerRole,
   saveRelayUnifiedBackup,
   subscribeSyncRelaySse,
   type SyncRelayIncomingOp,
 } from './server/syncRelayService.ts';
+
+const PERMANENT_PROD_ORIGIN =
+  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+
+function sanitizeProductionOrigin(raw: string): string {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(clean)) return PERMANENT_PROD_ORIGIN;
+  try {
+    const parsed = new URL(clean);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host.includes('ais-dev-') ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.includes('amh-studio-')
+    ) {
+      return PERMANENT_PROD_ORIGIN;
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return PERMANENT_PROD_ORIGIN;
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -951,7 +976,7 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    let liveVersion = '2.44.4';
+    let liveVersion = '2.45.0';
     try {
       const metaPath = path.resolve(process.cwd(), 'version-meta.json');
       if (fs.existsSync(metaPath)) {
@@ -1677,12 +1702,13 @@ async function startServer() {
       const queryOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
       const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '';
       const protoHeader = req.headers['x-forwarded-proto'] || 'https';
-      const inferredOrigin =
+      const rawOrigin =
         queryOrigin && /^https?:\/\//i.test(queryOrigin)
           ? queryOrigin
           : hostHeader
             ? `${Array.isArray(protoHeader) ? protoHeader[0] : protoHeader}://${Array.isArray(hostHeader) ? hostHeader[0] : hostHeader}`
-            : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+            : PERMANENT_PROD_ORIGIN;
+      const inferredOrigin = sanitizeProductionOrigin(rawOrigin);
       const patchedBuf = patchExeWithLiveOrigin(rawBuf, inferredOrigin);
       res.setHeader('Content-Type', 'application/vnd.microsoft.portable-executable');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
@@ -3591,6 +3617,10 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
             typeof body.balanceChecksum === 'string' ? body.balanceChecksum : undefined,
         }
       );
+      if (!result.ok) {
+        res.status(result.statusCode || 403).json(result);
+        return;
+      }
       res.json(result);
     } catch (err) {
       res.status(500).json({
@@ -3794,6 +3824,25 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
         payload?: Record<string, unknown>;
         meta?: Record<string, unknown>;
       };
+      const metaPlatform =
+        typeof body.meta?.platform === 'string' ? body.meta.platform : '';
+      const metaRole =
+        typeof body.meta?.deviceRole === 'string' ? body.meta.deviceRole : '';
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+      if (
+        resolvePeerRole(metaPlatform, {
+          deviceRole: metaRole,
+          userAgent,
+          deviceName: typeof body.meta?.deviceName === 'string' ? body.meta.deviceName : undefined,
+        }) === 'mobile_secondary'
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: 'phone_read_only: الهاتف في وضع العرض فقط ولا يمكنه تعديل النسخ الاحتياطية على الخادم.',
+        });
+        return;
+      }
       if (!body.payload || typeof body.payload !== 'object') {
         res.status(400).json({ ok: false, error: 'Missing backup payload.' });
         return;
@@ -3847,6 +3896,19 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
     const authCtx = await verifyRelayOrBackupAuth(req);
     if (!authCtx) {
       res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+    const platformParam = typeof req.query.platform === 'string' ? req.query.platform : '';
+    const roleParam = typeof req.query.deviceRole === 'string' ? req.query.deviceRole : '';
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+    if (
+      resolvePeerRole(platformParam, { deviceRole: roleParam, userAgent }) === 'mobile_secondary'
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'phone_read_only: الهاتف في وضع العرض فقط ولا يمكنه حذف النسخ الاحتياطية.',
+      });
       return;
     }
     const deleted = deleteRelayUnifiedBackup(authCtx.uid, String(req.params.id || ''));

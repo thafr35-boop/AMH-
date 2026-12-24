@@ -23,7 +23,12 @@ function normalizeHttpsOrigin(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!/^https:\/\//i.test(trimmed)) return '';
-  if (trimmed.includes(STALE_BRIDGE_HOST_FRAGMENT)) return '';
+  if (
+    trimmed.includes(STALE_BRIDGE_HOST_FRAGMENT) ||
+    /ais-dev-|localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(trimmed)
+  ) {
+    return '';
+  }
   return trimmed;
 }
 
@@ -33,7 +38,11 @@ export function resolveAuthBridgeOrigin(): string {
     return defaultOrigin;
   }
   const proto = window.location.protocol;
-  if ((proto === 'https:' || proto === 'http:') && !isLocalhostOrigin()) {
+  if (
+    (proto === 'https:' || proto === 'http:') &&
+    !isLocalhostOrigin() &&
+    !/ais-dev-/i.test(window.location.origin)
+  ) {
     return window.location.origin.replace(/\/+$/, '');
   }
   return defaultOrigin;

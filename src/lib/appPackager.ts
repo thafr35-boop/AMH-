@@ -46,7 +46,11 @@ export interface PackageBuilderOptions {
 export function getPreferredProductionUrl(): string {
   if (typeof window === 'undefined') return PERMANENT_SHARED_APP_URL;
   const origin = window.location.origin;
-  if (origin.includes('localhost') || origin.includes('127.0.0.1')) {
+  if (
+    origin.includes('localhost') ||
+    origin.includes('127.0.0.1') ||
+    origin.includes('ais-dev-')
+  ) {
     return PERMANENT_SHARED_APP_URL;
   }
   return origin;
@@ -850,6 +854,7 @@ import android.Manifest;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -869,6 +874,7 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -877,6 +883,7 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
+import com.getcapacitor.BridgeWebViewClient;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -1251,6 +1258,76 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private boolean handleExternalSchemeUri(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        String lower = url.trim().toLowerCase();
+        if (lower.startsWith("http://localhost") || lower.startsWith("https://localhost") || lower.startsWith("capacitor://")) {
+            return false;
+        }
+        if (lower.startsWith("amh://auth")) {
+            forwardAuthIntentToWebView(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            return true;
+        }
+        if (lower.startsWith("whatsapp://")
+                || lower.startsWith("https://wa.me/")
+                || lower.startsWith("http://wa.me/")
+                || lower.startsWith("https://api.whatsapp.com/")
+                || lower.startsWith("http://api.whatsapp.com/")
+                || lower.startsWith("tel:")
+                || lower.startsWith("sms:")
+                || lower.startsWith("smsto:")
+                || lower.startsWith("mailto:")) {
+            try {
+                Intent extIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                extIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(extIntent);
+            } catch (ActivityNotFoundException ex) {
+                if (lower.startsWith("whatsapp://send")) {
+                    try {
+                        Uri parsed = Uri.parse(url);
+                        String phone = parsed.getQueryParameter("phone");
+                        String text = parsed.getQueryParameter("text");
+                        StringBuilder waUrl = new StringBuilder("https://wa.me/");
+                        if (phone != null) waUrl.append(phone.replaceAll("[^0-9]", ""));
+                        if (text != null && !text.isEmpty()) waUrl.append("?text=").append(Uri.encode(text));
+                        Intent fbIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(waUrl.toString()));
+                        fbIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(fbIntent);
+                        return true;
+                    } catch (Exception ignored) {
+                    }
+                }
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "التطبيق المطلوب غير مثبت على هذا الهاتف", Toast.LENGTH_SHORT).show());
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        if (lower.startsWith("intent://")) {
+            try {
+                Intent parsedIntent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                if (parsedIntent != null) {
+                    parsedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(parsedIntent);
+                    } catch (ActivityNotFoundException ex) {
+                        String fallback = parsedIntent.getStringExtra("browser_fallback_url");
+                        if (fallback != null && fallback.startsWith("http")) {
+                            Intent fb = new Intent(Intent.ACTION_VIEW, Uri.parse(fallback));
+                            fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(fb);
+                        } else {
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this, "التطبيق المطلوب غير مثبت على هذا الهاتف", Toast.LENGTH_SHORT).show());
+                        }
+                    }
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        return false;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -1299,6 +1376,26 @@ public class MainActivity extends BridgeActivity {
                     String safeMime = cleanMime.replace("'", "");
                     String js = "(function(){fetch('" + safeUrl + "').then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){if(window.AMHNativeFiles){window.AMHNativeFiles.saveBase64File('" + safeName + "','" + safeMime + "',fr.result);}};fr.readAsDataURL(b);}).catch(function(){});})();";
                     runOnUiThread(() -> wv.evaluateJavascript(js, null));
+                }
+            });
+            wv.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    if (request != null && request.getUrl() != null) {
+                        if (handleExternalSchemeUri(request.getUrl().toString())) {
+                            return true;
+                        }
+                    }
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+
+                @SuppressWarnings("deprecation")
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    if (handleExternalSchemeUri(url)) {
+                        return true;
+                    }
+                    return super.shouldOverrideUrlLoading(view, url);
                 }
             });
             wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
@@ -1928,6 +2025,7 @@ if (fs.existsSync(mainActivityPath)) {
   const nativeMainActivity = \`package com.amh.debtcollector;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -1945,13 +2043,17 @@ import android.telephony.SubscriptionManager;
 import android.util.Base64;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
+import com.getcapacitor.BridgeWebViewClient;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -2110,10 +2212,51 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
+    private boolean handleExternalSchemeUri(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        String lower = url.trim().toLowerCase();
+        if (lower.startsWith("http://localhost") || lower.startsWith("https://localhost") || lower.startsWith("capacitor://")) {
+            return false;
+        }
+        if (lower.startsWith("amh://auth")) {
+            forwardAuthIntentToWebView(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            return true;
+        }
+        if (lower.startsWith("whatsapp://")
+                || lower.startsWith("https://wa.me/")
+                || lower.startsWith("http://wa.me/")
+                || lower.startsWith("https://api.whatsapp.com/")
+                || lower.startsWith("http://api.whatsapp.com/")
+                || lower.startsWith("tel:")
+                || lower.startsWith("sms:")
+                || lower.startsWith("smsto:")
+                || lower.startsWith("mailto:")) {
+            try {
+                Intent extIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                extIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(extIntent);
+            } catch (ActivityNotFoundException ex) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "التطبيق المطلوب غير مثبت على هذا الهاتف", Toast.LENGTH_SHORT).show());
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        if (lower.startsWith("intent://")) {
+            try {
+                Intent parsedIntent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                if (parsedIntent != null) {
+                    parsedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(parsedIntent);
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void forwardAuthIntentToWebView(Intent intent) {
         if (intent != null && intent.getData() != null && this.bridge != null && this.bridge.getWebView() != null) {
             Uri data = intent.getData();
             if ("amh".equals(data.getScheme()) && "auth".equals(data.getHost())) {
@@ -2123,6 +2266,13 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        forwardAuthIntentToWebView(intent);
     }
 
     public class NativeFileBridge {
@@ -2310,6 +2460,33 @@ public class MainActivity extends BridgeActivity {
                     runOnUiThread(() -> wv.evaluateJavascript(js, null));
                 }
             });
+            wv.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    if (request != null && request.getUrl() != null) {
+                        if (handleExternalSchemeUri(request.getUrl().toString())) {
+                            return true;
+                        }
+                    }
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+
+                @SuppressWarnings("deprecation")
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    if (handleExternalSchemeUri(url)) {
+                        return true;
+                    }
+                    return super.shouldOverrideUrlLoading(view, url);
+                }
+            });
+            wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                @Override
+                public void onPermissionRequest(final PermissionRequest request) {
+                    runOnUiThread(() -> request.grant(request.getResources()));
+                }
+            });
+            forwardAuthIntentToWebView(getIntent());
         }
         List<String> needed = new ArrayList<>();
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {

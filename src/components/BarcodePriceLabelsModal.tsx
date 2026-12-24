@@ -213,7 +213,7 @@ export function BarcodePriceLabelsModal({
       className="amh-print-portal fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
       dir="rtl"
     >
-      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl print:border-0 print:rounded-none print:shadow-none print:max-w-none print:max-h-none">
+      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl print:border-0 print:rounded-none print:shadow-none print:max-w-none print:max-h-none">
         {/* Header (no-print) */}
         <div className="no-print px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">

@@ -5555,7 +5555,7 @@ export function AccountingView({
                 ) : (
                   <div
                     ref={vouchersScrollRef}
-                    className="divide-y divide-slate-200 overflow-y-auto max-h-[72vh]"
+                    className="divide-y divide-slate-200 overflow-y-auto max-h-[72dvh]"
                   >
                     {virtualVouchers.topSpacerPx > 0 && (
                       <div aria-hidden="true" style={{ height: `${Math.round(virtualVouchers.topSpacerPx)}px` }} />

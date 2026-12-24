@@ -6963,7 +6963,7 @@ export function InvoicesView({
             ) : (
               <div
                 ref={invoicesTableScrollRef}
-                className="overflow-x-auto overflow-y-auto max-h-[72vh] rounded-b-xl"
+                className="overflow-x-auto overflow-y-auto max-h-[72dvh] rounded-b-xl"
               >
                 <table className="w-full text-xs border-collapse">
                   <thead className="sticky top-0 z-10">

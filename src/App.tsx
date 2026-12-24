@@ -270,6 +270,13 @@ const PERSISTENT_PRIMARY_TABS: readonly NavSection[] = [
   'installments',
 ];
 const PERSISTENT_PRIMARY_TAB_SET = new Set<NavSection>(PERSISTENT_PRIMARY_TABS);
+const MOBILE_PERSISTENT_PRIMARY_TAB_SET = new Set<NavSection>([
+  'dashboard',
+  'accounting',
+  'invoices',
+  'collections',
+  'statement',
+]);
 
 function AmhShell({
   user,
@@ -304,6 +311,9 @@ function AmhShell({
   }, [themeMode]);
 
   const phoneReadOnly = isPhoneReadOnlyMode();
+  const activePersistentTabSet = phoneReadOnly
+    ? MOBILE_PERSISTENT_PRIMARY_TAB_SET
+    : PERSISTENT_PRIMARY_TAB_SET;
   const [phoneReadOnlyToast, setPhoneReadOnlyToast] = useState<string | null>(null);
   const [phoneRefreshing, setPhoneRefreshing] = useState(false);
 
@@ -382,7 +392,7 @@ function AmhShell({
   const [activeOperatorRole, setActiveOperatorRole] = useState<StaffRole>('manager');
 
   const [mountedPrimaryTabs, setMountedPrimaryTabs] = useState<NavSection[]>(() =>
-    PERSISTENT_PRIMARY_TAB_SET.has(activeNav) ? [activeNav] : []
+    activePersistentTabSet.has(activeNav) ? [activeNav] : []
   );
   const tabScrollPositionsRef = useRef<Partial<Record<NavSection, number>>>(
     (() => {
@@ -400,9 +410,9 @@ function AmhShell({
 
   // Ensure every visited primary tab stays mounted in the DOM (0ms return, preserved form state)
   useEffect(() => {
-    if (!PERSISTENT_PRIMARY_TAB_SET.has(activeNav)) return;
+    if (!activePersistentTabSet.has(activeNav)) return;
     setMountedPrimaryTabs((prev) => (prev.includes(activeNav) ? prev : [...prev, activeNav]));
-  }, [activeNav]);
+  }, [activeNav, activePersistentTabSet]);
 
   // Restore saved scroll position seamlessly once on tab switch (single unified mechanism)
   useEffect(() => {
@@ -427,14 +437,14 @@ function AmhShell({
       } else {
         saveUiSessionState(user.uid, { activeNav: targetNav });
       }
-      if (PERSISTENT_PRIMARY_TAB_SET.has(targetNav)) {
+      if (activePersistentTabSet.has(targetNav)) {
         setMountedPrimaryTabs((prev) => (prev.includes(targetNav) ? prev : [...prev, targetNav]));
       }
       startTransition(() => {
         setActiveNavState(targetNav);
       });
     },
-    [user.uid]
+    [user.uid, activePersistentTabSet]
   );
 
   const setActiveNav = useCallback(
@@ -465,14 +475,14 @@ function AmhShell({
       } else {
         saveUiSessionState(user.uid, { activeNav: nextNav });
       }
-      if (PERSISTENT_PRIMARY_TAB_SET.has(nextNav)) {
+      if (activePersistentTabSet.has(nextNav)) {
         setMountedPrimaryTabs((prev) => (prev.includes(nextNav) ? prev : [...prev, nextNav]));
       }
       startTransition(() => {
         setActiveNavState(nextNav);
       });
     },
-    [user.uid]
+    [user.uid, activePersistentTabSet]
   );
 
   // Crystal-Style Quick Shortcut Triggers (F1–F12)
@@ -3682,10 +3692,17 @@ function AmhShell({
         trashItems={data.trashItems}
         onClose={() => setTrashModalOpen(false)}
         onRestoreItem={async (item) => {
+          if (phoneReadOnly) return;
           await data.restoreTrashItem(item);
         }}
-        onPermanentDeleteItem={data.permanentlyDeleteTrashItem}
-        onEmptyTrash={data.emptyTrashBin}
+        onPermanentDeleteItem={async (trashId) => {
+          if (phoneReadOnly) return;
+          await data.permanentlyDeleteTrashItem(trashId);
+        }}
+        onEmptyTrash={async () => {
+          if (phoneReadOnly) return;
+          await data.emptyTrashBin();
+        }}
       />
 
       {/* Daily Self-Reconciliation Auditor Modal (مدقق المطابقة الذاتي اليومي) */}
@@ -3694,7 +3711,7 @@ function AmhShell({
         report={selfAuditReport}
         onClose={() => setSelfAuditModalOpen(false)}
         onReRunAudit={() => {}}
-        onAutoFixFindings={data.autoFixSelfAuditFindings}
+        onAutoFixFindings={phoneReadOnly ? undefined : data.autoFixSelfAuditFindings}
       />
 
       {/* Cross-Device Edit Conflict Prevention Modal (منع تضارب التعديلات بين الأجهزة) */}
@@ -3856,6 +3873,7 @@ export default function App() {
             desktopPopup.location.href = session.chromeFallbackUrl;
             desktopPopup.focus();
           } else {
+            suppressBeforeUnloadTemporarily(6000);
             window.location.href = session.chromeFallbackUrl;
             return;
           }

@@ -178,6 +178,7 @@ export function InstallmentsView({
           </button>
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => {
               const prefix = getDefaultPhonePrefix(settings.whatsappCountryCode);
               setCustomerPhone(prefix);

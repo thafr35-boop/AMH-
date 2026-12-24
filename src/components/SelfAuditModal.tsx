@@ -78,7 +78,7 @@ export function SelfAuditModal({
       className="amh-backdrop-fade fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 no-print"
       dir="rtl"
     >
-      <div className="amh-modal-enter amh-card border border-slate-300 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="amh-modal-enter amh-card border border-slate-300 rounded-2xl w-full max-w-4xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -197,6 +197,7 @@ export function SelfAuditModal({
               {onAutoFixFindings && autoFixableList.length > 0 && (
                 <button
                   type="button"
+                  data-amh-write="true"
                   disabled={fixing}
                   onClick={() => void handleAutoFixAll()}
                   className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs"

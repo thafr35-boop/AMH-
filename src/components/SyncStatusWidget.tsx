@@ -1544,7 +1544,7 @@ export function SyncStatusWidget({
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-white rounded-2xl border border-rose-200 shadow-2xl w-full max-w-md p-5 space-y-4 text-right">
+          <div className="bg-white rounded-2xl border border-rose-200 shadow-2xl w-full max-w-md amh-modal-safe overflow-y-auto p-5 space-y-4 text-right">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-5 h-5" />

@@ -14112,6 +14112,7 @@ export function useAmhData(
       setAuditLogs(freshSnap.auditLogs || []);
       setShiftCloses(freshSnap.shiftCloses || []);
       setQuotations(freshSnap.quotations || []);
+      setTrashItems(freshSnap.trashItems || []);
 
       const nextLocalChecksum = computeBalanceChecksum(
         freshSnap.accounts,

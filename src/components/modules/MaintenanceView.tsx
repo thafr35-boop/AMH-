@@ -1829,6 +1829,7 @@ export function MaintenanceView({
           {onCreateParty && (
             <button
               type="button"
+              data-amh-write="true"
               onClick={() => openNewPartyModal('')}
               className="amh-header-btn px-3 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 whitespace-nowrap"
             >
@@ -1839,6 +1840,7 @@ export function MaintenanceView({
 
           <button
             type="button"
+            data-amh-write="true"
             onClick={() => {
               setTechnicianName(settings.technicians[0] || '');
               setCustomerPhone(getDefaultPhonePrefix(settings.whatsappCountryCode));
@@ -2200,6 +2202,7 @@ export function MaintenanceView({
                               rep.status !== 'unrepairable' && (
                                 <button
                                   type="button"
+                                  data-amh-write="true"
                                   disabled={detailSaving}
                                   onClick={() => void handleMarkRepairReady(rep)}
                                   title="تحديد الجهاز كجاهز وإرسال رسالة واتساب"
@@ -2211,6 +2214,7 @@ export function MaintenanceView({
                             {rep.status !== 'delivered' && rep.status !== 'unrepairable' && (
                               <button
                                 type="button"
+                                data-amh-write="true"
                                 disabled={detailSaving}
                                 onClick={async () => {
                                   setDetailSaving(true);
@@ -2246,6 +2250,7 @@ export function MaintenanceView({
                             {rep.status !== 'delivered' && rep.status !== 'unrepairable' && (
                               <button
                                 type="button"
+                                data-amh-write="true"
                                 onClick={() => openUnrepairableModal(rep)}
                                 title="تحديد الجهاز كغير جاهز / لا يصلح مع كتابة السبب وإرسال رسالة للعميل"
                                 className="px-2.5 py-1 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 inline-flex items-center gap-1 whitespace-nowrap"
@@ -2256,6 +2261,7 @@ export function MaintenanceView({
                             )}
                             <button
                               type="button"
+                              data-amh-write="true"
                               onClick={() => openFullEditRepairModal(rep)}
                               title="تعديل كافة معلومات بطاقة الصيانة (العميل، الجهاز، العطل، القطع، التكاليف، الحالة)"
                               className="px-2.5 py-1 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-md hover:bg-amber-100 inline-flex items-center gap-1 whitespace-nowrap"
@@ -2461,7 +2467,7 @@ export function MaintenanceView({
             </div>
 
             {/* Body */}
-            <div className="text-xs max-h-[72vh] overflow-y-auto bg-white">
+            <div className="text-xs max-h-[72dvh] overflow-y-auto bg-white">
               {createError && (
                 <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
                   <span>{createError}</span>
@@ -3814,7 +3820,7 @@ export function MaintenanceView({
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs max-h-[76vh] overflow-y-auto">
+            <div className="p-5 space-y-4 text-xs max-h-[76dvh] overflow-y-auto">
               {detailError && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
                   <span>{detailError}</span>
@@ -4680,7 +4686,7 @@ export function MaintenanceView({
             </div>
 
             {/* Thermal Slip Preview Area: #1 Barcode Sticker (Auto-Cut #1) -> #2 Maintenance Invoice (Auto-Cut #2) */}
-            <div className="bixolon-srp350-print-zone p-6 bg-slate-100 flex flex-col items-center gap-4 max-h-[70vh] overflow-y-auto">
+            <div className="bixolon-srp350-print-zone p-6 bg-slate-100 flex flex-col items-center gap-4 max-h-[70dvh] overflow-y-auto">
               {bixolonPrefs.cutMode === 'dual_customer_and_tag' && (
                 <div
                   style={{ width: bixolonPrefs.paperWidth === '58mm' ? '42mm' : '58mm' }}
@@ -5069,7 +5075,7 @@ export function MaintenanceView({
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-xs max-h-[75vh] overflow-y-auto">
+            <div className="p-5 space-y-3.5 text-xs max-h-[75dvh] overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block font-bold text-slate-700 mb-1">اسم العميل / المورد *</label>
@@ -5427,7 +5433,7 @@ export function MaintenanceView({
               </button>
             </div>
 
-            <div className="p-5 space-y-5 text-xs max-h-[76vh] overflow-y-auto">
+            <div className="p-5 space-y-5 text-xs max-h-[76dvh] overflow-y-auto">
               {editError && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
                   {editError}

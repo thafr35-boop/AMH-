@@ -686,13 +686,19 @@ export function ReportsView({
     const rawAllChrono: Omit<UnifiedMovementRow, 'runningBalance'>[] = [];
 
     for (const inv of invoices) {
-      if (inv.status === 'cancelled' || inv.status === 'draft') continue;
+      if (!isInvoiceActive(inv)) continue;
       const invCurrency: CurrencyCode = inv.currency || currency;
+      const recordedInvFx =
+        Number(inv.exchangeRateAtTime) > 0
+          ? Number(inv.exchangeRateAtTime)
+          : inv.exchangeRate && inv.exchangeRate > 0
+          ? inv.exchangeRate
+          : 0;
       const fx =
         invCurrency === currency
           ? 1
-          : inv.exchangeRate && inv.exchangeRate > 0
-          ? inv.exchangeRate
+          : recordedInvFx > 0
+          ? recordedInvFx
           : effectiveRates[invCurrency] || 1;
 
       const isIn = inv.invoiceType === 'purchase' || inv.invoiceType === 'sale_return';
@@ -805,6 +811,7 @@ export function ReportsView({
     }
 
     for (const rep of repairs) {
+      if (!isRepairActive(rep)) continue;
       const repDate = (rep.deliveredAt || rep.expectedDeliveryDate || todayISO()).slice(0, 10);
       const repCurrency: CurrencyCode = rep.currency || currency;
       const repFx =
@@ -4958,9 +4965,12 @@ export function ReportsView({
                 تفاصيل أسعار الصرف المرتبطة بكل فاتورة
               </h3>
             </div>
-            {invoices.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">لا توجد فواتير مسجلة.</div>
-            ) : (
+            {(() => {
+              const activeCurrencyInvoices = invoices.filter(isInvoiceActive);
+              if (activeCurrencyInvoices.length === 0) {
+                return <div className="p-8 text-center text-xs text-slate-500">لا توجد فواتير مسجلة.</div>;
+              }
+              return (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
@@ -4975,8 +4985,13 @@ export function ReportsView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {invoices.slice(0, visibleReportRows).map((inv) => {
-                      const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
+                    {activeCurrencyInvoices.slice(0, visibleReportRows).map((inv) => {
+                      const fx =
+                        Number(inv.exchangeRateAtTime) > 0
+                          ? Number(inv.exchangeRateAtTime)
+                          : inv.exchangeRate && inv.exchangeRate > 0
+                          ? inv.exchangeRate
+                          : 1;
                       return (
                         <tr key={inv.id}>
                           <td className="py-2.5 px-4 font-mono-num font-semibold text-sky-700">
@@ -5011,10 +5026,10 @@ export function ReportsView({
                     })}
                   </tbody>
                 </table>
-                {invoices.length > visibleReportRows && (
+                {activeCurrencyInvoices.length > visibleReportRows && (
                   <div className="no-print px-4 py-3 border-t border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-600 font-mono-num">
-                      معروض {Math.min(visibleReportRows, invoices.length)} من أصل {invoices.length} فاتورة
+                      معروض {Math.min(visibleReportRows, activeCurrencyInvoices.length)} من أصل {activeCurrencyInvoices.length} فاتورة
                     </span>
                     <div className="flex items-center gap-2">
                       <button
@@ -5026,16 +5041,17 @@ export function ReportsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setVisibleReportRows(invoices.length)}
+                        onClick={() => setVisibleReportRows(activeCurrencyInvoices.length)}
                         className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-medium hover:bg-slate-100 transition-colors"
                       >
-                        عرض الكل ({invoices.length})
+                        عرض الكل ({activeCurrencyInvoices.length})
                       </button>
                     </div>
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}
@@ -5065,7 +5081,7 @@ export function ReportsView({
             if (e.target === e.currentTarget) setViewingDoc(null);
           }}
         >
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden">
             {/* Modal Header */}
             <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">

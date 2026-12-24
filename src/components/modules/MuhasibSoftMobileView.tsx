@@ -108,6 +108,7 @@ import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
 import {
   canRunInvoicesVouchersAutoSendOnThisDevice,
   isPhoneDevice,
+  isPhoneReadOnlyMode,
 } from '../../lib/appMode';
 import { getPhoneOperationLabel } from '../../lib/syncEngine';
 import { compareDocsNewestFirst } from '../../lib/docSorting';
@@ -282,6 +283,7 @@ interface MuhasibPartyRowProps {
   isSelected?: boolean;
   onLongPressSelect?: (partyId: string) => void;
   onToggleSelect?: (partyId: string) => void;
+  readOnly?: boolean;
 }
 
 const MuhasibPartyRow = memo(function MuhasibPartyRow({
@@ -304,6 +306,7 @@ const MuhasibPartyRow = memo(function MuhasibPartyRow({
   isSelected = false,
   onLongPressSelect,
   onToggleSelect,
+  readOnly = false,
 }: MuhasibPartyRowProps) {
   const longPress = useLongPressHandlers(() => {
     onLongPressSelect?.(party.id);
@@ -505,7 +508,7 @@ const MuhasibPartyRow = memo(function MuhasibPartyRow({
           >
             {hasValidPhone ? party.phone : 'بدون رقم'}
           </span>
-          {!hasValidPhone && (
+          {!hasValidPhone && !readOnly && (
             <ContactPickerButton
               countryCode={countryCode}
               parties={allParties}
@@ -599,31 +602,37 @@ const MuhasibPartyRow = memo(function MuhasibPartyRow({
               <PhoneCall className="w-4 h-4" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onEditParty(party);
-            }}
-            aria-label={`تعديل ${party.name}`}
-            title="تعديل الحساب"
-            className="w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 transition-colors touch-manipulation"
-          >
-            <Pencil className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onQuickEntryParty(party);
-            }}
-            aria-label={`عملية لـ ${party.name}`}
-            title="سند قبض / صرف سريع"
-            className="h-9 px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white border border-emerald-200 inline-flex items-center justify-center gap-1 text-[11px] font-extrabold shrink-0 transition-colors touch-manipulation whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>سند</span>
-          </button>
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                data-amh-write="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEditParty(party);
+                }}
+                aria-label={`تعديل ${party.name}`}
+                title="تعديل الحساب"
+                className="w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 transition-colors touch-manipulation"
+              >
+                <Pencil className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                data-amh-write="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQuickEntryParty(party);
+                }}
+                aria-label={`عملية لـ ${party.name}`}
+                title="سند قبض / صرف سريع"
+                className="h-9 px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white border border-emerald-200 inline-flex items-center justify-center gap-1 text-[11px] font-extrabold shrink-0 transition-colors touch-manipulation whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>سند</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -683,6 +692,7 @@ export function MuhasibSoftMobileView({
   omarPhone,
 }: MuhasibSoftMobileViewProps) {
   const today = todayISO();
+  const readOnlyPhone = isPhoneReadOnlyMode();
 
   // Al-Muhasib Soft Top Category Tabs (الكل · العملاء · الموردين · المصاريف · الصناديق)
   const [categoryTab, setCategoryTab] = useState<MuhasibCategoryTab>('customers');
@@ -1372,6 +1382,7 @@ export function MuhasibSoftMobileView({
     initialQuery = '',
     bindToQuickEntry = false
   ) => {
+    if (readOnlyPhone) return;
     const sec: AccountEditorSection =
       defaultSection ||
       (categoryTab === 'suppliers'
@@ -1401,6 +1412,7 @@ export function MuhasibSoftMobileView({
 
   // Open Edit Party Modal (عميل أو مورد)
   const openEditPartyEditor = (party: Party) => {
+    if (readOnlyPhone) return;
     setAccEditorMode('edit');
     setAccEditorSection(party.partyType === 'supplier' ? 'supplier' : 'customer');
     setAccEditParty(party);
@@ -1414,6 +1426,7 @@ export function MuhasibSoftMobileView({
 
   // Open Edit Expense Account Modal (تعديل اسم المصروف أو التصنيف)
   const openEditExpenseEditor = (acc: Account) => {
+    if (readOnlyPhone) return;
     setAccEditorMode('edit');
     setAccEditorSection('expense');
     setAccEditParty(null);
@@ -1427,6 +1440,7 @@ export function MuhasibSoftMobileView({
 
   const handleSubmitAccountEditor = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnlyPhone) return;
     const cleanName = accFormName.trim();
     if (!cleanName) {
       setAccFormError('يرجى إدخال اسم الحساب قبل الحفظ.');
@@ -1524,6 +1538,7 @@ export function MuhasibSoftMobileView({
 
   // Open Quick Expense Modal (defaults to مصروف البيت or chosen expense)
   const openExpenseModal = (catId = 'home_expense') => {
+    if (readOnlyPhone) return;
     setExpenseCatId(catId);
     setExpenseAmount('');
     setExpenseCurrency(settings.baseCurrency || 'YER');
@@ -1536,6 +1551,7 @@ export function MuhasibSoftMobileView({
 
   const handleSubmitQuickExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnlyPhone) return;
     const val = Number(expenseAmount) || 0;
     if (val <= 0 || !onRecordQuickExpense) return;
     setExpenseSaving(true);
@@ -1599,6 +1615,7 @@ export function MuhasibSoftMobileView({
     party?: Party | null,
     preferredCurrency?: CurrencyCode
   ) => {
+    if (readOnlyPhone) return;
     setFabMenuOpen(false);
     setEntryDirection(direction);
     setEntryPartyId(party?.id || '');
@@ -1643,6 +1660,7 @@ export function MuhasibSoftMobileView({
 
   const handleSubmitQuickEntry = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnlyPhone) return;
     if (entrySaving || entrySubmitLockRef.current) return;
     if (!entryPartyObj) return;
     const nativeVal = Number((Number(entryAmount) || 0).toFixed(2));
@@ -2628,9 +2646,10 @@ export function MuhasibSoftMobileView({
                         )}
                       </div>
 
-                      {exp.account && onUpdateAccount && (
+                      {!readOnlyPhone && exp.account && onUpdateAccount && (
                         <button
                           type="button"
+                          data-amh-write="true"
                           onClick={(e) => {
                             e.stopPropagation();
                             openEditExpenseEditor(exp.account!);
@@ -2642,17 +2661,20 @@ export function MuhasibSoftMobileView({
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openExpenseModal(exp.id);
-                        }}
-                        title={`تسجيل مصروف سريع تحت ${exp.name}`}
-                        className="w-9 h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow-2xs touch-manipulation active:scale-95 transition-transform"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
+                      {!readOnlyPhone && (
+                        <button
+                          type="button"
+                          data-amh-write="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openExpenseModal(exp.id);
+                          }}
+                          title={`تسجيل مصروف سريع تحت ${exp.name}`}
+                          className="w-9 h-9 rounded-xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow-2xs touch-manipulation active:scale-95 transition-transform"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -2758,13 +2780,16 @@ export function MuhasibSoftMobileView({
                 <div className="py-10 px-4 text-center space-y-2">
                   <Users className="w-8 h-8 text-slate-300 mx-auto" />
                   <div className="text-xs font-bold text-slate-700">لا توجد حسابات مطابقة</div>
-                  <button
-                    type="button"
-                    onClick={() => openCreateAccountEditor()}
-                    className="mt-1 px-3 py-1.5 btn-gold text-[11px] font-bold rounded-lg"
-                  >
-                    + إضافة حساب جديد الآن
-                  </button>
+                  {!readOnlyPhone && (
+                    <button
+                      type="button"
+                      data-amh-write="true"
+                      onClick={() => openCreateAccountEditor()}
+                      className="mt-1 px-3 py-1.5 btn-gold text-[11px] font-bold rounded-lg"
+                    >
+                      + إضافة حساب جديد الآن
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 amh-mobile-gpu-list">
@@ -2818,6 +2843,7 @@ export function MuhasibSoftMobileView({
                         isSelected={multiSelectedIds.has(party.id)}
                         onLongPressSelect={handleLongPressSelectParty}
                         onToggleSelect={handleToggleSelectParty}
+                        readOnly={readOnlyPhone}
                       />
                     );
                   })}
@@ -2886,14 +2912,17 @@ export function MuhasibSoftMobileView({
                   </button>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => openQuickEntry('credit_receipt')}
-                className="min-h-[40px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 shrink-0 whitespace-nowrap touch-manipulation"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>سند</span>
-              </button>
+              {!readOnlyPhone && (
+                <button
+                  type="button"
+                  data-amh-write="true"
+                  onClick={() => openQuickEntry('credit_receipt')}
+                  className="min-h-[40px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 shrink-0 whitespace-nowrap touch-manipulation"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>سند</span>
+                </button>
+              )}
             </div>
             <div className="grid grid-cols-4 gap-1 items-stretch">
               {(
@@ -3162,23 +3191,26 @@ export function MuhasibSoftMobileView({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => openExpenseModal('home_expense')}
-              className="p-3.5 bg-white border border-rose-200 hover:border-rose-400 rounded-2xl text-right flex items-center gap-3 shadow-xs transition-colors"
-            >
-              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center shrink-0">
-                <Home className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="font-bold text-xs sm:text-sm text-slate-900">
-                  تسجيل مصروف البيت السريع
+            {!readOnlyPhone && (
+              <button
+                type="button"
+                data-amh-write="true"
+                onClick={() => openExpenseModal('home_expense')}
+                className="p-3.5 bg-white border border-rose-200 hover:border-rose-400 rounded-2xl text-right flex items-center gap-3 shadow-xs transition-colors"
+              >
+                <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center shrink-0">
+                  <Home className="w-5 h-5" />
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  يُخصم فوراً من الصندوق ويظهر في الكمبيوتر
+                <div className="min-w-0">
+                  <div className="font-bold text-xs sm:text-sm text-slate-900">
+                    تسجيل مصروف البيت السريع
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    يُخصم فوراً من الصندوق ويظهر في الكمبيوتر
+                  </div>
                 </div>
-              </div>
-            </button>
+              </button>
+            )}
 
             <button
               type="button"
@@ -3236,21 +3268,24 @@ export function MuhasibSoftMobileView({
               </div>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenSmartPdf}
-              className="p-3.5 bg-white border border-slate-200 hover:border-amber-400 rounded-2xl text-right flex items-center gap-3 shadow-xs transition-colors"
-            >
-              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
-                <Sparkles className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="font-bold text-xs sm:text-sm text-slate-900">
-                  استيراد حسابات من ملف PDF
+            {!readOnlyPhone && (
+              <button
+                type="button"
+                data-amh-write="true"
+                onClick={onOpenSmartPdf}
+                className="p-3.5 bg-white border border-slate-200 hover:border-amber-400 rounded-2xl text-right flex items-center gap-3 shadow-xs transition-colors"
+              >
+                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5" />
                 </div>
-                <div className="text-[11px] text-slate-500">استيراد ذكي للعملاء والأرصدة</div>
-              </div>
-            </button>
+                <div className="min-w-0">
+                  <div className="font-bold text-xs sm:text-sm text-slate-900">
+                    استيراد حسابات من ملف PDF
+                  </div>
+                  <div className="text-[11px] text-slate-500">استيراد ذكي للعملاء والأرصدة</div>
+                </div>
+              </button>
+            )}
 
             <button
               type="button"
@@ -3310,7 +3345,7 @@ export function MuhasibSoftMobileView({
                     <span className="font-mono-num tabular-nums truncate" dir="ltr">
                       {selectedParty.phone || 'بدون رقم'}
                     </span>
-                    {!isValidAutoTextPhone(selectedParty.phone, countryCode) && (
+                    {!readOnlyPhone && !isValidAutoTextPhone(selectedParty.phone, countryCode) && (
                       <ContactPickerButton
                         countryCode={countryCode}
                         parties={parties}
@@ -3329,33 +3364,40 @@ export function MuhasibSoftMobileView({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => openEditPartyEditor(selectedParty)}
-                  className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
-                  title="تعديل بيانات الحساب"
-                  aria-label="تعديل بيانات الحساب"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenEditOpening(selectedParty)}
-                  className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
-                  title="الرصيد الافتتاحي"
-                  aria-label="الرصيد الافتتاحي"
-                >
-                  <Wallet className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenScheduleModal(selectedParty)}
-                  className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
-                  title="إعدادات التذكير"
-                  aria-label="إعدادات التذكير"
-                >
-                  <Settings2 className="w-3.5 h-3.5" />
-                </button>
+                {!readOnlyPhone && (
+                  <>
+                    <button
+                      type="button"
+                      data-amh-write="true"
+                      onClick={() => openEditPartyEditor(selectedParty)}
+                      className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
+                      title="تعديل بيانات الحساب"
+                      aria-label="تعديل بيانات الحساب"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      data-amh-write="true"
+                      onClick={() => onOpenEditOpening(selectedParty)}
+                      className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
+                      title="الرصيد الافتتاحي"
+                      aria-label="الرصيد الافتتاحي"
+                    >
+                      <Wallet className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      data-amh-write="true"
+                      onClick={() => onOpenScheduleModal(selectedParty)}
+                      className="w-9 h-9 rounded-xl amh-header-btn border flex items-center justify-center touch-manipulation"
+                      title="إعدادات التذكير"
+                      aria-label="إعدادات التذكير"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => onOpenStatementModal(selectedParty)}
@@ -3404,28 +3446,30 @@ export function MuhasibSoftMobileView({
               style={swipeDragX ? { transform: `translateX(${swipeDragX}px)` } : undefined}
             >
               <div className="max-w-5xl mx-auto space-y-2">
-                {/* Row 1: + له (سند قبض) | + عليه (سند صرف) — Tactile Primary CTAs */}
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openQuickEntry('credit_receipt', selectedParty)}
-                    className="min-h-[44px] px-3 py-2 bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white rounded-xl font-extrabold text-xs whitespace-nowrap inline-flex items-center justify-center gap-1.5 shadow-sm border border-emerald-400/30 touch-manipulation active:scale-[0.98] transition-all"
-                  >
-                    <ArrowDownLeft className="w-4 h-4 shrink-0" />
-                    <span>+ له (سند قبض)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openQuickEntry('debit_charge', selectedParty)}
-                    className="min-h-[44px] px-3 py-2 bg-gradient-to-b from-rose-500 to-red-600 hover:from-red-600 hover:to-red-700 text-white rounded-xl font-extrabold text-xs whitespace-nowrap inline-flex items-center justify-center gap-1.5 shadow-sm border border-rose-400/30 touch-manipulation active:scale-[0.98] transition-all"
-                  >
-                    <ArrowUpRight className="w-4 h-4 shrink-0" />
-                    <span>
-                      + عليه (<span className="hidden sm:inline">صرف / دين</span>
-                      <span className="sm:hidden">سند صرف</span>)
-                    </span>
-                  </button>
-                </div>
+                {/* Row 1: + له (سند قبض) | + عليه (سند صرف) — Tactile Primary CTAs (Desktop/Master only) */}
+                {!readOnlyPhone && (
+                  <div className="grid grid-cols-2 gap-2" data-amh-write="true">
+                    <button
+                      type="button"
+                      onClick={() => openQuickEntry('credit_receipt', selectedParty)}
+                      className="min-h-[44px] px-3 py-2 bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white rounded-xl font-extrabold text-xs whitespace-nowrap inline-flex items-center justify-center gap-1.5 shadow-sm border border-emerald-400/30 touch-manipulation active:scale-[0.98] transition-all"
+                    >
+                      <ArrowDownLeft className="w-4 h-4 shrink-0" />
+                      <span>+ له (سند قبض)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openQuickEntry('debit_charge', selectedParty)}
+                      className="min-h-[44px] px-3 py-2 bg-gradient-to-b from-rose-500 to-red-600 hover:from-red-600 hover:to-red-700 text-white rounded-xl font-extrabold text-xs whitespace-nowrap inline-flex items-center justify-center gap-1.5 shadow-sm border border-rose-400/30 touch-manipulation active:scale-[0.98] transition-all"
+                    >
+                      <ArrowUpRight className="w-4 h-4 shrink-0" />
+                      <span>
+                        + عليه (<span className="hidden sm:inline">صرف / دين</span>
+                        <span className="sm:hidden">سند صرف</span>)
+                      </span>
+                    </button>
+                  </div>
+                )}
 
                 {/* Row 2: 3-Currency Balance Summary Cards (always immediately visible) */}
                 <div className="grid grid-cols-3 gap-1.5">
@@ -3707,8 +3751,12 @@ export function MuhasibSoftMobileView({
                             <button
                               key={opt.id}
                               type="button"
-                              onClick={() => void onQuickFrequencyChange(selectedParty, opt.id)}
-                              className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation ${
+                              disabled={readOnlyPhone}
+                              onClick={() => {
+                                if (readOnlyPhone) return;
+                                void onQuickFrequencyChange(selectedParty, opt.id);
+                              }}
+                              className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation disabled:opacity-60 disabled:cursor-not-allowed ${
                                 active
                                   ? opt.id === 'none'
                                     ? 'bg-slate-800 text-white border-slate-700'
@@ -3783,14 +3831,16 @@ export function MuhasibSoftMobileView({
                               <button
                                 key={opt.id}
                                 type="button"
-                                onClick={() =>
+                                disabled={readOnlyPhone}
+                                onClick={() => {
+                                  if (readOnlyPhone) return;
                                   void onQuickSmsFrequencyChange(
                                     selectedParty,
                                     opt.id,
                                     smsAutoScheduleSimSlot
-                                  )
-                                }
-                                className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation ${
+                                  );
+                                }}
+                                className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation disabled:opacity-60 disabled:cursor-not-allowed ${
                                   active
                                     ? opt.id === 'none'
                                       ? 'bg-slate-800 text-white border-slate-700'
@@ -3951,9 +4001,10 @@ export function MuhasibSoftMobileView({
                   </div>
                 </div>
               </div>
-              {selectedExpenseItem.account && onUpdateAccount && (
+              {!readOnlyPhone && selectedExpenseItem.account && onUpdateAccount && (
                 <button
                   type="button"
+                  data-amh-write="true"
                   onClick={() => openEditExpenseEditor(selectedExpenseItem.account!)}
                   className="px-2.5 h-8 rounded-lg amh-header-btn border text-xs font-bold inline-flex items-center gap-1"
                 >
@@ -3964,14 +4015,17 @@ export function MuhasibSoftMobileView({
             </header>
 
             <div className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 py-2 space-y-2">
-              <button
-                type="button"
-                onClick={() => openExpenseModal(selectedExpenseItem.id)}
-                className="w-full max-w-4xl mx-auto min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-2xs"
-              >
-                <Plus className="w-4 h-4" />
-                <span>تسجيل صرف جديد تحت «{selectedExpenseItem.name}»</span>
-              </button>
+              {!readOnlyPhone && (
+                <button
+                  type="button"
+                  data-amh-write="true"
+                  onClick={() => openExpenseModal(selectedExpenseItem.id)}
+                  className="w-full max-w-4xl mx-auto min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-2xs"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>تسجيل صرف جديد تحت «{selectedExpenseItem.name}»</span>
+                </button>
+              )}
               <div className="grid grid-cols-3 gap-1.5">
                 {(['YER', 'SAR', 'USD'] as CurrencyCode[]).map((cur) => (
                   <div
@@ -5141,7 +5195,8 @@ export function MuhasibSoftMobileView({
       {/* ================================================================= */}
       {/* FLOATING AL-MUHASIB SOFT SPEED-DIAL FAB (+ عملية / مصروف / حساب)   */}
       {/* ================================================================= */}
-      {!anyFullSheetOpen &&
+      {!readOnlyPhone &&
+        !anyFullSheetOpen &&
         !multiSelectMode &&
         !seqQueue.queue &&
         (bottomTab === 'accounts' || bottomTab === 'movements') && (

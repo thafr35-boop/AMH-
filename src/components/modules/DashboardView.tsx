@@ -45,6 +45,7 @@ import {
   Voucher,
   WorkspaceSettings,
 } from '../../types/amh';
+import { isPhoneReadOnlyMode } from '../../lib/appMode';
 import {
   computeAllAccountsBalancesMap,
   computeCashboxBalancesExact,
@@ -116,13 +117,19 @@ export function DashboardView({
 }: Props) {
   const currency = settings.baseCurrency;
   const today = todayISO();
+  const phoneReadOnly = isPhoneReadOnlyMode();
+
+  const activeInvoicesList = useMemo(() => invoices.filter(isInvoiceActive), [invoices]);
+  const activeVouchersList = useMemo(() => vouchers.filter(isVoucherActive), [vouchers]);
+  const activeProductsList = useMemo(() => products.filter(isRecordActive), [products]);
+  const activeRepairsList = useMemo(() => repairs.filter(isRepairActive), [repairs]);
 
   const metrics = useMemo(() => {
     const activeAccounts = accounts.filter(isRecordActive);
     const activeParties = parties.filter(isRecordActive);
-    const activeInvoices = invoices.filter(isInvoiceActive);
-    const activeVouchers = vouchers.filter(isVoucherActive);
-    const activeRepairsAll = repairs.filter(isRepairActive);
+    const activeInvoices = activeInvoicesList;
+    const activeVouchers = activeVouchersList;
+    const activeRepairsAll = activeRepairsList;
     const baseCur: CurrencyCode = settings.baseCurrency || 'YER';
     const ratesMap = getEffectiveRates(settings);
 
@@ -200,7 +207,7 @@ export function DashboardView({
         sparePartsInv: Math.max(0, getAccEstimatedBase('1302')),
       },
     };
-  }, [accounts, parties, vouchers, settings, products, imeis, invoices, repairs, installments, today]);
+  }, [accounts, parties, activeVouchersList, settings, activeProductsList, imeis, activeInvoicesList, activeRepairsList, installments, today]);
 
   const chartData = useMemo(() => {
     const walletsTotal = metrics.cashboxBalances
@@ -216,7 +223,11 @@ export function DashboardView({
     ];
   }, [metrics.mainCash, metrics.cashboxBalances, metrics.chartBalances]);
 
-  const isEmptyWorkspace = accounts.length === 0 && products.length === 0 && invoices.length === 0;
+  const isEmptyWorkspace =
+    !phoneReadOnly &&
+    accounts.filter(isRecordActive).length === 0 &&
+    activeProductsList.length === 0 &&
+    activeInvoicesList.length === 0;
 
   return (
     <div className="space-y-5">
@@ -266,24 +277,26 @@ export function DashboardView({
             </span>
             <span>·</span>
             <span>
-              <span className="font-mono-num text-[#D4AF37] font-semibold">{vouchers.length}</span>{' '}
+              <span className="font-mono-num text-[#D4AF37] font-semibold">{activeVouchersList.length}</span>{' '}
               قيد مرحّل
             </span>
             <span>·</span>
             <span>
-              <span className="font-mono-num text-slate-900 font-semibold">{invoices.length}</span>{' '}
+              <span className="font-mono-num text-slate-900 font-semibold">{activeInvoicesList.length}</span>{' '}
               فاتورة مسجلة
             </span>
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => (onQuickAction ? onQuickAction('new_sale') : onNavigate('invoices'))}
-          className="px-5 py-2.5 text-sm btn-gold rounded-xl flex items-center gap-2 whitespace-nowrap shadow-xs"
-        >
-          <Plus className="w-4 h-4" />
-          <span>فاتورة مبيعات جديدة</span>
-        </button>
+        {!phoneReadOnly && (
+          <button
+            type="button"
+            onClick={() => (onQuickAction ? onQuickAction('new_sale') : onNavigate('invoices'))}
+            className="px-5 py-2.5 text-sm btn-gold rounded-xl flex items-center gap-2 whitespace-nowrap shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>فاتورة مبيعات جديدة</span>
+          </button>
+        )}
       </div>
 
       {/* Quick 1-Tap Main Modules Grid */}
@@ -470,10 +483,10 @@ export function DashboardView({
             {canViewCostAndProfit ? 'قيمة المخزون الحالية وأجهزة IMEI' : 'حالة المخزون وأجهزة IMEI'}
           </div>
           <div className="font-mono-num text-2xl font-bold text-slate-900" dir="ltr">
-            {canViewCostAndProfit ? formatMoney(metrics.inventoryVal, currency) : `${products.length} صنف`}
+            {canViewCostAndProfit ? formatMoney(metrics.inventoryVal, currency) : `${activeProductsList.length} صنف`}
           </div>
           <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-2 border-t border-slate-200">
-            <span>{products.length} صنف مسجل</span>
+            <span>{activeProductsList.length} صنف مسجل</span>
             <span>·</span>
             <span>{metrics.availableImeis} IMEI جاهز للبيع</span>
           </div>
@@ -772,7 +785,7 @@ export function DashboardView({
               سجل الفواتير
             </button>
           </div>
-          {invoices.length === 0 ? (
+          {activeInvoicesList.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               لم تصدر فواتير بعد. ابدأ بإصدار أول فاتورة بيع أو شراء.
             </div>
@@ -788,7 +801,7 @@ export function DashboardView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {invoices.slice(0, 5).map((inv) => (
+                  {activeInvoicesList.slice(0, 5).map((inv) => (
                     <tr
                       key={inv.id}
                       onClick={() => onPreviewInvoice(inv)}
@@ -836,7 +849,7 @@ export function DashboardView({
               ورشة الصيانة
             </button>
           </div>
-          {repairs.length === 0 ? (
+          {activeRepairsList.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               لا توجد بطاقات صيانة مسجلة حالياً.
             </div>
@@ -852,7 +865,7 @@ export function DashboardView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {repairs.slice(0, 5).map((rep) => (
+                  {activeRepairsList.slice(0, 5).map((rep) => (
                     <tr
                       key={rep.id}
                       onClick={() => onNavigate('maintenance')}

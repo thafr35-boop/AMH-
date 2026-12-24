@@ -1308,7 +1308,7 @@ export const DEBT_CHANNEL_LABELS: Record<DebtReminderChannel, string> = {
   both: 'واتساب + رسائل نصية',
 };
 
-export const LATEST_APP_VERSION = '2.44.4';
+export const LATEST_APP_VERSION = '2.45.0';
 
 function getRuntimeLiveAppVersion(): string {
   try {

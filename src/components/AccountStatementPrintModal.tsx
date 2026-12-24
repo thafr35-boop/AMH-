@@ -1062,7 +1062,7 @@ export function AccountStatementPrintModal({
       className="amh-print-portal fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
       dir="rtl"
     >
-      <div className="bg-white rounded-xl border border-slate-200 w-full max-w-6xl max-h-[95vh] flex flex-col overflow-hidden print-only-container">
+      <div className="bg-white rounded-xl border border-slate-200 w-full max-w-6xl max-h-[95dvh] flex flex-col overflow-hidden print-only-container">
         {/* Top Action & Crystal Filter Toolbar (Hidden in Print) */}
         <div className="no-print px-5 py-3.5 border-b border-slate-200 bg-slate-50 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

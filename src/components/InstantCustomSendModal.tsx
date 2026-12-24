@@ -274,7 +274,7 @@ export function InstantCustomSendModal({
       className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1 sm:p-2.5"
       dir="rtl"
     >
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-[98vw] 2xl:max-w-[1520px] max-h-[96vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-[98vw] 2xl:max-w-[1520px] max-h-[96dvh] flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 bg-emerald-800 text-white flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">

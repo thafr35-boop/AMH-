@@ -1663,7 +1663,7 @@ export function PdfVoucherImportModal({
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
       dir="rtl"
     >
-      <div className="bg-[#181A1E] text-[#F8F9FA] border border-[#D9B23B]/40 rounded-2xl w-full max-w-6xl max-h-[93vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-[#181A1E] text-[#F8F9FA] border border-[#D9B23B]/40 rounded-2xl w-full max-w-6xl max-h-[93dvh] flex flex-col overflow-hidden shadow-2xl">
         {/* Header — Graphite & Metallic Gold */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-[#343842] flex items-center justify-between gap-3 bg-[#14161A]">
           <div className="min-w-0">
@@ -2644,7 +2644,7 @@ export function PdfVoucherImportModal({
               </button>
             </div>
 
-            <div className="p-4 space-y-3 text-xs max-h-[60vh] overflow-y-auto">
+            <div className="p-4 space-y-3 text-xs max-h-[60dvh] overflow-y-auto">
               <p className="text-slate-200 leading-relaxed">
                 بعض السندات المحددة للاستيراد تطابق سندات محفوظة مسبقاً في النظام{' '}
                 <strong className="text-amber-300">بنفس المبلغ ونفس التاريخ</strong>. هل تريد تخطي السندات المكررة أم متابعة إضافتها؟

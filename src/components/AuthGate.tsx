@@ -32,6 +32,7 @@ import {
   type MobileAuthBridgeSession,
 } from '../lib/mobileAuthBridge';
 import { saveCachedUserSession } from '../lib/offlineAuth';
+import { suppressBeforeUnloadTemporarily } from '../lib/navigationSafety';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 
 interface Props {
@@ -295,6 +296,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
         popup.focus();
       } else {
         // If popup was blocked, navigate directly (DesktopAuthBridge returns straight back to localhost:45731 with hash tokens)
+        suppressBeforeUnloadTemporarily(6000);
         window.location.href = session.chromeFallbackUrl;
       }
     } catch (err) {
