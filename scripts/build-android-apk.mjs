@@ -800,12 +800,17 @@ function buildCapacitorApk(spec, version, versionCode) {
       injectDebtCollectorBoot: spec.isDebtCollector,
     });
 
-    execSync('npm install --no-audit --no-fund', { cwd: workDir, stdio: 'inherit' });
+    execSync('npm install --legacy-peer-deps --no-audit --no-fund', { cwd: workDir, stdio: 'inherit' });
     execSync('npx cap add android', { cwd: workDir, stdio: 'inherit' });
     patchAndroidProject(workDir, spec, version, versionCode);
     execSync('npx cap sync android', { cwd: workDir, stdio: 'inherit' });
 
     const androidDir = path.join(workDir, 'android');
+    const sdkDir = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
+    if (sdkDir && fs.existsSync(sdkDir) && !fs.existsSync(path.join(androidDir, 'local.properties'))) {
+      const escapedSdk = sdkDir.replace(/\\/g, '\\\\').replace(/:/g, '\\:');
+      fs.writeFileSync(path.join(androidDir, 'local.properties'), `sdk.dir=${escapedSdk}\n`, 'utf8');
+    }
     const gradlewPath = path.join(androidDir, 'gradlew');
     if (fs.existsSync(gradlewPath)) {
       fs.chmodSync(gradlewPath, 0o755);
