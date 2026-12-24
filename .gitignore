@@ -6,4 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
-
+.amh-wa-sessions/
+.amh-sync-relay/

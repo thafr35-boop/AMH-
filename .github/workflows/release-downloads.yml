@@ -1,0 +1,53 @@
+name: Publish AMH Desktop EXE & Android APK Releases
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'public/downloads/**'
+      - 'version-meta.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read app version
+        id: meta
+        run: |
+          VER=$(node -e "const fs=require('fs'); const v=JSON.parse(fs.readFileSync('version-meta.json','utf8')).version || '2.44.4'; console.log(v.trim());")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Verify binaries exist
+        run: |
+          ls -lh public/downloads/
+          test -f public/downloads/AMH-Accounting-Setup.exe
+          test -f public/downloads/AMH-Accounting.exe
+          test -f public/downloads/AMH-Accounting.apk
+          test -f public/downloads/AMH-Debt-Collector.apk
+
+      - name: Create or Update GitHub Release with EXE & APK assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "AMH Accounting ${{ steps.meta.outputs.tag }}"
+          body: |
+            إصدار نظام **AMH للمحاسبة** (${{ steps.meta.outputs.tag }})
+            - تثبيت ويندوز: `AMH-Accounting-Setup.exe` / `AMH-Accounting.exe`
+            - تطبيق أندرويد: `AMH-Accounting.apk`
+            - تطبيق التحصيل: `AMH-Debt-Collector.apk`
+          files: |
+            public/downloads/AMH-Accounting-Setup.exe
+            public/downloads/AMH-Accounting.exe
+            public/downloads/AMH-Accounting.apk
+            public/downloads/AMH-Debt-Collector.apk
+          make_latest: true
