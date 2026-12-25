@@ -199,7 +199,28 @@ function flushListeners(): void {
   });
 }
 
+let notifyBatchDepth = 0;
+let notifyPendingAfterBatch = false;
+
+export function beginEmbeddedDbBatch(): void {
+  notifyBatchDepth += 1;
+}
+
+export function endEmbeddedDbBatch(immediate = false): void {
+  if (notifyBatchDepth > 0) {
+    notifyBatchDepth -= 1;
+  }
+  if (notifyBatchDepth === 0 && notifyPendingAfterBatch) {
+    notifyPendingAfterBatch = false;
+    notifyListeners(immediate);
+  }
+}
+
 function notifyListeners(immediate = false): void {
+  if (notifyBatchDepth > 0) {
+    notifyPendingAfterBatch = true;
+    return;
+  }
   if (typeof window === 'undefined' || immediate) {
     flushListeners();
     return;
@@ -1871,31 +1892,7 @@ export async function replaceAllCollectionsFromComputerSnapshot(params: {
     }
     const incomingList = collections[col] || [];
     const byId = new Map<string, Record<string, unknown>>();
-    const seenSecondaryKeys = new Map<string, string>();
-    const extractSecondaryKey = (docId: string, d: Record<string, unknown>): string => {
-      if (col === 'invoices' && d.invoiceNo) {
-        return `inv:${String(d.invoiceType || d.type || '').trim()}:${String(d.invoiceNo).trim().toUpperCase()}`;
-      }
-      if (col === 'vouchers' && d.voucherNo) {
-        return `vch:${String(d.voucherType || d.type || '').trim()}:${String(d.voucherNo).trim().toUpperCase()}`;
-      }
-      if (col === 'repairs' && d.ticketNo) {
-        return `rep:${String(d.ticketNo).trim().toUpperCase()}`;
-      }
-      if (col === 'accounts' && d.code) {
-        return `acc:${String(d.code).trim().toUpperCase()}`;
-      }
-      if (col === 'imeis' && d.imei) {
-        return `imei:${String(d.imei).trim().toUpperCase()}`;
-      }
-      if (col === 'quotations' && d.quotationNo) {
-        return `quo:${String(d.quotationNo).trim().toUpperCase()}`;
-      }
-      if (col === 'installments' && d.contractNo) {
-        return `ins:${String(d.contractNo).trim().toUpperCase()}`;
-      }
-      return docId;
-    };
+    const accountsByCode = new Map<string, { id: string; rec: Record<string, unknown> }>();
 
     for (const item of incomingList) {
       if (!item?.id || !item.data) continue;
@@ -1907,28 +1904,29 @@ export async function replaceAllCollectionsFromComputerSnapshot(params: {
         ownerId: uid,
         isDeleted: false,
       };
-      const secKey = extractSecondaryKey(item.id, record);
-      const prevId = secKey !== item.id ? seenSecondaryKeys.get(secKey) : undefined;
-      if (prevId && prevId !== item.id) {
-        const prevRec = byId.get(prevId);
-        const prevCancelled = prevRec?.status === 'reversed' || prevRec?.status === 'cancelled';
-        const curCancelled = record.status === 'reversed' || record.status === 'cancelled';
-        const prevTs = Number(Date.parse(String(prevRec?.updatedAt || prevRec?.createdAt || ''))) || 0;
-        const curTs = Number(Date.parse(String(record.updatedAt || record.createdAt || ''))) || 0;
-        const curWins =
-          (!curCancelled && prevCancelled) ||
-          (curCancelled === prevCancelled && curTs >= prevTs);
-        if (curWins) {
-          byId.delete(prevId);
+      // Mirror PC readEmbeddedWorkspaceData: ONLY `accounts` deduplicates by code
+      // (preferring non-zero balance over 0-balance seeded placeholders).
+      // All other collections (invoices, vouchers, repairs, imeis, quotations, installments,
+      // parties, etc.) MUST be preserved verbatim by unique doc `id` so Phone matches PC 1:1
+      // with zero silently dropped records and zero balance checksum drift.
+      if (col === 'accounts' && record.code) {
+        const codeKey = String(record.code).trim();
+        const prev = accountsByCode.get(codeKey);
+        if (!prev) {
+          accountsByCode.set(codeKey, { id: item.id, rec: record });
           byId.set(item.id, record);
-          seenSecondaryKeys.set(secKey, item.id);
+        } else {
+          const prevBal = Math.abs(Number(prev.rec.balance) || 0);
+          const curBal = Math.abs(Number(record.balance) || 0);
+          if (curBal > prevBal) {
+            byId.delete(prev.id);
+            byId.set(item.id, record);
+            accountsByCode.set(codeKey, { id: item.id, rec: record });
+          }
         }
         continue;
       }
       byId.set(item.id, record);
-      if (secKey !== item.id) {
-        seenSecondaryKeys.set(secKey, item.id);
-      }
     }
 
     for (const [docId, rec] of byId.entries()) {

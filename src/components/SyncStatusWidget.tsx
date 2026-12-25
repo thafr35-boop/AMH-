@@ -1026,6 +1026,20 @@ export function SyncStatusWidget({
                       ))}
                     </div>
                   )}
+                  {!isPcPrimary && !hasDriftWarning && onWipePhoneAndPullFromPc && (
+                    <button
+                      type="button"
+                      disabled={syncState.syncingNow || wipingPhoneCache}
+                      onClick={() => {
+                        setPushFeedback(null);
+                        setConfirmWipeModalOpen(true);
+                      }}
+                      className="w-full py-1.5 px-2.5 rounded-md bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold text-[10.5px] inline-flex items-center justify-center gap-1.5"
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 ${wipingPhoneCache ? 'animate-spin' : ''}`} />
+                      <span>تحديث ومطابقة من الكمبيوتر الآن</span>
+                    </button>
+                  )}
                 </div>
               )}
               {syncState.syncToast && (

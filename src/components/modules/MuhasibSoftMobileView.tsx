@@ -112,6 +112,7 @@ import {
 } from '../../lib/appMode';
 import { getPhoneOperationLabel } from '../../lib/syncEngine';
 import { compareDocsNewestFirst } from '../../lib/docSorting';
+import { isRecordActive } from '../../utils/balanceEngine';
 
 export interface MobileSyncStatusInfo {
   isOnline: boolean;
@@ -892,7 +893,8 @@ export function MuhasibSoftMobileView({
 
   // All Expense Items (built-in EXPENSE_CATEGORIES including مصروف البيت + any user-created expense accounts)
   const expenseItems = useMemo(() => {
-    const accountByCode = new Map(accounts.map((a) => [a.code, a]));
+    const activeAccounts = accounts.filter(isRecordActive);
+    const accountByCode = new Map(activeAccounts.map((a) => [a.code, a]));
     const builtInCodes = new Set(EXPENSE_CATEGORIES.map((c) => c.accountCode));
 
     const computeExpenseTotals = (code: string) => {
@@ -935,7 +937,7 @@ export function MuhasibSoftMobileView({
     });
 
     // Include custom user-created expense accounts under 5xxx
-    for (const acc of accounts) {
+    for (const acc of activeAccounts) {
       if (
         acc.type === 'expense' &&
         !acc.isGroup &&
@@ -1262,7 +1264,7 @@ export function MuhasibSoftMobileView({
       totals[c].net = Number((totals[c].receivable - totals[c].payable).toFixed(2));
     });
     return totals;
-  }, [categoryTab, parties, partyMultiCurrencyMap, expenseItems]);
+  }, [categoryTab, activeParties, partyMultiCurrencyMap, expenseItems]);
 
   const activeTotalCurrency: CurrencyCode =
     currencyTab === 'ALL' ? settings.baseCurrency || 'YER' : currencyTab;
@@ -2151,6 +2153,12 @@ export function MuhasibSoftMobileView({
                 ? 'غير متصل بالإنترنت'
                 : wipingMobileSync
                 ? 'جارٍ المطابقة الكاملة من الكمبيوتر...'
+                : syncState?.syncingNow && isDevOriginMismatch
+                ? 'جارٍ المزامنة — تنبيه: الخادم تطويري (ais-dev)'
+                : syncState?.syncingNow && isChecksumMismatch
+                ? 'جارٍ المزامنة — يوجد عدم تطابق في الأرصدة'
+                : syncState?.syncingNow && syncState?.syncError
+                ? 'جارٍ إعادة المحاولة — تعذر المزامنة السابقة'
                 : syncState?.syncingNow
                 ? 'جارٍ مزامنة الهاتف ↔ الكمبيوتر...'
                 : isDevOriginMismatch

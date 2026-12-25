@@ -28,6 +28,7 @@ import {
   computeAllAccountsMultiCurrencyMap,
 } from '../lib/multiCurrencyStatement';
 import { nearlyEqual, parseSafeAmount, roundMoney, safeSub } from '../lib/accountingMath';
+import { isInvoiceActive, isRecordActive, isVoucherActive } from '../utils/balanceEngine';
 
 interface ShiftCloseRecord {
   id: string;
@@ -96,12 +97,20 @@ export function QuickCashboxCloseModal({
   }, [open]);
 
   const bookBalances = useMemo(() => {
+    const activeAccounts = accounts.filter(isRecordActive);
+    const activeVouchers = vouchers.filter(isVoucherActive);
+    const activeInvoices = invoices.filter(isInvoiceActive);
     const code = getCashboxAccountCode(cashbox);
-    const acc = accounts.find((a) => a.code === code);
-    const allMap = computeAllAccountsMultiCurrencyMap(accounts, vouchers, invoices, settings);
+    const acc = activeAccounts.find((a) => a.code === code);
+    const allMap = computeAllAccountsMultiCurrencyMap(
+      activeAccounts,
+      activeVouchers,
+      activeInvoices,
+      settings
+    );
     const res =
       allMap.get(code) ||
-      computeAccountMultiCurrencyBalances(acc, vouchers, invoices, settings, code);
+      computeAccountMultiCurrencyBalances(acc, activeVouchers, activeInvoices, settings, code);
     return {
       YER: roundMoney(res.YER?.closingBalance || 0, 0),
       SAR: roundMoney(res.SAR?.closingBalance || 0, 2),

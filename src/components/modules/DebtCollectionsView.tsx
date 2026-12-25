@@ -567,7 +567,10 @@ export function DebtCollectionsView({
   // PARTIES & MULTI-CURRENCY COMPUTATIONS (SHOW ALL CUSTOMERS COMPLETELY!)
   // =========================================================================
   const customerAccounts = useMemo(
-    () => parties.filter((p) => p.partyType !== 'supplier'),
+    () =>
+      parties.filter(
+        (p) => (p as { isDeleted?: boolean }).isDeleted !== true && p.partyType !== 'supplier'
+      ),
     [parties]
   );
 
@@ -698,7 +701,10 @@ export function DebtCollectionsView({
   }, [customerAccounts, parties.length, partyMultiCurrencyMap, autoTasks, realToday]);
 
   const displayedParties = useMemo(() => {
-    const source = filter === 'all_parties' ? parties : customerAccounts;
+    const source =
+      filter === 'all_parties'
+        ? parties.filter((p) => (p as { isDeleted?: boolean }).isDeleted !== true)
+        : customerAccounts;
     const q = debouncedSearch.trim().toLowerCase();
     return source
       .filter((c) => {

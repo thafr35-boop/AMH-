@@ -92,9 +92,11 @@ import {
 } from '../lib/standardAccounts';
 import {
   adoptOtherOwnerRecordsIntoCurrentUid,
+  beginEmbeddedDbBatch,
   clearPendingCloudOps,
   type EmbeddedBatchOp,
   type EmbeddedCollectionName,
+  endEmbeddedDbBatch,
   enqueuePendingCloudOps,
   flushEmbeddedDbPersist,
   getDeltaWatermark,
@@ -3201,15 +3203,20 @@ export function useAmhData(
       const prefs = getSyncSafetyPreferences();
 
       if (effectivePullRes.mode === 'delta' && Array.isArray(effectivePullRes.events)) {
-        for (const ev of effectivePullRes.events) {
-          if (options?.skipCollections?.has(ev.collection)) {
-            if (ev.seq > getStoredRelaySeq(targetUid)) {
-              setStoredRelaySeq(targetUid, ev.seq);
+        beginEmbeddedDbBatch();
+        try {
+          for (const ev of effectivePullRes.events) {
+            if (options?.skipCollections?.has(ev.collection)) {
+              if (ev.seq > getStoredRelaySeq(targetUid)) {
+                setStoredRelaySeq(targetUid, ev.seq);
+              }
+              continue;
             }
-            continue;
+            await applyRelayDeltaEvent(targetUid, ev);
+            appliedCount += 1;
           }
-          await applyRelayDeltaEvent(targetUid, ev);
-          appliedCount += 1;
+        } finally {
+          endEmbeddedDbBatch(true);
         }
       } else if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
         const canVerbatimReplaceOnMobile =
@@ -3290,6 +3297,8 @@ export function useAmhData(
             }
           }
 
+          beginEmbeddedDbBatch();
+          try {
           for (const [col, items] of Object.entries(effectivePullRes.collections)) {
             if (options?.skipCollections?.has(col)) continue;
             if (col === 'autotext') {
@@ -3370,6 +3379,9 @@ export function useAmhData(
                 }
               }
             }
+          }
+          } finally {
+            endEmbeddedDbBatch(true);
           }
 
           // Heal Relay if it still held stale upserts for records that PC deleted/trashed
