@@ -72,6 +72,8 @@ import {
   sendBackgroundWaMessage,
   subscribeBackgroundWaStatus,
 } from './lib/whatsappBackgroundClient';
+import { PreSendConfirmModal } from './components/PreSendConfirmModal';
+import { requestSendConfirmation } from './lib/preSendConfirmBus';
 import { generateInvoiceImageBlob } from './lib/documentImage';
 import {
   AmhThemeMode,
@@ -1465,6 +1467,43 @@ function AmhShell({
             data.settings
           );
           if (splitTargets.length > 1) {
+            const sendableTargets = splitTargets
+              .map((item) => {
+                const rawP =
+                  item.partyPhone ||
+                  item.party?.phone ||
+                  data.settings.whatsappFallbackPhone ||
+                  '';
+                const cleanedP = cleanPhoneForSave(rawP, data.settings.whatsappCountryCode);
+                const msg = buildVoucherWhatsAppMessage(item.scopedVoucher, data.settings, {
+                  party: item.party,
+                  invoices: invoicesWithCurrent,
+                  vouchers: vouchersWithCurrent,
+                  includeTotalsSummary: true,
+                });
+                return { item, cleanedP, msg };
+              })
+              .filter((x) => x.cleanedP && x.cleanedP.replace(/\D/g, '').length >= 7);
+
+            if (sendableTargets.length > 0) {
+              const approved = await requestSendConfirmation({
+                channel: 'whatsapp',
+                channelLabel: 'واتساب بالخلفية (سند متعدد)',
+                title: `هل تريد إرسال السند ${target.voucher.voucherNo} عبر واتساب؟`,
+                recipientLabel: `سند متعدد الأطراف (${sendableTargets.length} مستلم)`,
+                recipientCount: sendableTargets.length,
+                recipientsPreview: sendableTargets
+                  .slice(0, 5)
+                  .map((x) => `${x.item.partyName} (+${x.cleanedP})`),
+                previewText: sendableTargets[0].msg,
+                isAutomatic: true,
+                dedupeKey: `voucher_multi_auto_${target.voucher.id}`,
+              });
+              if (!approved) {
+                return;
+              }
+            }
+
             dispatchSystemBarNotification(
               'إرسال سند متعدد عبر واتساب — AMH',
               `جارٍ الإرسال التلقائي للسند ${target.voucher.voucherNo} إلى (${splitTargets.length}) عملاء...`,
@@ -1494,7 +1533,8 @@ function AmhShell({
               const res = await sendBackgroundWaMessage(
                 cleanedP,
                 msg,
-                data.settings.whatsappCountryCode
+                data.settings.whatsappCountryCode,
+                { skipConfirm: true }
               );
               if (res.ok && res.phone) {
                 sentCount += 1;
@@ -1593,6 +1633,37 @@ function AmhShell({
                 )
               : buildRepairWhatsAppMessage(target.repair, data.settings, messageOverrides);
 
+          const recipientNameForConfirm =
+            resolvedParty?.name ||
+            (target.kind === 'invoice'
+              ? target.invoice.partyName
+              : target.kind === 'voucher'
+              ? singleScopedVoucher?.partyName || target.voucher.partyName || 'العميل / المستلم'
+              : target.repair.customerName);
+          const confirmDocId =
+            target.kind === 'invoice'
+              ? target.invoice.id
+              : target.kind === 'voucher'
+              ? target.voucher.id
+              : target.repair.id;
+          const approvedSingle = await requestSendConfirmation({
+            channel: target.kind === 'invoice' ? 'whatsapp_image' : 'whatsapp',
+            channelLabel:
+              target.kind === 'invoice'
+                ? 'واتساب (صورة الفاتورة + النص)'
+                : 'واتساب بالخلفية',
+            title: `هل تريد إرسال ${docLabel} عبر واتساب؟`,
+            recipientLabel: recipientNameForConfirm,
+            recipientPhone: `+${cleanedPhone}`,
+            previewText: msg,
+            attachmentLabel: target.kind === 'invoice' ? `صورة ${docLabel}` : undefined,
+            isAutomatic: true,
+            dedupeKey: `doc_auto_${target.kind}_${confirmDocId}`,
+          });
+          if (!approvedSingle) {
+            return;
+          }
+
           dispatchSystemBarNotification(
             'إرسال واتساب بالخلفية — AMH',
             target.kind === 'invoice'
@@ -1619,21 +1690,24 @@ function AmhShell({
                 cleanedPhone,
                 invoiceImg.blob,
                 msg,
-                data.settings.whatsappCountryCode
+                data.settings.whatsappCountryCode,
+                { skipConfirm: true }
               );
               sentWithImage = res.ok;
             } else {
               res = await sendBackgroundWaMessage(
                 cleanedPhone,
                 msg,
-                data.settings.whatsappCountryCode
+                data.settings.whatsappCountryCode,
+                { skipConfirm: true }
               );
             }
           } else {
             res = await sendBackgroundWaMessage(
               cleanedPhone,
               msg,
-              data.settings.whatsappCountryCode
+              data.settings.whatsappCountryCode,
+              { skipConfirm: true }
             );
           }
 
@@ -3599,15 +3673,15 @@ function AmhShell({
       {/* F1–F12 Quick Keyboard Shortcuts Reference Modal */}
       {shortcutsGuideOpen && (
         <div
-          className="amh-backdrop-fade fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 no-print"
+          className="amh-backdrop-fade fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto no-print"
           dir="rtl"
           onClick={() => setShortcutsGuideOpen(false)}
         >
           <div
-            className="amh-popover-enter amh-card border rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl"
+            className="amh-popover-enter amh-card border rounded-2xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3.5 bg-[#090C12] border-b border-[#252E40] flex items-center justify-between">
+            <div className="px-5 py-3.5 bg-[#090C12] border-b border-[#252E40] flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-sm sm:text-base font-bold text-[#F0CF65]">
                   دليل اختصارات لوحة المفاتيح السريعة (F1 إلى F12)
@@ -3619,12 +3693,13 @@ function AmhShell({
               <button
                 type="button"
                 onClick={() => setShortcutsGuideOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg hover:bg-white/10"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs flex-1 overflow-y-auto">
               {(
                 [
                   { key: 'F1', title: 'دليل الاختصارات / المحاسب الذكي', desc: 'فتح نافذة الاختصارات أو المحاسب الذكي الصوتي', action: 'open_smart_accountant' as const },
@@ -4186,6 +4261,7 @@ export default function App() {
       ) : (
         <AuthGate bridgeAuthError={bridgeAuthError} />
       )}
+      <PreSendConfirmModal />
     </ErrorBoundary>
   );
 }

@@ -608,7 +608,7 @@ export function computeAccountMultiCurrencyBalances(
         if (isNonCashCreditInvVoucher && isAnyCashboxAccountCode(effectiveLineCode)) continue;
         const dBase = Number(line.debit) || 0;
         const cBase = Number(line.credit) || 0;
-        totalPostedBaseDeltaCents += Math.round(deltaOf(dBase, cBase) * 100);
+        totalPostedBaseDeltaCents += toCentsLocal(deltaOf(dBase, cBase));
 
         let lineCur: CurrencyCode;
         let dNative = 0;
@@ -623,9 +623,19 @@ export function computeAccountMultiCurrencyBalances(
           lineCur = SUPPORTED_CURRENCIES.includes(rawCur as CurrencyCode)
             ? (rawCur as CurrencyCode)
             : accCur;
+          const vRateAtTime =
+            typeof v.exchangeRateAtTime === 'number' && v.exchangeRateAtTime > 0
+              ? v.exchangeRateAtTime
+              : 0;
+          const invRateAtTime =
+            typeof linkedInv?.exchangeRateAtTime === 'number' && linkedInv.exchangeRateAtTime > 0
+              ? linkedInv.exchangeRateAtTime
+              : Number(linkedInv?.exchangeRate) || 0;
           const fx =
-            !line.currency && linkedInv?.exchangeRate
-              ? linkedInv.exchangeRate
+            !line.currency && invRateAtTime > 0
+              ? invRateAtTime
+              : !line.currency && vRateAtTime > 0
+              ? vRateAtTime
               : lineCur === baseCur
               ? 1
               : Number(ratesMap[lineCur]) || 1;
@@ -645,8 +655,8 @@ export function computeAccountMultiCurrencyBalances(
 
         const safeDNative = Number.isFinite(dNative) ? dNative : 0;
         const safeCNative = Number.isFinite(cNative) ? cNative : 0;
-        debitCentsByCur[lineCur] += Math.round(safeDNative * 100);
-        creditCentsByCur[lineCur] += Math.round(safeCNative * 100);
+        debitCentsByCur[lineCur] += toCentsLocal(safeDNative);
+        creditCentsByCur[lineCur] += toCentsLocal(safeCNative);
         countByCur[lineCur] = (countByCur[lineCur] || 0) + 1;
       }
     }
@@ -662,11 +672,11 @@ export function computeAccountMultiCurrencyBalances(
       const sarInBase = openSar !== 0 ? (baseCur === 'SAR' ? openSar : convertToBase(openSar, Number(ratesMap.SAR) || 1)) : 0;
       const usdInBase = openUsd !== 0 ? (baseCur === 'USD' ? openUsd : convertToBase(openUsd, Number(ratesMap.USD) || 1)) : 0;
       const foldedYer =
-        Math.round(openYer * 100) +
-        Math.round(toYerAmountFromBase(sarInBase, baseCur, ratesMap) * 100) +
-        Math.round(toYerAmountFromBase(usdInBase, baseCur, ratesMap) * 100);
+        toCentsLocal(openYer) +
+        toCentsLocal(toYerAmountFromBase(sarInBase, baseCur, ratesMap)) +
+        toCentsLocal(toYerAmountFromBase(usdInBase, baseCur, ratesMap));
       openingByCur = {
-        YER: foldedYer / 100,
+        YER: fromCentsLocal(foldedYer),
         SAR: 0,
         USD: 0,
       };
@@ -682,7 +692,7 @@ export function computeAccountMultiCurrencyBalances(
     openingByCur = { YER: 0, SAR: 0, USD: 0 };
   } else {
     const legacyBaseOpening =
-      (Math.round((Number(account?.balance) || 0) * 100) - totalPostedBaseDeltaCents) / 100;
+      fromCentsLocal(toCentsLocal(account?.balance) - totalPostedBaseDeltaCents);
     if (forceYerOnly) {
       openingByCur = {
         YER: toYerAmountFromBase(legacyBaseOpening, baseCur, ratesMap),
@@ -700,16 +710,16 @@ export function computeAccountMultiCurrencyBalances(
 
   const result = {} as Record<CurrencyCode, CurrencyBalanceSummary>;
   for (const cur of SUPPORTED_CURRENCIES) {
-    const openingCents = Math.round((Number(openingByCur[cur]) || 0) * 100);
+    const openingCents = toCentsLocal(openingByCur[cur]);
     const totalDebitCents = debitCentsByCur[cur] || 0;
     const totalCreditCents = creditCentsByCur[cur] || 0;
     const closingCents = openingCents + (isDebitNormal ? totalDebitCents - totalCreditCents : totalCreditCents - totalDebitCents);
     result[cur] = {
       currency: cur,
-      openingBalance: openingCents / 100,
-      totalDebit: totalDebitCents / 100,
-      totalCredit: totalCreditCents / 100,
-      closingBalance: closingCents / 100,
+      openingBalance: fromCentsLocal(openingCents),
+      totalDebit: fromCentsLocal(totalDebitCents),
+      totalCredit: fromCentsLocal(totalCreditCents),
+      closingBalance: fromCentsLocal(closingCents),
       movementsCount: countByCur[cur] || 0,
     };
   }
@@ -809,7 +819,7 @@ export function computeAllAccountsMultiCurrencyMap(
       const cBase = Number(line.credit) || 0;
 
       const stats = getOrInitStats(effectiveLineCode);
-      stats.totalPostedBaseDeltaCents += Math.round((isDebitNormal ? dBase - cBase : cBase - dBase) * 100);
+      stats.totalPostedBaseDeltaCents += toCentsLocal(isDebitNormal ? dBase - cBase : cBase - dBase);
 
       let lineCur: CurrencyCode;
       let dNative = 0;
@@ -824,9 +834,19 @@ export function computeAllAccountsMultiCurrencyMap(
         lineCur = SUPPORTED_CURRENCIES.includes(rawCur as CurrencyCode)
           ? (rawCur as CurrencyCode)
           : accCur;
+        const vRateAtTime =
+          typeof v.exchangeRateAtTime === 'number' && v.exchangeRateAtTime > 0
+            ? v.exchangeRateAtTime
+            : 0;
+        const invRateAtTime =
+          typeof linkedInv?.exchangeRateAtTime === 'number' && linkedInv.exchangeRateAtTime > 0
+            ? linkedInv.exchangeRateAtTime
+            : Number(linkedInv?.exchangeRate) || 0;
         const fx =
-          !line.currency && linkedInv?.exchangeRate
-            ? linkedInv.exchangeRate
+          !line.currency && invRateAtTime > 0
+            ? invRateAtTime
+            : !line.currency && vRateAtTime > 0
+            ? vRateAtTime
             : lineCur === baseCur
             ? 1
             : Number(ratesMap[lineCur]) || 1;
@@ -846,8 +866,8 @@ export function computeAllAccountsMultiCurrencyMap(
 
       const safeDNative = Number.isFinite(dNative) ? dNative : 0;
       const safeCNative = Number.isFinite(cNative) ? cNative : 0;
-      stats.debitCentsByCur[lineCur] += Math.round(safeDNative * 100);
-      stats.creditCentsByCur[lineCur] += Math.round(safeCNative * 100);
+      stats.debitCentsByCur[lineCur] += toCentsLocal(safeDNative);
+      stats.creditCentsByCur[lineCur] += toCentsLocal(safeCNative);
       stats.countByCur[lineCur] = (stats.countByCur[lineCur] || 0) + 1;
     }
   }
@@ -868,11 +888,11 @@ export function computeAllAccountsMultiCurrencyMap(
         const sarInBase = openSar !== 0 ? (baseCur === 'SAR' ? openSar : convertToBase(openSar, Number(ratesMap.SAR) || 1)) : 0;
         const usdInBase = openUsd !== 0 ? (baseCur === 'USD' ? openUsd : convertToBase(openUsd, Number(ratesMap.USD) || 1)) : 0;
         const foldedYerCents =
-          Math.round(openYer * 100) +
-          Math.round(toYerAmountFromBase(sarInBase, baseCur, ratesMap) * 100) +
-          Math.round(toYerAmountFromBase(usdInBase, baseCur, ratesMap) * 100);
+          toCentsLocal(openYer) +
+          toCentsLocal(toYerAmountFromBase(sarInBase, baseCur, ratesMap)) +
+          toCentsLocal(toYerAmountFromBase(usdInBase, baseCur, ratesMap));
         openingByCur = {
-          YER: foldedYerCents / 100,
+          YER: fromCentsLocal(foldedYerCents),
           SAR: 0,
           USD: 0,
         };
@@ -887,7 +907,7 @@ export function computeAllAccountsMultiCurrencyMap(
       openingByCur = { YER: 0, SAR: 0, USD: 0 };
     } else {
       const legacyBaseOpening =
-        (Math.round((Number(account?.balance) || 0) * 100) - totalPostedBaseDeltaCents) / 100;
+        fromCentsLocal(toCentsLocal(account?.balance) - totalPostedBaseDeltaCents);
       if (forceYerOnly) {
         openingByCur = {
           YER: toYerAmountFromBase(legacyBaseOpening, baseCur, ratesMap),
@@ -905,16 +925,16 @@ export function computeAllAccountsMultiCurrencyMap(
 
     const result = {} as Record<CurrencyCode, CurrencyBalanceSummary>;
     for (const cur of SUPPORTED_CURRENCIES) {
-      const openingCents = Math.round((Number(openingByCur[cur]) || 0) * 100);
+      const openingCents = toCentsLocal(openingByCur[cur]);
       const totalDebitCents = stats?.debitCentsByCur[cur] || 0;
       const totalCreditCents = stats?.creditCentsByCur[cur] || 0;
       const closingCents = openingCents + (isDebitNormal ? totalDebitCents - totalCreditCents : totalCreditCents - totalDebitCents);
       result[cur] = {
         currency: cur,
-        openingBalance: openingCents / 100,
-        totalDebit: totalDebitCents / 100,
-        totalCredit: totalCreditCents / 100,
-        closingBalance: closingCents / 100,
+        openingBalance: fromCentsLocal(openingCents),
+        totalDebit: fromCentsLocal(totalDebitCents),
+        totalCredit: fromCentsLocal(totalCreditCents),
+        closingBalance: fromCentsLocal(closingCents),
         movementsCount: stats?.countByCur[cur] || 0,
       };
     }
@@ -993,7 +1013,7 @@ export function computeAllAccountsBaseBalanceMap(
       const isDebitNormal = !acc || acc.type === 'asset' || acc.type === 'expense';
       const dBase = Number(line.debit) || 0;
       const cBase = Number(line.credit) || 0;
-      const deltaCents = Math.round((isDebitNormal ? dBase - cBase : cBase - dBase) * 100);
+      const deltaCents = toCentsLocal(isDebitNormal ? dBase - cBase : cBase - dBase);
       postedDeltaCentsByCode.set(
         effectiveLineCode,
         (postedDeltaCentsByCode.get(effectiveLineCode) || 0) + deltaCents
@@ -1008,22 +1028,24 @@ export function computeAllAccountsBaseBalanceMap(
   for (const acc of accounts) {
     if (!acc?.code || acc.isGroup) continue;
     const ob = acc.openingBalances;
+    const postedBaseDeltaCents = postedDeltaCentsByCode.get(acc.code) || 0;
     let openingBaseTotalCents = 0;
     if (ob && typeof ob === 'object') {
       const openYer = Number(ob.YER) || 0;
       const openSar = Number(ob.SAR) || 0;
       const openUsd = Number(ob.USD) || 0;
       openingBaseTotalCents =
-        Math.round((baseCur === 'YER' ? openYer : convertToBase(openYer, Number(ratesMap.YER) || 1)) * 100) +
-        Math.round((baseCur === 'SAR' ? openSar : convertToBase(openSar, Number(ratesMap.SAR) || 1)) * 100) +
-        Math.round((baseCur === 'USD' ? openUsd : convertToBase(openUsd, Number(ratesMap.USD) || 1)) * 100);
+        toCentsLocal(baseCur === 'YER' ? openYer : convertToBase(openYer, Number(ratesMap.YER) || 1)) +
+        toCentsLocal(baseCur === 'SAR' ? openSar : convertToBase(openSar, Number(ratesMap.SAR) || 1)) +
+        toCentsLocal(baseCur === 'USD' ? openUsd : convertToBase(openUsd, Number(ratesMap.USD) || 1));
+    } else if (!isAnyCashboxAccountCode(acc.code)) {
+      openingBaseTotalCents = toCentsLocal(acc.balance) - postedBaseDeltaCents;
     }
-    const postedBaseDeltaCents = postedDeltaCentsByCode.get(acc.code) || 0;
     const expectedBaseBalanceCents = openingBaseTotalCents + postedBaseDeltaCents;
     result.set(acc.code, {
-      openingBaseTotal: openingBaseTotalCents / 100,
-      postedBaseDelta: postedBaseDeltaCents / 100,
-      expectedBaseBalance: expectedBaseBalanceCents / 100,
+      openingBaseTotal: fromCentsLocal(openingBaseTotalCents),
+      postedBaseDelta: fromCentsLocal(postedBaseDeltaCents),
+      expectedBaseBalance: fromCentsLocal(expectedBaseBalanceCents),
     });
   }
   return result;
@@ -1495,7 +1517,16 @@ export function computePartyMultiCurrencyStatement(
           line.currency && typeof line.nativeAmount === 'number' && line.nativeAmount > 0
         );
         const cur: CurrencyCode = (hasLineCurrency ? line.currency : v.currency) || baseCur;
-        const fx = cur === baseCur ? 1 : Number(voucherRates[cur] || ratesMap[cur]) || 1;
+        const vRateAtTime =
+          typeof v.exchangeRateAtTime === 'number' && v.exchangeRateAtTime > 0
+            ? v.exchangeRateAtTime
+            : 0;
+        const fx =
+          cur === baseCur
+            ? 1
+            : !hasLineCurrency && vRateAtTime > 0
+            ? vRateAtTime
+            : Number(voucherRates[cur] || ratesMap[cur]) || 1;
         const debitBase = Number(line.debit) || 0;
         const creditBase = Number(line.credit) || 0;
         let debitNative = 0;
@@ -1626,7 +1657,16 @@ export function computePartyMultiCurrencyStatement(
     }
 
     const cur: CurrencyCode = v.currency || baseCur;
-    const fx = cur === baseCur ? 1 : Number(voucherRates[cur] || ratesMap[cur]) || 1;
+    const vRateAtTime =
+      typeof v.exchangeRateAtTime === 'number' && v.exchangeRateAtTime > 0
+        ? v.exchangeRateAtTime
+        : 0;
+    const fx =
+      cur === baseCur
+        ? 1
+        : vRateAtTime > 0
+        ? vRateAtTime
+        : Number(voucherRates[cur] || ratesMap[cur]) || 1;
     let debitNative = 0;
     let creditNative = 0;
     let debitBase = 0;
@@ -1638,21 +1678,27 @@ export function computePartyMultiCurrencyStatement(
 
     if (v.voucherType === 'receipt') {
       creditNative = fallbackNative;
-      creditBase =
+      const lineCreditCents =
         matchingLines.length > 0
-          ? matchingLines.reduce((s, l) => s + (Number(l.credit) || 0), 0) ||
-            convertToBase(creditNative, fx)
+          ? matchingLines.reduce((s, l) => s + toCentsLocal(l.credit), 0)
+          : 0;
+      creditBase =
+        lineCreditCents > 0
+          ? fromCentsLocal(lineCreditCents)
           : convertToBase(creditNative, fx);
     } else if (v.voucherType === 'payment') {
       debitNative = fallbackNative;
-      debitBase =
+      const lineDebitCents =
         matchingLines.length > 0
-          ? matchingLines.reduce((s, l) => s + (Number(l.debit) || 0), 0) ||
-            convertToBase(debitNative, fx)
+          ? matchingLines.reduce((s, l) => s + toCentsLocal(l.debit), 0)
+          : 0;
+      debitBase =
+        lineDebitCents > 0
+          ? fromCentsLocal(lineDebitCents)
           : convertToBase(debitNative, fx);
     } else if (matchingLines.length > 0) {
-      debitBase = matchingLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
-      creditBase = matchingLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+      debitBase = fromCentsLocal(matchingLines.reduce((s, l) => s + toCentsLocal(l.debit), 0));
+      creditBase = fromCentsLocal(matchingLines.reduce((s, l) => s + toCentsLocal(l.credit), 0));
       if (cur === baseCur || fx <= 0) {
         debitNative = debitBase;
         creditNative = creditBase;
@@ -1721,16 +1767,16 @@ export function computePartyMultiCurrencyStatement(
   }
 
   const openCentsMap: Record<CurrencyCode, number> = {
-    YER: Math.round((Number(openMap.YER) || 0) * 100),
-    SAR: Math.round((Number(openMap.SAR) || 0) * 100),
-    USD: Math.round((Number(openMap.USD) || 0) * 100),
+    YER: toCentsLocal(openMap.YER),
+    SAR: toCentsLocal(openMap.SAR),
+    USD: toCentsLocal(openMap.USD),
   };
 
   const inRangeMovements: RawMove[] = [];
   for (const m of rawMovements) {
     const mDate = String(m.date || '').slice(0, 10);
     if (fromDate && mDate < fromDate) {
-      openCentsMap[m.currency] += Math.round((Number(m.debit) || 0) * 100) - Math.round((Number(m.credit) || 0) * 100);
+      openCentsMap[m.currency] += toCentsLocal(m.debit) - toCentsLocal(m.credit);
     } else if (!toDate || mDate <= toDate) {
       inRangeMovements.push(m);
     }
@@ -1749,8 +1795,8 @@ export function computePartyMultiCurrencyStatement(
 
   for (const m of inRangeMovements) {
     const cur = m.currency;
-    const debitCents = Math.round((Number(m.debit) || 0) * 100);
-    const creditCents = Math.round((Number(m.credit) || 0) * 100);
+    const debitCents = toCentsLocal(m.debit);
+    const creditCents = toCentsLocal(m.credit);
     debitCentsMap[cur] += debitCents;
     creditCentsMap[cur] += creditCents;
     countMap[cur] += 1;
@@ -1924,12 +1970,18 @@ export function computeAccountMultiCurrencyStatement(
         creditNative = toYerAmountFromBase(creditBase, baseCur, ratesMap);
       } else {
         cur = line.currency || defaultCur;
+        const vRateAtTime =
+          typeof v.exchangeRateAtTime === 'number' && v.exchangeRateAtTime > 0
+            ? v.exchangeRateAtTime
+            : 0;
         const fx =
           (line.currency
             ? 0
             : Number(linkedInv?.exchangeRateAtTime) > 0
             ? Number(linkedInv?.exchangeRateAtTime)
-            : linkedInv?.exchangeRate) ||
+            : Number(linkedInv?.exchangeRate) > 0
+            ? Number(linkedInv?.exchangeRate)
+            : vRateAtTime) ||
           (cur === baseCur ? 1 : Number(ratesMap[cur]) || 1);
         const hasNative =
           typeof line.nativeAmount === 'number' && line.nativeAmount > 0;
@@ -1982,12 +2034,10 @@ export function computeAccountMultiCurrencyStatement(
       const sarInBase = openSar !== 0 ? (baseCur === 'SAR' ? openSar : convertToBase(openSar, Number(ratesMap.SAR) || 1)) : 0;
       const usdInBase = openUsd !== 0 ? (baseCur === 'USD' ? openUsd : convertToBase(openUsd, Number(ratesMap.USD) || 1)) : 0;
       openMap = {
-        YER: Number(
-          (
-            openYer +
-            toYerAmountFromBase(sarInBase, baseCur, ratesMap) +
-            toYerAmountFromBase(usdInBase, baseCur, ratesMap)
-          ).toFixed(2)
+        YER: fromCentsLocal(
+          toCentsLocal(openYer) +
+            toCentsLocal(toYerAmountFromBase(sarInBase, baseCur, ratesMap)) +
+            toCentsLocal(toYerAmountFromBase(usdInBase, baseCur, ratesMap))
         ),
         SAR: 0,
         USD: 0,
@@ -2032,16 +2082,16 @@ export function computeAccountMultiCurrencyStatement(
   }
 
   const openCentsMap: Record<CurrencyCode, number> = {
-    YER: Math.round((Number(openMap.YER) || 0) * 100),
-    SAR: Math.round((Number(openMap.SAR) || 0) * 100),
-    USD: Math.round((Number(openMap.USD) || 0) * 100),
+    YER: toCentsLocal(openMap.YER),
+    SAR: toCentsLocal(openMap.SAR),
+    USD: toCentsLocal(openMap.USD),
   };
 
   const inRangeMovements: RawMove[] = [];
   for (const m of rawMovements) {
     const mDate = String(m.date || '').slice(0, 10);
-    const dCents = Math.round((Number(m.debit) || 0) * 100);
-    const cCents = Math.round((Number(m.credit) || 0) * 100);
+    const dCents = toCentsLocal(m.debit);
+    const cCents = toCentsLocal(m.credit);
     const deltaCents = isDebitNormal ? dCents - cCents : cCents - dCents;
     if (fromDate && mDate < fromDate) {
       openCentsMap[m.currency] += deltaCents;
@@ -2063,8 +2113,8 @@ export function computeAccountMultiCurrencyStatement(
 
   for (const m of inRangeMovements) {
     const cur = m.currency;
-    const dCents = Math.round((Number(m.debit) || 0) * 100);
-    const cCents = Math.round((Number(m.credit) || 0) * 100);
+    const dCents = toCentsLocal(m.debit);
+    const cCents = toCentsLocal(m.credit);
     const deltaCents = isDebitNormal ? dCents - cCents : cCents - dCents;
     debitCentsMap[cur] += dCents;
     creditCentsMap[cur] += cCents;
@@ -2175,17 +2225,21 @@ export function computePartySortMetrics(
     absBalanceScore = Math.abs(val);
     signedBalanceScore = isSupplier ? -val : val;
   } else if (summaries.length > 0) {
+    let absScoreCents = 0;
+    let signedScoreCents = 0;
     for (const s of summaries) {
       const rate = Number(rates[s.currency]) || 1;
       const baseAbs = convertToBase(Math.abs(s.closingBalance), rate);
       const net = isSupplier ? -s.closingBalance : s.closingBalance;
       const baseSigned = convertToBase(net, rate);
-      absBalanceScore += baseAbs;
-      signedBalanceScore += baseSigned;
+      absScoreCents += toCentsLocal(baseAbs);
+      signedScoreCents += toCentsLocal(baseSigned);
     }
+    absBalanceScore = fromCentsLocal(absScoreCents);
+    signedBalanceScore = fromCentsLocal(signedScoreCents);
   } else {
-    absBalanceScore = Math.abs(party.balance || 0);
-    signedBalanceScore = party.balance || 0;
+    absBalanceScore = fromCentsLocal(toCentsLocal(Math.abs(party.balance || 0)));
+    signedBalanceScore = fromCentsLocal(toCentsLocal(party.balance || 0));
   }
 
   let oldestDate = '';

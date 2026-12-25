@@ -446,6 +446,7 @@ export function InvoicesView({
     useState<DebtReminderChannel>('whatsapp');
   const [qpDebtReminderNote, setQpDebtReminderNote] = useState('');
   const [qpSaving, setQpSaving] = useState(false);
+  const [qpError, setQpError] = useState<string | null>(null);
 
   // Quick-add Product Modal State (inside Invoices)
   const [quickProductOpen, setQuickProductOpen] = useState(false);
@@ -463,6 +464,8 @@ export function InvoicesView({
   const [qprAutoInsert, setQprAutoInsert] = useState(true);
   const [qprInsertQty, setQprInsertQty] = useState(1);
   const [qprSaving, setQprSaving] = useState(false);
+  const [qprError, setQprError] = useState<string | null>(null);
+  const [editProdError, setEditProdError] = useState<string | null>(null);
 
   // Create / Edit Invoice Form State
   const [invoiceType, setInvoiceType] = useState<InvoiceType>('sale');
@@ -1296,12 +1299,23 @@ export function InvoicesView({
     setQpDebtReminderFrequency(party.debtReminderFrequency || 'weekly');
     setQpDebtReminderChannel(party.debtReminderChannel || 'whatsapp');
     setQpDebtReminderNote(party.debtReminderNote || '');
+    setQpError(null);
     setQuickPartyOpen(true);
   };
 
   const handleSaveQuickParty = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!qpName.trim()) return;
+    if (!qpName.trim()) {
+      setQpError('يرجى إدخال اسم العميل أو المورد قبل الحفظ.');
+      return;
+    }
+    for (const c of ALL_CURRENCIES) {
+      if ((Number(qpOpeningAmounts[c]) || 0) < 0 || (Number(qpCreditLimits[c]) || 0) < 0) {
+        setQpError('الأرصدة الافتتاحية وحدود الائتمان يجب أن تكون قيماً موجبة أو 0.');
+        return;
+      }
+    }
+    setQpError(null);
     setQpSaving(true);
     try {
       const cleaned = cleanPhoneForSave(qpPhone, settings.whatsappCountryCode);
@@ -2522,12 +2536,27 @@ export function InvoicesView({
     setQprRequiresImei(false);
     setQprAutoInsert(true);
     setQprInsertQty(1);
+    setQprError(null);
     setQuickProductOpen(true);
   };
 
   const handleQuickCreateProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onQuickCreateProduct || !qprName.trim()) return;
+    if (!onQuickCreateProduct) return;
+    if (!qprName.trim()) {
+      setQprError('يرجى إدخال اسم الصنف / المنتج قبل الحفظ.');
+      return;
+    }
+    if (
+      (Number(qprCostPrice) || 0) < 0 ||
+      (Number(qprRetailPrice) || 0) < 0 ||
+      (Number(qprWholesalePrice) || 0) < 0 ||
+      (Number(qprStockQty) || 0) < 0
+    ) {
+      setQprError('لا يمكن إدخال أسعار أو كميات مخزون سالبة.');
+      return;
+    }
+    setQprError(null);
     setQprSaving(true);
     try {
       const retail = Math.max(0, Number(qprRetailPrice) || 0);
@@ -2967,7 +2996,10 @@ export function InvoicesView({
 
   const handleSubmitInvoice = async (overrideDate?: string, bypassCreditLimitCheck?: boolean) => {
     if (saving || invoiceSubmitLockRef.current) return;
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      setSaveError('يرجى إضافة صنف واحد على الأقل قبل حفظ الفاتورة.');
+      return;
+    }
 
     const effectiveDate = overrideDate || date || todayISO();
 
@@ -2998,6 +3030,19 @@ export function InvoicesView({
           });
         }
       }
+    }
+
+    if (
+      finalItems.some(
+        (it) =>
+          !Number.isFinite(it.qty) ||
+          it.qty <= 0 ||
+          !Number.isFinite(it.unitPrice) ||
+          it.unitPrice < 0
+      )
+    ) {
+      setSaveError('تأكد من أن كمية كل صنف أكبر من صفر والسعر غير سالب.');
+      return;
     }
 
     const finalSubtotal = Number(finalItems.reduce((s, it) => s + it.total, 0).toFixed(2));
@@ -7427,16 +7472,24 @@ export function InvoicesView({
               <button
                 type="button"
                 onClick={() => {
+                  setQpError(null);
                   setQuickPartyOpen(false);
                   setEditingPartyTarget(null);
                 }}
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded"
+                aria-label="إغلاق"
+                className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-4 sm:p-5 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+            {qpError && (
+              <div className="mx-5 mt-3 p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold shrink-0">
+                {qpError}
+              </div>
+            )}
+
+            <div className="p-4 sm:p-5 flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
               {/* Accounting Tree Info Banner */}
               <div
                 className={`sm:col-span-2 p-2.5 rounded-lg border text-[11px] leading-relaxed ${
@@ -8051,14 +8104,14 @@ export function InvoicesView({
 
       {/* Quick Add New Product Modal (Directly Inside Invoices) */}
       {quickProductOpen && onQuickCreateProduct && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleQuickCreateProductSubmit}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-xl overflow-hidden shadow-xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 bg-sky-50/70 flex items-center justify-between gap-2">
+            <div className="px-5 py-4 border-b border-slate-200 bg-sky-50/70 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-lg bg-slate-900 hover:bg-slate-800 text-[#F4D87B] flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-lg bg-slate-900 text-[#F4D87B] flex items-center justify-center shrink-0">
                   <PackagePlus className="w-5 h-5" />
                 </div>
                 <div>
@@ -8072,15 +8125,24 @@ export function InvoicesView({
               </div>
               <button
                 type="button"
-                onClick={() => setQuickProductOpen(false)}
+                onClick={() => {
+                  setQprError(null);
+                  setQuickProductOpen(false);
+                }}
                 aria-label="إغلاق"
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-white/80"
+                className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-white/80"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-xs">
+            {qprError && (
+              <div className="mx-5 mt-3 p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold shrink-0">
+                {qprError}
+              </div>
+            )}
+
+            <div className="p-5 flex-1 overflow-y-auto space-y-3.5 text-xs">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">اسم الصنف / المنتج *</label>
                 <input
@@ -8262,7 +8324,7 @@ export function InvoicesView({
               </label>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 disabled={qprSaving}
@@ -8772,11 +8834,25 @@ export function InvoicesView({
 
       {/* Quick Edit Product & Barcode Modal (directly from Invoice) */}
       {editProdModal && onUpdateProduct && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!editProdName.trim()) return;
+              if (!editProdName.trim()) {
+                setEditProdError('يرجى إدخال اسم الصنف.');
+                return;
+              }
+              if (
+                (Number(editProdCost) || 0) < 0 ||
+                (Number(editProdRetail) || 0) < 0 ||
+                (Number(editProdSemiWholesale) || 0) < 0 ||
+                (Number(editProdWholesale) || 0) < 0 ||
+                (Number(editProdMinStock) || 0) < 0
+              ) {
+                setEditProdError('الأسعار والحد الأدنى للمخزون يجب أن تكون 0 أو أكبر.');
+                return;
+              }
+              setEditProdError(null);
               setSavingEditProd(true);
               try {
                 const cleanBarcode = editProdBarcode.trim();
@@ -8815,14 +8891,15 @@ export function InvoicesView({
                     ? `تم تحديث بطاقة الصنف «${cleanName}» وربطه بالباركود (${cleanBarcode}) بنجاح ✓`
                     : `تم تحديث بيانات الصنف «${cleanName}» بنجاح ✓`,
                 });
+                setEditProdError(null);
                 setEditProdModal(null);
               } finally {
                 setSavingEditProd(false);
               }
             }}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden my-auto shadow-2xl"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-amber-50/70">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-amber-50/70 shrink-0">
               <div className="flex items-center gap-2">
                 <Barcode className="w-5 h-5 text-amber-700" />
                 <div>
@@ -8836,14 +8913,24 @@ export function InvoicesView({
               </div>
               <button
                 type="button"
-                onClick={() => setEditProdModal(null)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                onClick={() => {
+                  setEditProdError(null);
+                  setEditProdModal(null);
+                }}
+                aria-label="إغلاق"
+                className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-amber-100/70"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-xs text-slate-800">
+            {editProdError && (
+              <div className="mx-5 mt-3 p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-semibold shrink-0">
+                {editProdError}
+              </div>
+            )}
+
+            <div className="p-5 flex-1 overflow-y-auto space-y-3.5 text-xs text-slate-800">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">اسم الصنف *</label>
                 <input
@@ -8939,7 +9026,7 @@ export function InvoicesView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setEditProdModal(null)}

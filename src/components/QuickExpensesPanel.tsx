@@ -1080,25 +1080,26 @@ export function QuickExpensesPanel({
 
       {/* Add / Edit Daily Auto-Expense Rule Modal */}
       {editingRuleModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveRuleModal}
-            className="bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl border border-slate-200"
+            className="bg-white rounded-2xl max-w-lg w-full max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl border border-slate-200"
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-extrabold text-slate-950">
                 {editingRuleId ? 'تعديل قاعدة السحب اليومي التلقائي' : 'إضافة موظف أو مصروف يومي تلقائي'}
               </h3>
               <button
                 type="button"
                 onClick={() => setEditingRuleModalOpen(false)}
-                className="p-1 text-slate-500 hover:bg-slate-200 rounded-lg"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:bg-slate-200 rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <div>
                 <label className="block font-bold text-slate-700 mb-1.5">نوع المصروف اليومي</label>
                 <div className="grid grid-cols-3 gap-2">
@@ -1266,7 +1267,7 @@ export function QuickExpensesPanel({
               </label>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setEditingRuleModalOpen(false)}

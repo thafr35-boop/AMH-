@@ -520,7 +520,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
     const actualBase = Number((Number(party.balance) || 0).toFixed(2));
     const diff = Math.abs(expectedBase - actualBase);
 
-    if (diff >= 1) {
+    if (diff >= 0.01) {
       const perCurSummary = ALL_CURRENCIES.map((c) => {
         const s = stmt.currencySummaries.find((x) => x.currency === c);
         return s && Math.abs(s.closingBalance) >= 0.01 ? formatMoney(s.closingBalance, c) : null;
@@ -589,7 +589,7 @@ export function runSelfReconciliationAudit(input: SelfAuditInput): SelfAuditRepo
     const expectedAccBase = baseInfo.expectedBaseBalance;
     const actualAccBase = Number((Number(acc.balance) || 0).toFixed(2));
     const diff = Math.abs(expectedAccBase - actualAccBase);
-    if (diff < 1) continue;
+    if (diff < 0.01) continue;
 
     const hasExplicitOpening = Boolean(acc.openingBalances && typeof acc.openingBalances === 'object');
     const cbKey = CASHBOX_CODE_TO_KEY.get(acc.code);

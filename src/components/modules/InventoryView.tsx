@@ -356,14 +356,45 @@ export function InventoryView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setFormError('يرجى إدخال اسم الصنف / المنتج أولاً.');
+      return;
+    }
+    const numCost = Number(costPrice) || 0;
+    const numRetail = Number(retailPrice) || 0;
+    const numSemi = Number(semiWholesalePrice) || 0;
+    const numWholesale = Number(wholesalePrice) || 0;
+    const numMinStock = Number(minStock) || 0;
+    const numWarranty = Number(warrantyMonths) || 0;
+    if (
+      numCost < 0 ||
+      numRetail < 0 ||
+      numSemi < 0 ||
+      numWholesale < 0 ||
+      numMinStock < 0 ||
+      numWarranty < 0
+    ) {
+      setFormError('الأسعار والحد الأدنى ومدة الضمان لا يمكن أن تكون قيماً سالبة.');
+      return;
+    }
+    const effectiveSku = sku.trim() || `AMH-${Date.now().toString().slice(-5)}`;
+    const dupSku = products.find(
+      (p) =>
+        p.id !== editing?.id &&
+        (p.sku || '').trim().toLowerCase() === effectiveSku.toLowerCase()
+    );
+    if (dupSku) {
+      setFormError(`رمز الصنف (SKU) «${effectiveSku}» مستخدم مسبقاً للصنف «${dupSku.name}».`);
+      return;
+    }
     setSaving(true);
     setFormError(null);
     const chosenSup = parties.find((s) => s.id === supplierId);
     const payload = {
-      sku: sku.trim() || `AMH-${Date.now().toString().slice(-5)}`,
+      sku: effectiveSku,
       barcode: barcode.trim(),
-      name: toUpperEnglishProductName(name.trim()),
+      name: toUpperEnglishProductName(cleanName),
       category,
       brand: brand.trim(),
       warehouse,
@@ -371,13 +402,13 @@ export function InventoryView({
       supplierId: chosenSup?.id || '',
       supplierName: chosenSup?.name || '',
       requiresImei,
-      costPrice: Number(costPrice) || 0,
-      retailPrice: Number(retailPrice) || 0,
-      semiWholesalePrice: Number(semiWholesalePrice) || 0,
-      wholesalePrice: Number(wholesalePrice) || 0,
+      costPrice: numCost,
+      retailPrice: numRetail,
+      semiWholesalePrice: numSemi,
+      wholesalePrice: numWholesale,
       stockQty: Number(stockQty) || 0,
-      minStock: Number(minStock) || 0,
-      warrantyMonths: Number(warrantyMonths) || 0,
+      minStock: numMinStock,
+      warrantyMonths: numWarranty,
     };
 
     try {
@@ -1029,12 +1060,12 @@ export function InventoryView({
 
       {/* Create / Edit Product Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSave}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display text-base font-bold text-slate-900">
                 {editing ? 'تحديث بطاقة المنتج والأسعار والمورد' : 'تسجيل منتج جديد في المخزون'}
               </h3>
@@ -1044,19 +1075,20 @@ export function InventoryView({
                   setFormError(null);
                   setModalOpen(false);
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {formError && (
-              <div className="mx-5 mt-4 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold">
+              <div className="mx-5 mt-3 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold shrink-0">
                 {formError}
               </div>
             )}
 
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs max-h-[75dvh] overflow-y-auto">
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs flex-1 overflow-y-auto">
               <div className="sm:col-span-2">
                 <label className="block font-medium text-slate-700 mb-1">اسم المنتج *</label>
                 <input

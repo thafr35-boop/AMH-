@@ -673,7 +673,7 @@ export function ReportsView({
       trialDebit,
       trialCredit,
     };
-  }, [leafAccounts]);
+  }, [leafAccounts, accounts, invoices, vouchers, settings]);
 
   // ---------------------------------------------------------------------------
   // 2) Unified Item Movement + Sales + Purchases + Totals Report Engine

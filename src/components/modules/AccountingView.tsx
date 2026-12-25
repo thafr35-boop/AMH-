@@ -60,6 +60,7 @@ import {
   getStrictBackgroundWaOnly,
   sendBackgroundWaMessage,
 } from '../../lib/whatsappBackgroundClient';
+import { requestSendConfirmation } from '../../lib/preSendConfirmBus';
 import { loadModuleSubState, saveModuleSubState } from '../../lib/appStability';
 import { getPhoneOperationLabel } from '../../lib/syncEngine';
 import {
@@ -153,6 +154,11 @@ import { ShareholdersPanel } from '../ShareholdersPanel';
 import { ShiftClosePanel } from '../ShiftClosePanel';
 import { compareDocsNewestFirst } from '../../lib/docSorting';
 import { focusErpSelector } from '../../lib/enterKeyNavigation';
+import {
+  canMutateVouchersOnMobile,
+  MOBILE_VOUCHER_DANGER_MESSAGE,
+  MOBILE_VOUCHER_DANGER_TITLE,
+} from '../../lib/appMode';
 import { VoucherPreviewModal } from '../VoucherPreviewModal';
 
 interface Props {
@@ -366,6 +372,13 @@ export function AccountingView({
   const canDelete = staffPermissions?.canDelete ?? true;
   const canEditPosted = staffPermissions?.canEditPosted ?? true;
   const canManageCashboxes = staffPermissions?.canManageCashboxes ?? true;
+  const allowMobileVoucherEdit = canMutateVouchersOnMobile();
+  const [mobileDangerConfirm, setMobileDangerConfirm] = useState<{
+    label: string;
+    amountText: string;
+    partyText: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   const [tab, setTab] = useState<'vouchers' | 'expenses' | 'shareholders' | 'shift' | 'coa' | 'debts'>(() =>
     loadModuleSubState<'vouchers' | 'expenses' | 'shareholders' | 'shift' | 'coa' | 'debts'>(
@@ -1223,7 +1236,9 @@ export function AccountingView({
   const dueAndOverdueDebts = useMemo(() => {
     return parties
       .filter((p) => {
-        if (p.partyType === 'supplier') return false;
+        if (!p || (p as { isDeleted?: boolean }).isDeleted === true || p.partyType === 'supplier') {
+          return false;
+        }
         const stmt = partyDebtStatementMap.get(p.id);
         if (stmt) {
           return stmt.currencySummaries.some((s) => Number(s.closingBalance) > 0.01);
@@ -1249,11 +1264,12 @@ export function AccountingView({
       if (stmt) {
         for (const s of stmt.currencySummaries) {
           if (Number(s.closingBalance) > 0.01) {
-            totals[s.currency] += Number(s.closingBalance);
+            totals[s.currency] = fromCents(toCents(totals[s.currency]) + toCents(s.closingBalance));
           }
         }
       } else if (p.balance > 0) {
-        totals[settings.baseCurrency || 'YER'] += Number(p.balance);
+        const baseCur = settings.baseCurrency || 'YER';
+        totals[baseCur] = fromCents(toCents(totals[baseCur]) + toCents(p.balance));
       }
     }
     return totals;
@@ -1287,6 +1303,7 @@ export function AccountingView({
     const q = debouncedVoucherSearch.trim().toLowerCase();
     const monthPrefix = today.slice(0, 7);
     return vouchers.filter((v) => {
+      if (!v || v.isDeleted === true || v.status === 'reversed') return false;
       if (voucherTypeFilter === 'transfer') {
         if (v.sourceRef !== 'TRANSFER') return false;
       } else if (voucherTypeFilter !== 'all') {
@@ -1362,10 +1379,14 @@ export function AccountingView({
       const cur = v.currency || baseCur;
       const rawAmt =
         typeof v.nativeAmount === 'number' && v.nativeAmount > 0 ? v.nativeAmount : v.totalAmount;
+      const effectiveRate =
+        Number(v.exchangeRateAtTime) > 0
+          ? Number(v.exchangeRateAtTime)
+          : Number((v as { exchangeRate?: number }).exchangeRate) > 0
+          ? Number((v as { exchangeRate?: number }).exchangeRate)
+          : Number(rates[cur]) || 1;
       const amtBase =
-        cur === baseCur
-          ? Number(rawAmt) || 0
-          : convertToBase(Number(rawAmt) || 0, Number(rates[cur]) || 1);
+        cur === baseCur ? Number(rawAmt) || 0 : convertToBase(Number(rawAmt) || 0, effectiveRate);
 
       if (v.voucherType === 'receipt') {
         receiptCount += 1;
@@ -1391,13 +1412,23 @@ export function AccountingView({
 
   const openQuickReceiptForDebtor = (p: Party) => {
     const baseCur = settings.baseCurrency || 'YER';
-    const bal = Number(Math.abs(Number(p.balance) || 0).toFixed(2));
-    const cbAmt = computeCrossCurrencyConverted(bal, baseCur, DEFAULT_CASHBOX_CURRENCY, today);
+    const stmt = partyDebtStatementMap.get(p.id);
+    const nonZeroSummaries = (stmt?.currencySummaries || []).filter(
+      (s) => Number(s.closingBalance) > 0.01
+    );
+    const baseSummary = nonZeroSummaries.find((s) => s.currency === baseCur);
+    const primarySummary = baseSummary || nonZeroSummaries[0];
+    const receiptCur: CurrencyCode = primarySummary ? primarySummary.currency : baseCur;
+    const rawBal = primarySummary
+      ? Math.abs(Number(primarySummary.closingBalance) || 0)
+      : Math.abs(Number(p.balance) || 0);
+    const bal = Number(rawBal.toFixed(2));
+    const cbAmt = computeCrossCurrencyConverted(bal, receiptCur, DEFAULT_CASHBOX_CURRENCY, today);
     setEditingVoucher(null);
     setVoucherType('receipt');
     setVDate(today);
     setCashbox('main');
-    setVCurrency(baseCur);
+    setVCurrency(receiptCur);
     setVCashboxCurrency(DEFAULT_CASHBOX_CURRENCY);
     setPartyPhone(p.phone || getDefaultPhonePrefix(countryCode));
     setDescription(`تحصيل دين مستحق من العميل ${p.name}`);
@@ -1406,7 +1437,7 @@ export function AccountingView({
         id: makeDraftRowId('vr'),
         partyId: p.id,
         accountCode: p.accountCode || '1201',
-        currency: baseCur,
+        currency: receiptCur,
         amount: bal,
         cashboxCurrency: DEFAULT_CASHBOX_CURRENCY,
         cashboxAmount: cbAmt,
@@ -1653,6 +1684,25 @@ export function AccountingView({
       return;
     }
 
+    const approvedTransferWa = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'إشعار تحويل عبر واتساب',
+      title: `هل تريد إرسال إشعار التحويل عبر واتساب (${uniquePhones.length})؟`,
+      recipientLabel: uniquePhones.join(' ، '),
+      recipientPhone: uniquePhones.length === 1 ? uniquePhones[0] : undefined,
+      recipientCount: uniquePhones.length,
+      recipientsPreview: uniquePhones,
+      previewText: message,
+      isAutomatic: false,
+    });
+    if (!approvedTransferWa) {
+      setOperationFeedback({
+        kind: 'warning',
+        text: 'تم تنفيذ التحويل بنجاح، وتم إلغاء إرسال إشعار واتساب بناءً على اختيارك.',
+      });
+      return;
+    }
+
     let bg = getCachedBackgroundWaStatus();
     if (!bg.connected) {
       bg = await fetchBackgroundWaStatus();
@@ -1662,7 +1712,7 @@ export function AccountingView({
       let sentCount = 0;
       const failed: string[] = [];
       for (const ph of uniquePhones) {
-        const res = await sendBackgroundWaMessage(ph, message, countryCode);
+        const res = await sendBackgroundWaMessage(ph, message, countryCode, { skipConfirm: true });
         if (res.ok) {
           sentCount += 1;
         } else {
@@ -2626,15 +2676,16 @@ export function AccountingView({
       }
     }
 
-    voucherSubmitLockRef.current = true;
-    setSaving(true);
-    try {
-      const firstPartyPhone =
-        cleanPhoneForSave(partyPhone, settings.whatsappCountryCode) ||
-        parties.find((p) => p.id === topPartyId)?.phone ||
-        undefined;
+    const executeVoucherCommit = async () => {
+      voucherSubmitLockRef.current = true;
+      setSaving(true);
+      try {
+        const firstPartyPhone =
+          cleanPhoneForSave(partyPhone, settings.whatsappCountryCode) ||
+          parties.find((p) => p.id === topPartyId)?.phone ||
+          undefined;
 
-      if (editingVoucher && onUpdateVoucher) {
+        if (editingVoucher && onUpdateVoucher) {
         const updated = await onUpdateVoucher(editingVoucher, {
           date: vDate,
           description: finalDescription,
@@ -2717,6 +2768,24 @@ export function AccountingView({
       voucherSubmitLockRef.current = false;
       setSaving(false);
     }
+    };
+
+    if (allowMobileVoucherEdit) {
+      setMobileDangerConfirm({
+        label: editingVoucher
+          ? `تعديل السند #${editingVoucher.voucherNo}`
+          : VOUCHER_TYPE_LABELS[voucherType] || 'إضافة سند',
+        amountText: formatMoney(topNativeAmount, topCurrency),
+        partyText: topPartyName || editingVoucher?.partyName || '—',
+        onConfirm: async () => {
+          setMobileDangerConfirm(null);
+          await executeVoucherCommit();
+        },
+      });
+      return;
+    }
+
+    await executeVoucherCommit();
   };
 
   const handleCreateAccount = async (e: React.FormEvent) => {
@@ -3095,7 +3164,7 @@ export function AccountingView({
                   await downloadTableReportPdf(
                     {
                       title: 'سجل السندات والقيود المحاسبية',
-                      subtitle: `إجمالي السندات: ${vouchers.length}`,
+                      subtitle: `إجمالي السندات: ${filteredVouchers.length}`,
                       filename: `سجل-السندات-والقيود-${todayISO()}.pdf`,
                       orientation: 'landscape',
                       columns: [
@@ -3106,14 +3175,21 @@ export function AccountingView({
                         { label: 'العملة', width: 0.7, align: 'center', mono: true },
                         { label: 'المبلغ', width: 1.2, align: 'left', mono: true, tone: 'bold' },
                       ],
-                      rows: vouchers.slice(0, 800).map((v) => [
-                        v.voucherNo,
-                        v.date,
-                        VOUCHER_TYPE_LABELS[v.voucherType],
-                        v.description || '',
-                        v.currency || settings.baseCurrency,
-                        formatMoney(v.totalAmount, v.currency || settings.baseCurrency),
-                      ]),
+                      rows: filteredVouchers.slice(0, 800).map((v) => {
+                        const displayAmt =
+                          typeof v.nativeAmount === 'number' && v.nativeAmount > 0
+                            ? v.nativeAmount
+                            : v.totalAmount;
+                        const displayCur = v.currency || settings.baseCurrency;
+                        return [
+                          v.voucherNo,
+                          v.date,
+                          VOUCHER_TYPE_LABELS[v.voucherType],
+                          v.description || '',
+                          displayCur,
+                          formatMoney(displayAmt, displayCur),
+                        ];
+                      }),
                     },
                     settings
                   );
@@ -3924,6 +4000,18 @@ export function AccountingView({
                   onClick={() => setMsActivePicker('none')}
                   className="fixed inset-0 z-20"
                 />
+              )}
+
+              {allowMobileVoucherEdit && (
+                <div
+                  role="alert"
+                  className="mx-3 sm:mx-4 mt-3 rounded-xl border-2 border-red-500 bg-gradient-to-l from-red-50 via-amber-50 to-red-50 px-3.5 py-2.5 text-red-950 shadow-sm flex items-start gap-2.5 relative z-25"
+                >
+                  <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                  <div className="text-[11.5px] leading-relaxed font-bold">
+                    {MOBILE_VOUCHER_DANGER_MESSAGE}
+                  </div>
+                </div>
               )}
 
               {/* 2. STRUCTURED METADATA CARD */}
@@ -6583,12 +6671,12 @@ export function AccountingView({
 
       {/* Quick Add Customer / Supplier Modal (triggered beside Customer selector in Vouchers) */}
       {quickPartyOpen && onQuickCreateParty && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleQuickCreatePartySubmit}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden my-auto"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-md max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <UserPlus className="w-4 h-4 text-emerald-700" />
                 <h3 className="font-display text-base font-bold text-slate-900">
@@ -6602,12 +6690,13 @@ export function AccountingView({
                   setQuickPartyTarget(null);
                   setQpError('');
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3.5 text-xs">
+            <div className="p-5 space-y-3.5 text-xs flex-1 overflow-y-auto">
               {qpError && (
                 <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-bold">
                   {qpError}
@@ -6746,7 +6835,7 @@ export function AccountingView({
                 />
               </div>
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -6772,12 +6861,12 @@ export function AccountingView({
 
       {/* Create / Edit Account Modal (Supports Moving Tree Location & Editing Details) */}
       {accountModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleCreateAccount}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden my-auto"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-base font-bold text-slate-900">
                   {editingAccount
@@ -6797,12 +6886,13 @@ export function AccountingView({
                   setEditingAccount(null);
                   setAccFormError('');
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3.5 text-xs max-h-[75dvh] overflow-y-auto">
+            <div className="p-5 space-y-3.5 text-xs flex-1 overflow-y-auto">
               {accFormError && (
                 <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 font-bold">
                   {accFormError}
@@ -7200,7 +7290,7 @@ export function AccountingView({
                 </div>
               )}
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -7215,7 +7305,7 @@ export function AccountingView({
               <button
                 type="submit"
                 disabled={saving}
-                className="px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg hover:bg-sky-800 disabled:opacity-50"
+                className="px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg disabled:opacity-50"
               >
                 {saving
                   ? 'جارٍ الحفظ...'
@@ -7265,12 +7355,12 @@ export function AccountingView({
       {isManager &&
         ((openingModalCashbox && onSetCashboxOpeningBalance) ||
           (openingModalAccount && onSetAccountOpeningBalances)) && (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
             <form
               onSubmit={handleSubmitOpeningBalance}
-              className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden my-auto"
+              className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
             >
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
                 <div>
                   <h3 className="font-display text-base font-bold text-slate-900">
                     الرصيد الافتتاحي —{' '}
@@ -7288,12 +7378,13 @@ export function AccountingView({
                     setOpeningModalCashbox(null);
                     setOpeningModalAccount(null);
                   }}
-                  className="p-1 text-slate-500 hover:text-slate-900"
+                  aria-label="إغلاق"
+                  className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="p-5 space-y-4 text-xs max-h-[75dvh] overflow-y-auto">
+              <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
                 {openingModalCashbox && (
                   <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg">
                     <button
@@ -7571,12 +7662,12 @@ export function AccountingView({
           (!toParty && (toCode === '1101' || toCode === '1102') && transferCurrency !== 'YER');
 
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
             <form
               onSubmit={handleSubmitTransfer}
-              className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl overflow-hidden my-auto shadow-2xl"
+              className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
             >
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-[#111214] text-white">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-[#111214] text-white shrink-0">
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-lg bg-[#D9B23B]/15 border border-[#D9B23B]/40 flex items-center justify-center shrink-0">
                     <ArrowLeftRight className="w-4 h-4 text-[#F4D87B]" />
@@ -7593,13 +7684,14 @@ export function AccountingView({
                 <button
                   type="button"
                   onClick={() => setTransferModal(false)}
-                  className="p-1.5 text-slate-400 hover:text-white rounded-lg"
+                  aria-label="إغلاق"
+                  className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg hover:bg-white/10"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="p-5 space-y-4 text-xs max-h-[76dvh] overflow-y-auto">
+              <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
                 {/* Quick Scope Filter (keeps dropdown short & fast, or choose All) */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
                   <span className="text-[11px] font-bold text-slate-600">تصفية القائمة:</span>
@@ -8118,6 +8210,63 @@ export function AccountingView({
                 <strong className="font-mono-num text-white font-extrabold" dir="ltr">
                   {balanceToast.balanceText}
                 </strong>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory Danger Warning Confirmation Dialog on Mobile (v2.46.0) */}
+      {mobileDangerConfirm && (
+        <div
+          className="fixed inset-0 z-[9999] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          dir="rtl"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border-2 border-red-500 shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-l from-red-600 via-red-700 to-amber-700 px-4 py-3 text-white flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-display font-extrabold text-sm">{MOBILE_VOUCHER_DANGER_TITLE}</h3>
+            </div>
+            <div className="p-4 space-y-3 text-right">
+              <p className="text-xs font-bold leading-relaxed text-red-950 bg-red-50 border border-red-200 rounded-xl p-3">
+                {MOBILE_VOUCHER_DANGER_MESSAGE}
+              </p>
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 font-semibold">العملية:</span>
+                  <span className="font-extrabold text-slate-900">{mobileDangerConfirm.label}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 font-semibold">الحساب / الطرف:</span>
+                  <span className="font-extrabold text-slate-900 truncate">{mobileDangerConfirm.partyText}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 font-semibold">المبلغ والعملة:</span>
+                  <span className="font-mono-num font-extrabold text-red-700" dir="ltr">
+                    {mobileDangerConfirm.amountText}
+                  </span>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void mobileDangerConfirm.onConfirm()}
+                  className="py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>تأكيد الحفظ والمزامنة</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setMobileDangerConfirm(null)}
+                  className="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold"
+                >
+                  إلغاء ومراجعة
+                </button>
               </div>
             </div>
           </div>

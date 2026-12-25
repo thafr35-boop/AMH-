@@ -70,6 +70,7 @@ import {
 } from '../lib/whatsappBackgroundClient';
 import { generateAllCustomersReportPdfFile } from '../lib/customersReportPdf';
 import { savePdfDocumentToDevice } from '../lib/statementPdf';
+import { requestSendConfirmation } from '../lib/preSendConfirmBus';
 import {
   computeNextReminderDate,
   DebtReminderFrequency,
@@ -346,6 +347,10 @@ export function useGlobalAutoTextScheduler({
   const [sendingOmarReport, setSendingOmarReport] = useState(false);
   const omarInFlightRef = useRef(false);
   const attemptedOmarDateRef = useRef<Set<string>>(new Set());
+  const schedulerConfirmInFlightRef = useRef(false);
+  const waScheduleConfirmInFlightRef = useRef(false);
+  const smsScheduleConfirmInFlightRef = useRef(false);
+  const instantBatchConfirmInFlightRef = useRef(false);
 
   const [pendingConfirmTask, setPendingConfirmTask] = useState<AutoTextTask | null>(null);
   const [pendingSmsQueue, setPendingSmsQueue] = useState<PendingSmsQueueItem[]>([]);
@@ -1076,28 +1081,95 @@ export function useGlobalAutoTextScheduler({
         setNotifFeedback('إرسال الرسائل النصية SMS متاح عبر الهاتف فقط.');
         return;
       }
-      smsInFlightRef.current = false;
-      setActiveSmsRunner({
-        taskId: task.id,
-        taskTitle: task.title,
-        channel: 'sms',
-        simSlot: task.simSlot || simSmsAutoSchedule.simSlot || 'default',
-        delaySec: Math.max(3, task.delaySec || 6),
-        messageTemplate: task.messageTemplate,
-        useLiveBalance: task.useLiveBalance,
-        useAccessibilityAutoSend: false,
-        wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
-        approvalMode,
-        recipients: task.recipients,
-        index: 0,
-        countdown: 1,
-        paused: false,
-      });
-      if (shouldAdvanceSchedule) {
-        advanceTaskAfterTrigger(task);
+
+      const launchSmsRunner = () => {
+        smsInFlightRef.current = false;
+        setActiveSmsRunner({
+          taskId: task.id,
+          taskTitle: task.title,
+          channel: 'sms',
+          simSlot: task.simSlot || simSmsAutoSchedule.simSlot || 'default',
+          delaySec: Math.max(3, task.delaySec || 6),
+          messageTemplate: task.messageTemplate,
+          useLiveBalance: task.useLiveBalance,
+          useAccessibilityAutoSend: false,
+          wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
+          approvalMode: 'approved',
+          recipients: task.recipients,
+          index: 0,
+          countdown: 1,
+          paused: false,
+        });
+        if (shouldAdvanceSchedule) {
+          advanceTaskAfterTrigger(task);
+        }
+      };
+
+      if (approvalMode === 'approved') {
+        launchSmsRunner();
+        return;
       }
+
+      if (instantBatchConfirmInFlightRef.current) return;
+      instantBatchConfirmInFlightRef.current = true;
+      const firstRec = task.recipients[0];
+      const firstParty = firstRec?.partyId ? partyByIdRef.current.get(firstRec.partyId) || null : null;
+      const sampleMsg = firstRec
+        ? stripWhatsAppFormattingForSms(
+            renderUnmixedAutoTextMessage(
+              task.messageTemplate,
+              {
+                name: firstParty?.name || firstRec.name,
+                party: firstParty,
+                summaries: firstParty ? getPartyCurrencySummaries(firstParty) : [],
+                customBalanceText: task.useLiveBalance ? undefined : firstRec.customBalanceText,
+                invoices: invoicesRef.current,
+                vouchers: vouchersRef.current,
+              },
+              settingsRef.current,
+              { forSms: true }
+            ),
+            SINGLE_SMS_MAX_CHARS
+          )
+        : task.messageTemplate;
+
+      void requestSendConfirmation({
+        channel: 'sms',
+        channelLabel: 'رسالة نصية SMS عبر الشريحة',
+        title: `هل تريد بدء إرسال (${task.recipients.length}) رسالة SMS؟`,
+        recipientLabel:
+          task.recipients.length === 1
+            ? firstRec.name
+            : `${task.recipients.length} مستلم (${task.title})`,
+        recipientPhone: task.recipients.length === 1 ? firstRec.phone : undefined,
+        recipientCount: task.recipients.length,
+        recipientsPreview: task.recipients
+          .slice(0, 5)
+          .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+        previewText: sampleMsg,
+        isAutomatic: approvalMode === 'auto_no_approval',
+        dedupeKey: `sms_task_${task.id}`,
+      })
+        .then((approved) => {
+          if (approved) {
+            launchSmsRunner();
+          } else {
+            if (shouldAdvanceSchedule) {
+              advanceTaskAfterTrigger(task);
+            }
+            setNotifFeedback('تم إلغاء إرسال رسائل SMS بناءً على اختيارك.');
+          }
+        })
+        .finally(() => {
+          instantBatchConfirmInFlightRef.current = false;
+        });
     },
-    [simSmsAutoSchedule.simSlot, autoAccessibility.wakeAndUnlockScreen, advanceTaskAfterTrigger]
+    [
+      simSmsAutoSchedule.simSlot,
+      autoAccessibility.wakeAndUnlockScreen,
+      advanceTaskAfterTrigger,
+      getPartyCurrencySummaries,
+    ]
   );
 
   // Start Runner for any AutoText task — routes SMS strictly to Phone and auto-WhatsApp strictly to Computer!
@@ -1114,70 +1186,133 @@ export function useGlobalAutoTextScheduler({
       }
 
       const allowWaOnThisDevice =
-        approvalMode === 'manual_immediate' || canRunBackgroundAutoSendOnThisDevice();
+        approvalMode === 'manual_immediate' ||
+        approvalMode === 'approved' ||
+        canRunBackgroundAutoSendOnThisDevice();
 
-      if (task.channel === 'both') {
-        // Split cleanly into TWO independent runners: auto-WhatsApp strictly on Computer, SIM SMS strictly on Phone
-        if (allowWaOnThisDevice) {
-          waInFlightRef.current = false;
-          setActiveRunner({
-            taskId: task.id,
-            taskTitle: `${task.title} (واتساب)`,
-            channel: 'whatsapp',
-            simSlot: 'default',
-            delaySec: Math.max(2, task.delaySec || 5),
-            messageTemplate: task.messageTemplate,
-            useLiveBalance: task.useLiveBalance,
-            useAccessibilityAutoSend:
-              task.useAccessibilityAutoSend ?? autoAccessibility.accessibilityEnabled,
-            wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
-            approvalMode,
-            recipients: task.recipients,
-            index: 0,
-            countdown: 1,
-            paused: false,
-          });
+      const launchWaAndDualRunners = () => {
+        if (task.channel === 'both') {
+          // Split cleanly into TWO independent runners: auto-WhatsApp strictly on Computer, SIM SMS strictly on Phone
+          if (allowWaOnThisDevice) {
+            waInFlightRef.current = false;
+            setActiveRunner({
+              taskId: task.id,
+              taskTitle: `${task.title} (واتساب)`,
+              channel: 'whatsapp',
+              simSlot: 'default',
+              delaySec: Math.max(2, task.delaySec || 5),
+              messageTemplate: task.messageTemplate,
+              useLiveBalance: task.useLiveBalance,
+              useAccessibilityAutoSend:
+                task.useAccessibilityAutoSend ?? autoAccessibility.accessibilityEnabled,
+              wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
+              approvalMode: 'approved',
+              recipients: task.recipients,
+              index: 0,
+              countdown: 1,
+              paused: false,
+            });
+          }
+          if (isPhoneDevice() || Boolean(getNativeAndroidSmsBridge())) {
+            startSmsRunnerForTask(
+              { ...task, title: `${task.title} (SMS الشريحة)`, channel: 'sms' },
+              'approved',
+              false
+            );
+          }
+          advanceTaskAfterTrigger(task);
+          return;
         }
-        if (isPhoneDevice() || Boolean(getNativeAndroidSmsBridge())) {
-          startSmsRunnerForTask(
-            { ...task, title: `${task.title} (SMS الشريحة)`, channel: 'sms' },
-            approvalMode,
-            false
-          );
+
+        if (!allowWaOnThisDevice) {
+          return;
         }
+
+        waInFlightRef.current = false;
+        setActiveRunner({
+          taskId: task.id,
+          taskTitle: task.title,
+          channel: task.channel,
+          simSlot: task.simSlot,
+          delaySec: Math.max(2, task.delaySec || 5),
+          messageTemplate: task.messageTemplate,
+          useLiveBalance: task.useLiveBalance,
+          useAccessibilityAutoSend:
+            task.useAccessibilityAutoSend ?? autoAccessibility.accessibilityEnabled,
+          wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
+          approvalMode: 'approved',
+          recipients: task.recipients,
+          index: 0,
+          countdown: 1,
+          paused: false,
+        });
         advanceTaskAfterTrigger(task);
+      };
+
+      if (approvalMode === 'approved') {
+        launchWaAndDualRunners();
         return;
       }
 
-      if (!allowWaOnThisDevice) {
+      if (!allowWaOnThisDevice && !(task.channel === 'both' && (isPhoneDevice() || Boolean(getNativeAndroidSmsBridge())))) {
         return;
       }
 
-      waInFlightRef.current = false;
-      setActiveRunner({
-        taskId: task.id,
-        taskTitle: task.title,
-        channel: task.channel,
-        simSlot: task.simSlot,
-        delaySec: Math.max(2, task.delaySec || 5),
-        messageTemplate: task.messageTemplate,
-        useLiveBalance: task.useLiveBalance,
-        useAccessibilityAutoSend:
-          task.useAccessibilityAutoSend ?? autoAccessibility.accessibilityEnabled,
-        wakeAndUnlockScreen: task.wakeAndUnlockScreen ?? autoAccessibility.wakeAndUnlockScreen,
-        approvalMode,
-        recipients: task.recipients,
-        index: 0,
-        countdown: 1,
-        paused: false,
-      });
-      advanceTaskAfterTrigger(task);
+      if (instantBatchConfirmInFlightRef.current) return;
+      instantBatchConfirmInFlightRef.current = true;
+      const firstRec = task.recipients[0];
+      const firstParty = firstRec?.partyId ? partyByIdRef.current.get(firstRec.partyId) || null : null;
+      const sampleMsg = firstRec
+        ? renderUnmixedAutoTextMessage(
+            task.messageTemplate,
+            {
+              name: firstParty?.name || firstRec.name,
+              party: firstParty,
+              summaries: firstParty ? getPartyCurrencySummaries(firstParty) : [],
+              customBalanceText: task.useLiveBalance ? undefined : firstRec.customBalanceText,
+              invoices: invoicesRef.current,
+              vouchers: vouchersRef.current,
+            },
+            settingsRef.current
+          )
+        : task.messageTemplate;
+
+      void requestSendConfirmation({
+        channel: 'whatsapp',
+        channelLabel:
+          task.channel === 'both' ? 'واتساب + SMS الشريحة' : 'واتساب بالخلفية',
+        title: `هل تريد بدء إرسال «${task.title}» (${task.recipients.length} مستلم)؟`,
+        recipientLabel:
+          task.recipients.length === 1
+            ? firstRec.name
+            : `${task.recipients.length} مستلم`,
+        recipientPhone: task.recipients.length === 1 ? firstRec.phone : undefined,
+        recipientCount: task.recipients.length,
+        recipientsPreview: task.recipients
+          .slice(0, 5)
+          .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+        previewText: sampleMsg,
+        isAutomatic: approvalMode === 'auto_no_approval',
+        dedupeKey: `wa_task_${task.id}`,
+      })
+        .then((approved) => {
+          if (approved) {
+            launchWaAndDualRunners();
+          } else {
+            advanceTaskAfterTrigger(task);
+            setNotifFeedback(`تم إلغاء إرسال المهمة «${task.title}» بناءً على اختيارك.`);
+          }
+        })
+        .finally(() => {
+          instantBatchConfirmInFlightRef.current = false;
+        });
     },
     [
       startSmsRunnerForTask,
       autoAccessibility.accessibilityEnabled,
       autoAccessibility.wakeAndUnlockScreen,
       advanceTaskAfterTrigger,
+      getPartyCurrencySummaries,
     ]
   );
 
@@ -1510,15 +1645,19 @@ export function useGlobalAutoTextScheduler({
             phoneToUse,
             message,
             countryCode,
-            isAutomatedMode
-              ? {
-                  autoDedupe: {
-                    kind: 'debt_reminder',
-                    dateKey: todayRealNow,
-                    recipientKey: liveParty?.id || recipient.partyId || normPhone || phoneToUse,
-                  },
-                }
-              : undefined
+            {
+              skipConfirm: runner.approvalMode === 'approved',
+              recipientLabel: recipientName,
+              ...(isAutomatedMode
+                ? {
+                    autoDedupe: {
+                      kind: 'debt_reminder',
+                      dateKey: todayRealNow,
+                      recipientKey: liveParty?.id || recipient.partyId || normPhone || phoneToUse,
+                    },
+                  }
+                : {}),
+            }
           );
           alreadySentOnServer = Boolean(bgRes.alreadySentToday);
           if (isAutomatedMode && !bgRes.ok && !alreadySentOnServer && dedupeKeys.length > 0) {
@@ -1638,11 +1777,11 @@ export function useGlobalAutoTextScheduler({
   }, [activeRunner, executeCurrentRunnerRecipient]);
 
   // =========================================================================
-  // WATCHER 1: DUE AUTOTEXT SCHEDULED TASKS (SEPARATE CHECK FOR SMS VS WHATSAPP!)
+  // WATCHER 1: DUE AUTOTEXT SCHEDULED TASKS (ALWAYS CONFIRM YES/NO FIRST!)
   // =========================================================================
   useEffect(() => {
     if (!startupAutoGateReady) return;
-    if (pendingConfirmTask) return;
+    if (pendingConfirmTask || schedulerConfirmInFlightRef.current) return;
     // Skip Friday (يوم الجمعة) for all automatic scheduled tasks
     if (isFridayLocal(new Date(nowMs))) return;
 
@@ -1656,11 +1795,56 @@ export function useGlobalAutoTextScheduler({
         return !Number.isNaN(scheduledTime) && scheduledTime <= nowMs;
       });
       if (dueSmsTask) {
-        if (dueSmsTask.askBeforeSending) {
-          setPendingConfirmTask(dueSmsTask);
-        } else {
-          startSmsRunnerForTask(dueSmsTask, 'auto_no_approval', true);
-        }
+        schedulerConfirmInFlightRef.current = true;
+        const firstRec = dueSmsTask.recipients[0];
+        const firstParty = firstRec?.partyId ? partyByIdRef.current.get(firstRec.partyId) || null : null;
+        const previewMsg = firstRec
+          ? stripWhatsAppFormattingForSms(
+              renderUnmixedAutoTextMessage(
+                dueSmsTask.messageTemplate,
+                {
+                  name: firstParty?.name || firstRec.name,
+                  party: firstParty,
+                  summaries: firstParty ? getPartyCurrencySummaries(firstParty) : [],
+                  customBalanceText: dueSmsTask.useLiveBalance ? undefined : firstRec.customBalanceText,
+                  invoices: invoicesRef.current,
+                  vouchers: vouchersRef.current,
+                },
+                settingsRef.current,
+                { forSms: true }
+              ),
+              SINGLE_SMS_MAX_CHARS
+            )
+          : dueSmsTask.messageTemplate;
+
+        void requestSendConfirmation({
+          channel: 'sms',
+          channelLabel: 'مهمة SMS مجدولة عبر الشريحة',
+          title: `حان موعد مهمة SMS «${dueSmsTask.title}» — هل تريد الإرسال؟`,
+          recipientLabel:
+            dueSmsTask.recipients.length === 1
+              ? firstRec.name
+              : `${dueSmsTask.recipients.length} مستلم`,
+          recipientPhone: dueSmsTask.recipients.length === 1 ? firstRec.phone : undefined,
+          recipientCount: dueSmsTask.recipients.length,
+          recipientsPreview: dueSmsTask.recipients
+            .slice(0, 5)
+            .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+          previewText: previewMsg,
+          isAutomatic: true,
+          dedupeKey: `due_sms_${dueSmsTask.id}_${dueSmsTask.scheduledAt}`,
+        })
+          .then((approved) => {
+            if (approved) {
+              startSmsRunnerForTask(dueSmsTask, 'approved', true);
+            } else {
+              advanceTaskAfterTrigger(dueSmsTask);
+              setNotifFeedback(`تم إلغاء إرسال مهمة SMS «${dueSmsTask.title}» بناءً على اختيارك.`);
+            }
+          })
+          .finally(() => {
+            schedulerConfirmInFlightRef.current = false;
+          });
         return;
       }
     }
@@ -1674,23 +1858,63 @@ export function useGlobalAutoTextScheduler({
         return !Number.isNaN(scheduledTime) && scheduledTime <= nowMs;
       });
       if (dueWaTask) {
-        if (dueWaTask.askBeforeSending) {
-          setPendingConfirmTask(dueWaTask);
-        } else {
-          const todayReal = realTodayISO();
-          const remainingRecipients = dueWaTask.recipients.filter((rec) => {
-            const p = rec.partyId ? partyByIdRef.current.get(rec.partyId) || null : null;
-            return !hasAlreadySentAutoWaToday(p, rec.phone, todayReal);
-          });
-          if (remainingRecipients.length === 0) {
-            advanceTaskAfterTrigger(dueWaTask);
-          } else {
-            startRunnerForTask(
-              { ...dueWaTask, recipients: remainingRecipients },
-              'auto_no_approval'
-            );
-          }
+        const todayReal = realTodayISO();
+        const remainingRecipients = dueWaTask.recipients.filter((rec) => {
+          const p = rec.partyId ? partyByIdRef.current.get(rec.partyId) || null : null;
+          return !hasAlreadySentAutoWaToday(p, rec.phone, todayReal);
+        });
+        if (remainingRecipients.length === 0) {
+          advanceTaskAfterTrigger(dueWaTask);
+          return;
         }
+
+        schedulerConfirmInFlightRef.current = true;
+        const firstRec = remainingRecipients[0];
+        const firstParty = firstRec?.partyId ? partyByIdRef.current.get(firstRec.partyId) || null : null;
+        const previewMsg = firstRec
+          ? renderUnmixedAutoTextMessage(
+              dueWaTask.messageTemplate,
+              {
+                name: firstParty?.name || firstRec.name,
+                party: firstParty,
+                summaries: firstParty ? getPartyCurrencySummaries(firstParty) : [],
+                customBalanceText: dueWaTask.useLiveBalance ? undefined : firstRec.customBalanceText,
+                invoices: invoicesRef.current,
+                vouchers: vouchersRef.current,
+              },
+              settingsRef.current
+            )
+          : dueWaTask.messageTemplate;
+
+        void requestSendConfirmation({
+          channel: 'whatsapp',
+          channelLabel:
+            dueWaTask.channel === 'both' ? 'مهمة واتساب + SMS مجدولة' : 'مهمة واتساب مجدولة',
+          title: `حان موعد مهمة «${dueWaTask.title}» — هل تريد الإرسال الآن؟`,
+          recipientLabel:
+            remainingRecipients.length === 1
+              ? firstRec.name
+              : `${remainingRecipients.length} مستلم`,
+          recipientPhone: remainingRecipients.length === 1 ? firstRec.phone : undefined,
+          recipientCount: remainingRecipients.length,
+          recipientsPreview: remainingRecipients
+            .slice(0, 5)
+            .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+          previewText: previewMsg,
+          isAutomatic: true,
+          dedupeKey: `due_wa_${dueWaTask.id}_${dueWaTask.scheduledAt}`,
+        })
+          .then((approved) => {
+            if (approved) {
+              startRunnerForTask({ ...dueWaTask, recipients: remainingRecipients }, 'approved');
+            } else {
+              advanceTaskAfterTrigger(dueWaTask);
+              setNotifFeedback(`تم إلغاء إرسال مهمة «${dueWaTask.title}» بناءً على اختيارك.`);
+            }
+          })
+          .finally(() => {
+            schedulerConfirmInFlightRef.current = false;
+          });
       }
     }
   }, [
@@ -1705,6 +1929,7 @@ export function useGlobalAutoTextScheduler({
     startSmsRunnerForTask,
     hasAlreadySentAutoWaToday,
     advanceTaskAfterTrigger,
+    getPartyCurrencySummaries,
   ]);
 
   // =========================================================================
@@ -1713,7 +1938,14 @@ export function useGlobalAutoTextScheduler({
   useEffect(() => {
     if (!startupAutoGateReady) return;
     if (!canRunBgOnThisDevice) return;
-    if (!customerAutoSchedule.enabled || activeRunner || pendingConfirmTask) return;
+    if (
+      !customerAutoSchedule.enabled ||
+      activeRunner ||
+      pendingConfirmTask ||
+      waScheduleConfirmInFlightRef.current
+    ) {
+      return;
+    }
     const nowDate = new Date(nowMs);
     // Skip Friday (يوم الجمعة) for automatic WhatsApp reminders
     if (isFridayLocal(nowDate)) return;
@@ -1759,7 +1991,7 @@ export function useGlobalAutoTextScheduler({
       repeatMonthDays: [],
       repeatEveryDays: 1,
       delaySec: customerAutoSchedule.delaySec,
-      askBeforeSending: false,
+      askBeforeSending: true,
       useAccessibilityAutoSend: true,
       wakeAndUnlockScreen: true,
       useLiveBalance: true,
@@ -1770,10 +2002,50 @@ export function useGlobalAutoTextScheduler({
       failedCount: 0,
     };
 
-    startRunnerForTask(autoDueTask, 'auto_no_approval');
-    setNotifFeedback(
-      `بدء جدولة واتساب التلقائية لـ ${recipients.length} عميل مستحق اليوم ✓`
-    );
+    const firstParty = dueToDispatch[0];
+    const samplePreview = firstParty
+      ? renderUnmixedAutoTextMessage(
+          debtTemplate,
+          {
+            name: firstParty.name,
+            party: firstParty,
+            summaries: getPartyCurrencySummaries(firstParty),
+            invoices: invoicesRef.current,
+            vouchers: vouchersRef.current,
+          },
+          settingsRef.current
+        )
+      : debtTemplate;
+
+    waScheduleConfirmInFlightRef.current = true;
+    void requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'جدولة واتساب التلقائية',
+      title: `هل تريد إرسال تذكيرات واتساب التلقائية إلى (${recipients.length}) عميل مستحق؟`,
+      recipientLabel:
+        recipients.length === 1 ? recipients[0].name : `${recipients.length} عميل مستحق اليوم`,
+      recipientPhone: recipients.length === 1 ? recipients[0].phone : undefined,
+      recipientCount: recipients.length,
+      recipientsPreview: recipients
+        .slice(0, 5)
+        .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+      previewText: samplePreview,
+      isAutomatic: true,
+      dedupeKey: `wa_auto_sched_${todayReal}_${customerAutoSchedule.sendTime}`,
+    })
+      .then((approved) => {
+        if (approved) {
+          startRunnerForTask(autoDueTask, 'approved');
+          setNotifFeedback(
+            `بدء جدولة واتساب التلقائية لـ ${recipients.length} عميل مستحق اليوم ✓`
+          );
+        } else {
+          setNotifFeedback('تم إلغاء الإرسال التلقائي عبر واتساب لهذا اليوم بناءً على اختيارك.');
+        }
+      })
+      .finally(() => {
+        waScheduleConfirmInFlightRef.current = false;
+      });
   }, [
     startupAutoGateReady,
     nowMs,
@@ -1786,6 +2058,7 @@ export function useGlobalAutoTextScheduler({
     debtTemplate,
     startRunnerForTask,
     hasAlreadySentAutoWaToday,
+    getPartyCurrencySummaries,
   ]);
 
   // =========================================================================
@@ -1798,7 +2071,13 @@ export function useGlobalAutoTextScheduler({
     if (!canRunSimSmsHere) return;
     // Strict opt-in policy: ONLY send automatic SMS when enabled AND strictly to accounts
     // where the user explicitly turned on SMS (p.smsReminderEnabled === true).
-    if (!simSmsAutoSchedule.enabled || dueSmsCustomerList.length === 0 || activeSmsRunner || pendingConfirmTask) {
+    if (
+      !simSmsAutoSchedule.enabled ||
+      dueSmsCustomerList.length === 0 ||
+      activeSmsRunner ||
+      pendingConfirmTask ||
+      smsScheduleConfirmInFlightRef.current
+    ) {
       return;
     }
 
@@ -1834,12 +2113,13 @@ export function useGlobalAutoTextScheduler({
       phone: p.phone || '',
     }));
 
+    const templateToUse = simSmsAutoSchedule.messageTemplate || DEFAULT_SIM_SMS_DEBT_TEMPLATE;
     const autoSimSmsTask: AutoTextTask = {
       id: `auto_sim_sms_${Date.now()}`,
       title: `جدولة SMS للحسابات المحددة (${recipients.length} عميل)`,
       channel: 'sms',
       simSlot: simSmsAutoSchedule.simSlot,
-      messageTemplate: simSmsAutoSchedule.messageTemplate || DEFAULT_SIM_SMS_DEBT_TEMPLATE,
+      messageTemplate: templateToUse,
       recipients,
       scheduledAt: formatLocalDateTimeInput(nowDate),
       repeatMode: 'once',
@@ -1847,7 +2127,7 @@ export function useGlobalAutoTextScheduler({
       repeatMonthDays: [],
       repeatEveryDays: 1,
       delaySec: simSmsAutoSchedule.delaySec,
-      askBeforeSending: false,
+      askBeforeSending: true,
       useAccessibilityAutoSend: false,
       wakeAndUnlockScreen: true,
       useLiveBalance: true,
@@ -1858,10 +2138,54 @@ export function useGlobalAutoTextScheduler({
       failedCount: 0,
     };
 
-    startSmsRunnerForTask(autoSimSmsTask, 'auto_no_approval', false);
-    setNotifFeedback(
-      `بدء إرسال SMS للحسابات المحددة يدوياً فقط (${recipients.length} عميل) ✓`
-    );
+    const firstSmsParty = dueSmsTargets[0];
+    const sampleSmsPreview = firstSmsParty
+      ? stripWhatsAppFormattingForSms(
+          renderUnmixedAutoTextMessage(
+            templateToUse,
+            {
+              name: firstSmsParty.name,
+              party: firstSmsParty,
+              summaries: getPartyCurrencySummaries(firstSmsParty),
+              invoices: invoicesRef.current,
+              vouchers: vouchersRef.current,
+            },
+            settingsRef.current,
+            { forSms: true }
+          ),
+          SINGLE_SMS_MAX_CHARS
+        )
+      : templateToUse;
+
+    smsScheduleConfirmInFlightRef.current = true;
+    void requestSendConfirmation({
+      channel: 'sms',
+      channelLabel: 'جدولة SMS عبر الشريحة',
+      title: `هل تريد إرسال (${recipients.length}) رسالة SMS عبر شريحة الهاتف؟`,
+      recipientLabel:
+        recipients.length === 1 ? recipients[0].name : `${recipients.length} عميل محدد`,
+      recipientPhone: recipients.length === 1 ? recipients[0].phone : undefined,
+      recipientCount: recipients.length,
+      recipientsPreview: recipients
+        .slice(0, 5)
+        .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
+      previewText: sampleSmsPreview,
+      isAutomatic: true,
+      dedupeKey: `sms_auto_sched_${todayReal}_${simSmsAutoSchedule.sendTime}`,
+    })
+      .then((approved) => {
+        if (approved) {
+          startSmsRunnerForTask(autoSimSmsTask, 'approved', false);
+          setNotifFeedback(
+            `بدء إرسال SMS للحسابات المحددة يدوياً فقط (${recipients.length} عميل) ✓`
+          );
+        } else {
+          setNotifFeedback('تم إلغاء الإرسال التلقائي عبر رسائل SMS بناءً على اختيارك.');
+        }
+      })
+      .finally(() => {
+        smsScheduleConfirmInFlightRef.current = false;
+      });
   }, [
     startupAutoGateReady,
     nowMs,
@@ -1871,6 +2195,7 @@ export function useGlobalAutoTextScheduler({
     pendingConfirmTask,
     countryCode,
     startSmsRunnerForTask,
+    getPartyCurrencySummaries,
   ]);
 
   const runSimSmsNowForTargets = useCallback(
@@ -1997,6 +2322,19 @@ export function useGlobalAutoTextScheduler({
         const fullMessage = buildOmarAllCustomersReportText();
         const cleanSms = stripWhatsAppFormattingForSms(fullMessage);
         const normalized = normalizeWhatsAppPhone(targetPhone, countryCode);
+        const approvedSms = await requestSendConfirmation({
+          channel: 'sms',
+          channelLabel: 'رسالة نصية SMS',
+          title: `هل تريد إرسال كشف كل العملاء عبر SMS إلى ${targetName}؟`,
+          recipientLabel: targetName,
+          recipientPhone: normalized ? `+${normalized}` : targetPhone,
+          previewText: cleanSms,
+          isAutomatic: false,
+        });
+        if (!approvedSms) {
+          setNotifFeedback('تم إلغاء إرسال رسالة SMS بناءً على اختيارك.');
+          return false;
+        }
         const smsUrl = buildSmsUrl(
           normalized ? `+${normalized}` : targetPhone,
           cleanSms,
@@ -2020,6 +2358,25 @@ export function useGlobalAutoTextScheduler({
       try {
         const pdf = await buildOmarAllCustomersPdf();
 
+        const approvedPdf = await requestSendConfirmation({
+          channel: 'whatsapp_pdf',
+          channelLabel: 'واتساب (ملف PDF)',
+          title: `هل تريد إرسال كشف بيانات وأرصدة العملاء PDF إلى ${targetName}؟`,
+          recipientLabel: targetName,
+          recipientPhone: targetPhone,
+          attachmentLabel: pdf.filename,
+          previewText: pdf.caption,
+          isAutomatic: mode === 'auto_silent',
+          dedupeKey: `omar_daily_pdf_${todayReal}_${mode}`,
+        });
+        if (!approvedPdf) {
+          URL.revokeObjectURL(pdf.blobUrl);
+          if (mode !== 'auto_silent') {
+            setNotifFeedback('تم إلغاء إرسال ملف PDF إلى واتساب بناءً على اختيارك.');
+          }
+          return false;
+        }
+
         let currentStatus = getCachedBackgroundWaStatus();
         if (!currentStatus.connected) {
           currentStatus = await fetchBackgroundWaStatus();
@@ -2031,7 +2388,8 @@ export function useGlobalAutoTextScheduler({
             pdf.blob,
             pdf.filename,
             pdf.caption,
-            countryCode
+            countryCode,
+            { skipConfirm: true }
           );
           const resolvedPhone = res.phone || targetPhone;
           const allOk = Boolean(res.ok);
@@ -2435,6 +2793,16 @@ export function useGlobalAutoTextScheduler({
           return;
         }
         const cleanText = stripWhatsAppFormattingForSms(entry.message);
+        const approvedSmsResend = await requestSendConfirmation({
+          channel: 'sms',
+          channelLabel: 'إعادة إرسال SMS',
+          title: 'هل تريد إعادة إرسال هذه الرسالة النصية SMS؟',
+          recipientLabel: entry.recipientName || phoneToUse,
+          recipientPhone: phoneToUse,
+          previewText: cleanText,
+          isAutomatic: false,
+        });
+        if (!approvedSmsResend) return;
         const res = dispatchAutoTextMessage({
           phone: phoneToUse,
           message: cleanText,
@@ -2485,7 +2853,11 @@ export function useGlobalAutoTextScheduler({
 
       let res: ReturnType<typeof dispatchAutoTextMessage>;
       if (isWaEntry && liveBgReady) {
-        const bgRes = await sendBackgroundWaMessage(phoneToUse, entry.message, countryCode);
+        const bgRes = await sendBackgroundWaMessage(phoneToUse, entry.message, countryCode, {
+          recipientLabel: entry.recipientName,
+          title: `هل تريد إعادة إرسال رسالة واتساب إلى ${entry.recipientName}؟`,
+        });
+        if (bgRes.cancelledByUser) return;
         res = {
           ok: bgRes.ok,
           phone: bgRes.phone,
@@ -2498,6 +2870,16 @@ export function useGlobalAutoTextScheduler({
           whatsappAutoClicked: bgRes.ok,
         };
       } else {
+        const approvedFallback = await requestSendConfirmation({
+          channel: 'whatsapp',
+          channelLabel: 'إعادة إرسال واتساب',
+          title: `هل تريد إعادة إرسال هذه الرسالة إلى ${entry.recipientName}؟`,
+          recipientLabel: entry.recipientName || phoneToUse,
+          recipientPhone: phoneToUse,
+          previewText: entry.message,
+          isAutomatic: false,
+        });
+        if (!approvedFallback) return;
         res = dispatchAutoTextMessage({
           phone: phoneToUse,
           message: entry.message,

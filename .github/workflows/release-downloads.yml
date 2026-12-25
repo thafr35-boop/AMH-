@@ -32,7 +32,7 @@ jobs:
       - name: Read app version
         id: meta
         run: |
-          VER=$(node -e "const fs=require('fs'); const v=JSON.parse(fs.readFileSync('version-meta.json','utf8')).version || '2.45.0'; console.log(v.trim());")
+          VER=$(node -e "const fs=require('fs'); const v=JSON.parse(fs.readFileSync('version-meta.json','utf8')).version || '2.46.5'; console.log(v.trim());")
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
 

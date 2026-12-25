@@ -215,8 +215,17 @@ export function VoucherPreviewModal({
               doc.file,
               doc.filename,
               msg.slice(0, 3400),
-              settings.whatsappCountryCode || '967'
+              settings.whatsappCountryCode || '967',
+              {
+                recipientLabel: voucher.partyName || 'المستلم',
+                title: `هل تريد إرسال ملف السند PDF (${voucher.voucherNo}) عبر واتساب؟`,
+              }
             );
+            if (bgRes.cancelledByUser) {
+              URL.revokeObjectURL(doc.blobUrl);
+              showTimedFeedback('warning', 'تم إلغاء إرسال ملف PDF بناءً على اختيارك.', false, 3000);
+              return;
+            }
             if (bgRes.ok) {
               URL.revokeObjectURL(doc.blobUrl);
               showTimedFeedback(

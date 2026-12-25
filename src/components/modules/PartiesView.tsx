@@ -448,7 +448,17 @@ export function PartiesView({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim()) {
+      setFormError('يرجى إدخال اسم العميل أو المورد أولاً.');
+      return;
+    }
+    for (const c of ALL_CURRENCIES) {
+      const rawLim = (creditLimits[c] || '').trim();
+      if (rawLim && parseNumberInput(rawLim) < 0) {
+        setFormError(`السقف الائتماني لعملة ${CURRENCY_NAMES[c]} لا يمكن أن يكون قيمة سالبة.`);
+        return;
+      }
+    }
     setSaving(true);
     setFormError(null);
     const cleanedPhone = cleanPhoneForSave(phone, settings.whatsappCountryCode);
@@ -1242,12 +1252,12 @@ export function PartiesView({
 
       {/* Add / Edit Party Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSubmit}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden my-auto"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display text-base font-bold text-slate-900">
                 {editingParty ? `تعديل بطاقة: ${editingParty.name}` : 'بطاقة عميل أو تاجر / مورد جديد'}
               </h3>
@@ -1258,17 +1268,18 @@ export function PartiesView({
                   setModalOpen(false);
                   setEditingParty(null);
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             {formError && (
-              <div className="mx-5 mt-4 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold">
+              <div className="mx-5 mt-3 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold shrink-0">
                 {formError}
               </div>
             )}
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs flex-1 overflow-y-auto">
               {/* Accounting Tree Info Banner */}
               <div
                 className={`sm:col-span-2 p-2.5 rounded-lg border text-[11px] leading-relaxed ${
@@ -1637,7 +1648,7 @@ export function PartiesView({
                 />
               </div>
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -1662,9 +1673,9 @@ export function PartiesView({
 
       {/* Manage Customer & Supplier Categories Modal */}
       {catManagerOpen && (
-        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md overflow-hidden shadow-xl">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden my-auto shadow-xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display text-base font-bold text-slate-900">
                 إدارة تصنيفات العملاء والموردين
               </h3>
@@ -1674,13 +1685,14 @@ export function PartiesView({
                   setCatManagerOpen(false);
                   setEditingCatIndex(null);
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                 <button
                   type="button"
@@ -1817,9 +1829,9 @@ export function PartiesView({
 
       {/* Statement Modal (Multi-Currency Unmixed) */}
       {statementParty && activeStatementPayload && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50 shrink-0">
               <div>
                 <h3 className="font-display text-base font-bold text-slate-900">
                   كشف حساب تفصيلي بكل العملات (بدون خلط) — {statementParty.name}
@@ -2031,7 +2043,7 @@ export function PartiesView({
               </div>
             )}
 
-            <div className="p-5 max-h-[60dvh] overflow-y-auto">
+            <div className="p-5 flex-1 overflow-y-auto">
               {activeStatementPayload.rows.length === 0 ? (
                 <p className="text-xs text-slate-500 text-center py-6">
                   لا توجد حركات مسجلة لهذا الحساب بهذه العملة بعد.
@@ -2126,9 +2138,9 @@ export function PartiesView({
 
       {/* Transfer Invoices Between Accounts Modal */}
       {transferModalOpen && onTransferInvoicesToParty && (
-        <div className="fixed inset-0 z-[70] bg-slate-900/55 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden shadow-2xl my-auto">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+        <div className="fixed inset-0 z-[70] bg-slate-900/55 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl my-auto">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50 shrink-0">
               <div className="flex items-center gap-2">
                 <ArrowLeftRight className="w-4 h-4 text-sky-700" />
                 <h3 className="font-display text-base font-bold text-slate-900">
@@ -2138,12 +2150,13 @@ export function PartiesView({
               <button
                 type="button"
                 onClick={() => setTransferModalOpen(false)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/70"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <p className="text-slate-600 leading-relaxed">
                 انقل جميع الفواتير والأسناد المحاسبية المرتبطة بها من حساب أو اسم فاتورة قديم إلى الحساب الهدف المعتمد مع تحديث أرصدة الحسابين فوراً.
               </p>
@@ -2230,7 +2243,7 @@ export function PartiesView({
               )}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setTransferModalOpen(false)}

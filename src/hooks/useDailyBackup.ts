@@ -1406,7 +1406,18 @@ export function useDailyBackup(
         jsonContent,
         fileName,
         caption,
+        isAutomatic: true,
       });
+
+      if (res.cancelledByUser) {
+        try {
+          window.sessionStorage.setItem(`amh_declined_wa_group_backup_${uid}_${backupDate}`, '1');
+        } catch {
+          // ignore
+        }
+        setStatusMessage('تم إلغاء إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.');
+        return false;
+      }
 
       if (res.ok) {
         try {
@@ -1459,6 +1470,9 @@ export function useDailyBackup(
     const storageKey = `amh_last_wa_group_backup_date_${uid}`;
     try {
       if (window.localStorage.getItem(storageKey) === today) return;
+      if (window.sessionStorage.getItem(`amh_declined_wa_group_backup_${uid}_${today}`) === '1') {
+        return;
+      }
     } catch {
       return;
     }

@@ -425,25 +425,26 @@ export function ShareholdersPanel({
 
       {/* Add / Edit Shareholder Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSubmit}
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md overflow-hidden shadow-xl"
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-xl"
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display font-bold text-base text-slate-950">
                 {editingId ? 'تعديل بيانات المساهم' : 'إضافة مساهم جديد'}
               </h3>
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-xs">
+            <div className="p-5 space-y-3.5 text-xs flex-1 overflow-y-auto">
               <label className="block space-y-1">
                 <span className="font-bold text-slate-700">اسم المساهم *</span>
                 <input
@@ -557,7 +558,7 @@ export function ShareholdersPanel({
               )}
             </div>
 
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}

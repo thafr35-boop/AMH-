@@ -24,6 +24,8 @@ import {
   subscribeStrictBackgroundWaOnly,
   type BackgroundWaStatus,
 } from '../lib/whatsappBackgroundClient';
+import { requestSendConfirmation } from '../lib/preSendConfirmBus';
+import { suppressBeforeUnloadTemporarily } from '../lib/navigationSafety';
 import { BackgroundWhatsAppPanel } from './BackgroundWhatsAppPanel';
 import { isPhoneDevice } from '../lib/appMode';
 import { computePartyMultiCurrencyStatement } from '../lib/multiCurrencyStatement';
@@ -162,7 +164,14 @@ export function AutoDebtReminderModal({
         currentBg = await fetchBackgroundWaStatus();
       }
       if (currentBg.connected || currentBg.hasSavedSession) {
-        const res = await sendBackgroundWaMessage(customer.phone || '', draftMessage, countryCode);
+        const res = await sendBackgroundWaMessage(customer.phone || '', draftMessage, countryCode, {
+          recipientLabel: customer.name,
+          title: `هل تريد إرسال تذكير واتساب إلى ${customer.name}؟`,
+        });
+        if (res.cancelledByUser) {
+          setStatusNotice(`تم إلغاء الإرسال إلى ${customer.name} بناءً على اختيارك.`);
+          return;
+        }
         if (!res.ok) {
           setStatusNotice(`تعذر الإرسال التلقائي إلى ${customer.name}: ${res.error || 'تحقق من الرقم'}`);
           return;
@@ -182,6 +191,20 @@ export function AutoDebtReminderModal({
         return;
       }
 
+      const approvedManual = await requestSendConfirmation({
+        channel: 'whatsapp',
+        channelLabel: 'واتساب',
+        title: `هل تريد إرسال تذكير واتساب إلى ${customer.name}؟`,
+        recipientLabel: customer.name,
+        recipientPhone: customer.phone || '',
+        previewText: draftMessage,
+        isAutomatic: false,
+      });
+      if (!approvedManual) {
+        setStatusNotice(`تم إلغاء الإرسال إلى ${customer.name}.`);
+        return;
+      }
+
       openInstalledWhatsAppApp(customer.phone || '', draftMessage, countryCode);
       await onMarkDispatched(customer);
       setSentCount((n) => n + 1);
@@ -193,21 +216,40 @@ export function AutoDebtReminderModal({
 
   const handleSendAllSilently = async () => {
     if (queueCustomers.length === 0) return;
+    const items = queueCustomers.map((c) => ({
+      id: c.id,
+      partyId: c.id,
+      name: c.name,
+      phone: c.phone || '',
+      message: buildCustomerDebtReminderMessage(c, settings, undefined, {
+        invoices,
+        vouchers,
+        parties: parties || dueCustomers,
+      }),
+    }));
+    const approvedBatch = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'إرسال جماعي عبر واتساب',
+      title: `هل تريد إرسال تذكيرات واتساب إلى (${queueCustomers.length}) عميل؟`,
+      recipientLabel:
+        queueCustomers.length === 1 ? queueCustomers[0].name : `${queueCustomers.length} عميل`,
+      recipientPhone: queueCustomers.length === 1 ? queueCustomers[0].phone || '' : undefined,
+      recipientCount: queueCustomers.length,
+      recipientsPreview: queueCustomers
+        .slice(0, 5)
+        .map((c) => `${c.name}${c.phone ? ` (${c.phone})` : ''}`),
+      previewText: items[0]?.message || draftMessage,
+      isAutomatic: false,
+    });
+    if (!approvedBatch) {
+      setStatusNotice('تم إلغاء الإرسال الجماعي بناءً على اختيارك.');
+      return;
+    }
+
     setBusy(true);
     setStatusNotice(`جارٍ الإرسال التلقائي بالخلفية لـ ${queueCustomers.length} عميل بدون فتح واتساب...`);
     try {
-      const items = queueCustomers.map((c) => ({
-        id: c.id,
-        partyId: c.id,
-        name: c.name,
-        phone: c.phone || '',
-        message: buildCustomerDebtReminderMessage(c, settings, undefined, {
-          invoices,
-          vouchers,
-          parties: parties || dueCustomers,
-        }),
-      }));
-      const res = await sendBackgroundWaBatch(items, countryCode, 3);
+      const res = await sendBackgroundWaBatch(items, countryCode, 3, { skipConfirm: true });
       const sentIds = new Set<string>();
       for (const r of res.results || []) {
         if (r.ok && r.partyId) {
@@ -444,16 +486,30 @@ export function AutoDebtReminderModal({
             )}
 
             {isPhoneDevice() && (
-              <a
-                href={smsUrl}
-                onClick={() => void handleSentSms(activeCustomer)}
-                className={`px-4 py-2.5 text-xs font-semibold bg-slate-800 hover:bg-slate-900 text-white rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                  busy ? 'opacity-60 pointer-events-none' : ''
-                }`}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  void requestSendConfirmation({
+                    channel: 'sms',
+                    channelLabel: 'رسالة نصية SMS',
+                    title: `هل تريد إرسال رسالة SMS إلى ${activeCustomer.name}؟`,
+                    recipientLabel: activeCustomer.name,
+                    recipientPhone: activeCustomer.phone || '',
+                    previewText: draftMessage,
+                    isAutomatic: false,
+                  }).then((approved) => {
+                    if (!approved) return;
+                    suppressBeforeUnloadTemporarily(3000);
+                    window.location.href = smsUrl;
+                    void handleSentSms(activeCustomer);
+                  });
+                }}
+                className="px-4 py-2.5 text-xs font-semibold bg-slate-800 hover:bg-slate-900 text-white rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
               >
                 <MessageSquare className="w-4 h-4" />
                 <span>إرسال SMS</span>
-              </a>
+              </button>
             )}
           </div>
         </div>

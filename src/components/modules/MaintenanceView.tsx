@@ -1021,7 +1021,19 @@ export function MaintenanceView({
 
   const handleSaveFullEditRepair = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editRepairTarget || !editCustomerName.trim()) return;
+    if (!editRepairTarget) return;
+    if (!editCustomerName.trim()) {
+      setEditError('يرجى إدخال اسم العميل أو المورد قبل حفظ البطاقة.');
+      return;
+    }
+    if (
+      (Number(editEstimatedCost) || 0) < 0 ||
+      (Number(editLaborCost) || 0) < 0 ||
+      (Number(editAdvancePaid) || 0) < 0
+    ) {
+      setEditError('التكاليف وأجور الصيانة والدفعة المقدمة لا يمكن أن تكون قيماً سالبة.');
+      return;
+    }
     setSavingEditRepair(true);
     setEditError(null);
     try {
@@ -3802,9 +3814,9 @@ export function MaintenanceView({
 
       {/* Manage Active Repair Card Modal */}
       {activeLiveRepair && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-sky-700" />
                 <h3 className="font-display text-base font-bold text-slate-900">
@@ -3814,13 +3826,14 @@ export function MaintenanceView({
               <button
                 type="button"
                 onClick={() => setSelectedRepair(null)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs max-h-[76dvh] overflow-y-auto">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               {detailError && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
                   <span>{detailError}</span>
@@ -4466,10 +4479,10 @@ export function MaintenanceView({
 
       {/* BIXOLON Thermal Repair Receipt & Auto-Cut Modal (Calibrated for BIXOLON SRP-350V 80mm roll / 58mm centered safe zone) */}
       {printRepair && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl overflow-hidden print-only-container">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl print-only-container">
             {/* Top Action Bar */}
-            <div className="no-print px-5 py-3.5 border-b border-slate-200 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+            <div className="no-print px-5 py-3.5 border-b border-slate-200 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2">
                 <Printer className="w-4 h-4 text-amber-400" />
                 <div>
@@ -4513,13 +4526,15 @@ export function MaintenanceView({
                 <button
                   type="button"
                   onClick={() => setPrintRepair(null)}
-                  className="p-1 text-slate-400 hover:text-white"
+                  aria-label="إغلاق"
+                  className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
+            <div className="min-h-0 flex-1 overflow-y-auto">
             {/* BIXOLON Settings & Auto-Recognition Bar */}
             <div className="no-print px-5 py-3 border-b border-slate-200 bg-slate-50 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2">
@@ -4686,7 +4701,7 @@ export function MaintenanceView({
             </div>
 
             {/* Thermal Slip Preview Area: #1 Barcode Sticker (Auto-Cut #1) -> #2 Maintenance Invoice (Auto-Cut #2) */}
-            <div className="bixolon-srp350-print-zone p-6 bg-slate-100 flex flex-col items-center gap-4 max-h-[70dvh] overflow-y-auto">
+            <div className="bixolon-srp350-print-zone p-6 bg-slate-100 flex flex-col items-center gap-4">
               {bixolonPrefs.cutMode === 'dual_customer_and_tag' && (
                 <div
                   style={{ width: bixolonPrefs.paperWidth === '58mm' ? '42mm' : '58mm' }}
@@ -4910,18 +4925,19 @@ export function MaintenanceView({
                 )}
               </div>
             </div>
+            </div>
           </div>
         </div>
       )}
 
       {/* Unrepairable / Not-Ready Device + Reason Modal */}
       {unrepairableTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleConfirmUnrepairable}
-            className="bg-white border border-red-200 rounded-xl w-full max-w-lg overflow-hidden shadow-xl"
+            className="bg-white border border-red-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-xl"
           >
-            <div className="px-5 py-4 border-b border-red-200 bg-red-50 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-red-200 bg-red-50 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5 text-red-700" />
                 <div>
@@ -4937,13 +4953,14 @@ export function MaintenanceView({
               <button
                 type="button"
                 onClick={() => setUnrepairableTarget(null)}
-                className="p-1 text-red-700 hover:text-red-950"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-red-700 hover:text-red-950 rounded-lg hover:bg-red-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               {unrepairableError && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
                   {unrepairableError}
@@ -5002,7 +5019,7 @@ export function MaintenanceView({
               </label>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setUnrepairableTarget(null)}
@@ -5405,13 +5422,13 @@ export function MaintenanceView({
 
       {/* Full Edit Repair Card Modal (Edit ALL fields of any maintenance ticket) */}
       {editRepairTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveFullEditRepair}
             data-enter-scope="true"
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl overflow-hidden my-auto shadow-2xl"
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-3">
+            <div className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2">
                 <Pencil className="w-4 h-4 text-amber-800" />
                 <div>
@@ -5427,13 +5444,14 @@ export function MaintenanceView({
               <button
                 type="button"
                 onClick={() => setEditRepairTarget(null)}
-                className="p-1 text-slate-600 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-600 hover:text-slate-900 rounded-lg hover:bg-amber-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-5 text-xs max-h-[76dvh] overflow-y-auto">
+            <div className="p-5 space-y-5 text-xs flex-1 overflow-y-auto">
               {editError && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
                   {editError}
@@ -6068,7 +6086,7 @@ export function MaintenanceView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 disabled={savingEditRepair}

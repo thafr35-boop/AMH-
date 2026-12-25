@@ -79,7 +79,7 @@ export const DEFAULT_AUTOTEXT_ACCESSIBILITY_SETTINGS: AutoTextAccessibilitySetti
   requestPinWhenLocked: true,
   screenUnlockPin: '',
   whatsappAutoClickSend: true,
-  defaultApprovalMode: 'auto',
+  defaultApprovalMode: 'ask',
   saveDeliveryReports: true,
   preferredWhatsAppApp: 'whatsapp',
   smsFallbackToBackgroundWa: false,

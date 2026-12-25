@@ -1,6 +1,7 @@
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './firebase';
 import { normalizeWhatsAppPhone } from './whatsapp';
+import { requestSendConfirmation } from './preSendConfirmBus';
 
 export type BackgroundWaConnectionState =
   | 'disconnected'
@@ -452,12 +453,17 @@ export async function sendBackgroundWaMessage(
   countryCode = '967',
   options?: {
     autoDedupe?: { kind: 'debt_reminder'; dateKey: string; recipientKey?: string };
+    skipConfirm?: boolean;
+    recipientLabel?: string;
+    title?: string;
+    isAutomatic?: boolean;
   }
 ): Promise<{
   ok: boolean;
   phone: string;
   messageId?: string;
   alreadySentToday?: boolean;
+  cancelledByUser?: boolean;
   error?: string;
 }> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
@@ -467,6 +473,26 @@ export async function sendBackgroundWaMessage(
       phone: rawPhone || 'بدون رقم',
       error: 'رقم الهاتف غير صالح أو غير مسجل للعميل.',
     };
+  }
+
+  if (!options?.skipConfirm) {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'واتساب بالخلفية',
+      title: options?.title || 'هل تريد إرسال رسالة واتساب الآن؟',
+      recipientLabel: options?.recipientLabel || `+${normalized}`,
+      recipientPhone: `+${normalized}`,
+      previewText: message,
+      isAutomatic: options?.isAutomatic,
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        phone: `+${normalized}`,
+        cancelledByUser: true,
+        error: 'تم إلغاء الإرسال بواسطة المستخدم.',
+      };
+    }
   }
 
   const doAttempt = async (): Promise<{
@@ -597,11 +623,17 @@ export async function sendBackgroundWaBatch(
     message: string;
   }>,
   countryCode = '967',
-  delaySec = 3
+  delaySec = 3,
+  options?: {
+    skipConfirm?: boolean;
+    title?: string;
+    isAutomatic?: boolean;
+  }
 ): Promise<{
   ok: boolean;
   sentCount: number;
   failedCount: number;
+  cancelledByUser?: boolean;
   results: Array<{
     id?: string;
     partyId?: string;
@@ -617,6 +649,36 @@ export async function sendBackgroundWaBatch(
     ...it,
     phone: normalizeWhatsAppPhone(it.phone, countryCode) || it.phone,
   }));
+
+  if (!options?.skipConfirm && normalizedItems.length > 0) {
+    const first = normalizedItems[0];
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'إرسال جماعي عبر واتساب',
+      title: options?.title || `هل تريد إرسال (${normalizedItems.length}) رسالة واتساب؟`,
+      recipientLabel:
+        normalizedItems.length === 1
+          ? first.name || first.phone
+          : `${normalizedItems.length} مستلم`,
+      recipientPhone: normalizedItems.length === 1 ? first.phone : undefined,
+      recipientCount: normalizedItems.length,
+      recipientsPreview: normalizedItems
+        .slice(0, 5)
+        .map((it) => `${it.name || 'عميل'} (${it.phone})`),
+      previewText: first.message,
+      isAutomatic: options?.isAutomatic,
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        sentCount: 0,
+        failedCount: 0,
+        cancelledByUser: true,
+        results: [],
+        error: 'تم إلغاء الإرسال الجماعي بواسطة المستخدم.',
+      };
+    }
+  }
 
   try {
     const res = await authedFetch(
@@ -686,8 +748,21 @@ export async function sendBackgroundWaDocument(
   pdfBlob: Blob,
   fileName: string,
   caption = '',
-  countryCode = '967'
-): Promise<{ ok: boolean; phone: string; fileName: string; messageId?: string; error?: string }> {
+  countryCode = '967',
+  options?: {
+    skipConfirm?: boolean;
+    recipientLabel?: string;
+    title?: string;
+    isAutomatic?: boolean;
+  }
+): Promise<{
+  ok: boolean;
+  phone: string;
+  fileName: string;
+  messageId?: string;
+  cancelledByUser?: boolean;
+  error?: string;
+}> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
   if (!normalized || normalized.length < 9) {
     return {
@@ -705,6 +780,28 @@ export async function sendBackgroundWaDocument(
       fileName,
       error: 'تعذر تجهيز ملف PDF (الملف فارغ أو تالف).',
     };
+  }
+
+  if (!options?.skipConfirm) {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp_pdf',
+      channelLabel: 'واتساب (ملف PDF)',
+      title: options?.title || 'هل تريد إرسال ملف PDF عبر واتساب؟',
+      recipientLabel: options?.recipientLabel || `+${normalized}`,
+      recipientPhone: `+${normalized}`,
+      attachmentLabel: fileName,
+      previewText: caption || `إرسال الملف: ${fileName}`,
+      isAutomatic: options?.isAutomatic,
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        phone: `+${normalized}`,
+        fileName,
+        cancelledByUser: true,
+        error: 'تم إلغاء إرسال ملف PDF بواسطة المستخدم.',
+      };
+    }
   }
 
   try {
@@ -822,8 +919,15 @@ export async function sendBackgroundWaImage(
   rawPhone: string,
   imageSource: Blob | string,
   caption = '',
-  countryCode = '967'
-): Promise<{ ok: boolean; phone: string; messageId?: string; error?: string }> {
+  countryCode = '967',
+  options?: {
+    skipConfirm?: boolean;
+    recipientLabel?: string;
+    title?: string;
+    attachmentLabel?: string;
+    isAutomatic?: boolean;
+  }
+): Promise<{ ok: boolean; phone: string; messageId?: string; cancelledByUser?: boolean; error?: string }> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
   if (!normalized || normalized.length < 9) {
     return {
@@ -831,6 +935,27 @@ export async function sendBackgroundWaImage(
       phone: rawPhone || 'بدون رقم',
       error: 'رقم الهاتف غير صالح للإرسال عبر واتساب.',
     };
+  }
+
+  if (!options?.skipConfirm) {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp_image',
+      channelLabel: 'واتساب (صورة + نص)',
+      title: options?.title || 'هل تريد إرسال الصورة والرسالة عبر واتساب؟',
+      recipientLabel: options?.recipientLabel || `+${normalized}`,
+      recipientPhone: `+${normalized}`,
+      attachmentLabel: options?.attachmentLabel || 'صورة المستند / الفاتورة',
+      previewText: caption || 'إرسال صورة الفاتورة',
+      isAutomatic: options?.isAutomatic,
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        phone: `+${normalized}`,
+        cancelledByUser: true,
+        error: 'تم إلغاء إرسال الصورة بواسطة المستخدم.',
+      };
+    }
   }
 
   try {
@@ -1073,14 +1198,42 @@ export async function syncGroupBotSnapshot(
 
 export async function sendGroupBotBriefing(
   message: string,
-  kind: 'briefing' | 'system' = 'briefing'
+  kind: 'briefing' | 'system' = 'briefing',
+  options?: {
+    skipConfirm?: boolean;
+    title?: string;
+    isAutomatic?: boolean;
+  }
 ): Promise<{
   ok: boolean;
   groupJid?: string;
   groupName?: string;
   messageId?: string;
+  cancelledByUser?: boolean;
   error?: string;
 }> {
+  if (!options?.skipConfirm) {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp_group',
+      channelLabel: 'مجموعة واتساب',
+      title:
+        options?.title ||
+        (kind === 'briefing'
+          ? 'هل تريد إرسال التقرير التنفيذي اليومي إلى مجموعة واتساب؟'
+          : 'هل تريد إرسال إشعار إلى مجموعة واتساب؟'),
+      recipientLabel: 'مجموعة الإدارة المربوطة في واتساب',
+      previewText: message,
+      isAutomatic: options?.isAutomatic ?? kind === 'briefing',
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        cancelledByUser: true,
+        error: 'تم إلغاء الإرسال إلى مجموعة واتساب بواسطة المستخدم.',
+      };
+    }
+  }
+
   try {
     const res = await authedFetch(
       '/api/whatsapp/group-bot/send-briefing',
@@ -1188,14 +1341,38 @@ export async function sendBackgroundWaGroupDocument(params: {
   jsonContent: string;
   fileName: string;
   caption?: string;
+  skipConfirm?: boolean;
+  isAutomatic?: boolean;
 }): Promise<{
   ok: boolean;
   groupJid?: string;
   groupName?: string;
   fileName?: string;
   messageId?: string;
+  cancelledByUser?: boolean;
   error?: string;
 }> {
+  if (!params.skipConfirm) {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp_group',
+      channelLabel: 'نسخة احتياطية لمجموعة واتساب',
+      title: 'هل تريد إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب؟',
+      recipientLabel: params.groupJid ? `المجموعة (${params.groupJid})` : 'مجموعة النسخ الاحتياطي المربوطة',
+      attachmentLabel: params.fileName,
+      previewText: params.caption || `إرسال ملف النسخة الاحتياطية: ${params.fileName}`,
+      isAutomatic: params.isAutomatic ?? true,
+      dedupeKey: `group_doc_${params.fileName}`,
+    });
+    if (!approved) {
+      return {
+        ok: false,
+        fileName: params.fileName,
+        cancelledByUser: true,
+        error: 'تم إلغاء إرسال النسخة الاحتياطية إلى المجموعة بواسطة المستخدم.',
+      };
+    }
+  }
+
   try {
     const utf8Bytes = new TextEncoder().encode(params.jsonContent);
     let binary = '';

@@ -138,6 +138,7 @@ import {
   sendBackgroundWaDocument,
   sendBackgroundWaMessage,
 } from '../../lib/whatsappBackgroundClient';
+import { requestSendConfirmation } from '../../lib/preSendConfirmBus';
 import { AutoTextWorkspace } from './AutoTextWorkspace';
 import {
   MobileSyncStatusInfo,
@@ -884,7 +885,14 @@ export function DebtCollectionsView({
       currentStatus = await fetchBackgroundWaStatus();
     }
     if (currentStatus.connected || currentStatus.hasSavedSession) {
-      const bgRes = await sendBackgroundWaMessage(phone, message, countryCode);
+      const bgRes = await sendBackgroundWaMessage(phone, message, countryCode, {
+        recipientLabel: label,
+        title: `هل تريد إرسال رسالة واتساب إلى ${label}؟`,
+      });
+      if (bgRes.cancelledByUser) {
+        setNotifFeedback(`تم إلغاء الإرسال إلى ${label} بناءً على اختيارك.`);
+        return;
+      }
       setNotifFeedback(
         bgRes.ok
           ? `تم إرسال الرسالة تلقائياً بالخلفية إلى ${label} (${bgRes.phone}) بدون فتح واتساب ✓`
@@ -896,6 +904,19 @@ export function DebtCollectionsView({
       promptBackgroundWhatsAppLink(
         `تم منع فتح واتساب لـ ${label} لأن وضع الإرسال الصامت بالخلفية مفعّل — اربط رقمك مرة واحدة من لوحة الربط بالأعلى (برمز 8 أرقام أو QR).`
       );
+      return;
+    }
+    const approvedManual = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'واتساب',
+      title: `هل تريد إرسال رسالة واتساب إلى ${label}؟`,
+      recipientLabel: label,
+      recipientPhone: phone,
+      previewText: message,
+      isAutomatic: false,
+    });
+    if (!approvedManual) {
+      setNotifFeedback(`تم إلغاء الإرسال إلى ${label}.`);
       return;
     }
     openInstalledWhatsAppApp(phone, message, countryCode);
@@ -910,7 +931,14 @@ export function DebtCollectionsView({
         currentStatus = await fetchBackgroundWaStatus();
       }
       if (currentStatus.connected || currentStatus.hasSavedSession) {
-        const bgRes = await sendBackgroundWaMessage(party.phone || '', message, countryCode);
+        const bgRes = await sendBackgroundWaMessage(party.phone || '', message, countryCode, {
+          recipientLabel: party.name,
+          title: `هل تريد إرسال تذكير واتساب إلى ${party.name}؟`,
+        });
+        if (bgRes.cancelledByUser) {
+          setNotifFeedback(`تم إلغاء إرسال التذكير إلى ${party.name}.`);
+          return;
+        }
         const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
         setAutoLogs((prev) => [
           {
@@ -929,7 +957,7 @@ export function DebtCollectionsView({
               : bgRes.error || 'تعذر الإرسال بالخلفية.',
             timestamp: stamp,
             deliveryMethod: 'native_bridge',
-            approvalMode: 'auto_no_approval',
+            approvalMode: 'approved',
             accessibilityUsed: false,
             screenUnlocked: false,
             whatsappAutoClicked: bgRes.ok,
@@ -955,6 +983,20 @@ export function DebtCollectionsView({
         return;
       }
 
+      const approvedManual = await requestSendConfirmation({
+        channel: 'whatsapp',
+        channelLabel: 'واتساب',
+        title: `هل تريد إرسال تذكير واتساب إلى ${party.name}؟`,
+        recipientLabel: party.name,
+        recipientPhone: party.phone || '',
+        previewText: message,
+        isAutomatic: false,
+      });
+      if (!approvedManual) {
+        setNotifFeedback(`تم إلغاء الإرسال إلى ${party.name}.`);
+        return;
+      }
+
       // Only when user explicitly turned OFF strict mode: allow manual fallback
       promptBackgroundWhatsAppLink(
         `للإرسال تلقائياً بدون فتح واتساب: اربط رقمك مرة واحدة من لوحة «الإرسال الصامت بالخلفية» بالأعلى. تم فتح واتساب يدوياً لـ ${party.name}.`
@@ -977,17 +1019,36 @@ export function DebtCollectionsView({
       return;
     }
 
+    const payload = targets.map((p) => ({
+      id: p.id,
+      partyId: p.id,
+      name: p.name,
+      phone: p.phone || '',
+      message: buildCustomerUnmixedReminderMessage(p),
+    }));
+
+    const approvedBatch = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'إرسال جماعي عبر واتساب',
+      title: `هل تريد إرسال تذكير واتساب إلى (${targets.length}) عميل؟`,
+      recipientLabel: targets.length === 1 ? targets[0].name : `${targets.length} عميل`,
+      recipientPhone: targets.length === 1 ? targets[0].phone || '' : undefined,
+      recipientCount: targets.length,
+      recipientsPreview: targets
+        .slice(0, 5)
+        .map((p) => `${p.name}${p.phone ? ` (${p.phone})` : ''}`),
+      previewText: payload[0]?.message || '',
+      isAutomatic: false,
+    });
+    if (!approvedBatch) {
+      setNotifFeedback('تم إلغاء الإرسال الجماعي بناءً على اختيارك.');
+      return;
+    }
+
     setSendingBatchBg(true);
     setNotifFeedback(`جارٍ إرسال (${targets.length}) رسالة واتساب تلقائياً بالخلفية بدون فتح واتساب...`);
     try {
-      const payload = targets.map((p) => ({
-        id: p.id,
-        partyId: p.id,
-        name: p.name,
-        phone: p.phone || '',
-        message: buildCustomerUnmixedReminderMessage(p),
-      }));
-      const batchRes = await sendBackgroundWaBatch(payload, countryCode, 3);
+      const batchRes = await sendBackgroundWaBatch(payload, countryCode, 3, { skipConfirm: true });
       const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
       const newLogs: AutoTextLogEntry[] = (batchRes.results || []).map((r, idx) => ({
         id: `bg_batch_${Date.now()}_${idx}`,
@@ -1005,7 +1066,7 @@ export function DebtCollectionsView({
           : r.error || 'فشل الإرسال بالخلفية',
         timestamp: stamp,
         deliveryMethod: 'native_bridge',
-        approvalMode: 'auto_no_approval',
+        approvalMode: 'approved',
         accessibilityUsed: false,
         screenUnlocked: false,
         whatsappAutoClicked: r.ok,
@@ -1091,7 +1152,10 @@ export function DebtCollectionsView({
 
   const handleSaveOpeningBalanceModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!opName.trim()) return;
+    if (!opName.trim()) {
+      setNotifFeedback('يرجى إدخال اسم العميل قبل حفظ الرصيد الافتتاحي.');
+      return;
+    }
     setSavingOpening(true);
     try {
       const parseSigned = (raw: string, dir: 'debit' | 'credit') => {
@@ -1497,7 +1561,10 @@ export function DebtCollectionsView({
     e.preventDefault();
     if (!collectCustomer) return;
     const nativeVal = Number((Number(collectAmount) || 0).toFixed(2));
-    if (nativeVal <= 0) return;
+    if (nativeVal <= 0) {
+      setNotifFeedback('يرجى إدخال مبلغ تحصيل أكبر من صفر.');
+      return;
+    }
     setCollecting(true);
     try {
       const baseCur = settings.baseCurrency || 'YER';
@@ -1752,10 +1819,19 @@ export function DebtCollectionsView({
             file,
             filename,
             shortCaption,
-            countryCode
+            countryCode,
+            {
+              recipientLabel: party.name,
+              title: `هل تريد إرسال كشف حساب ${party.name} PDF عبر واتساب؟`,
+            }
           );
+          if (docRes.cancelledByUser) {
+            return {
+              text: `تم إلغاء إرسال ملف كشف الحساب PDF إلى ${party.name} بناءً على اختيارك.`,
+            };
+          }
           if (docRes.ok) {
-            await sendBackgroundWaMessage(phone, detailedMsg, countryCode);
+            await sendBackgroundWaMessage(phone, detailedMsg, countryCode, { skipConfirm: true });
             void handleMarkReminderDispatched(party);
             return {
               text: `تم إرسال ملف كشف الحساب PDF وتفصيل الفواتير والأسناد تلقائياً إلى ${party.name} (${docRes.phone}) عبر واتساب ✓`,
@@ -2112,6 +2188,7 @@ export function DebtCollectionsView({
               onUpdateAccount={onUpdateAccount}
               onRecordQuickExpense={onRecordQuickExpense}
               onCreateVoucher={onCollectVoucher}
+              onUpdateVoucher={onUpdateVoucher}
               onWhatsAppVoucher={onWhatsAppVoucher}
               sendingSingleBgId={sendingSingleBgId}
               sendingOmarReport={sendingOmarReport}
@@ -3625,9 +3702,20 @@ export function DebtCollectionsView({
                               onClick={() => {
                                 const msg = buildCustomerUnmixedReminderMessage(c);
                                 const smsHref = buildCleanCustomerSmsUrl(c, msg);
-                                void handleMarkReminderDispatched(c);
-                                suppressBeforeUnloadTemporarily(3000);
-                                window.location.href = smsHref;
+                                void requestSendConfirmation({
+                                  channel: 'sms',
+                                  channelLabel: 'رسالة نصية SMS',
+                                  title: `هل تريد إرسال رسالة SMS إلى ${c.name}؟`,
+                                  recipientLabel: c.name,
+                                  recipientPhone: c.phone || '',
+                                  previewText: msg,
+                                  isAutomatic: false,
+                                }).then((approved) => {
+                                  if (!approved) return;
+                                  void handleMarkReminderDispatched(c);
+                                  suppressBeforeUnloadTemporarily(3000);
+                                  window.location.href = smsHref;
+                                });
                               }}
                               className="px-1.5 py-1 text-[10px] font-bold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-md hover:bg-sky-800 inline-flex items-center gap-1 whitespace-nowrap"
                               title="إرسال رسالة نصية SMS"
@@ -3911,18 +3999,31 @@ export function DebtCollectionsView({
                         {rec.phone.replace(/\D/g, '').endsWith('777853253') ? 'واتساب PDF' : 'واتساب'}
                       </a>
                       {isPhoneDevice() && (
-                        <a
-                          href={buildSmsUrl(
-                            rec.phone,
-                            rec.phone.replace(/\D/g, '').endsWith('777853253')
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const smsMsg = rec.phone.replace(/\D/g, '').endsWith('777853253')
                               ? omarAllCustomersMsg
-                              : batchStaffMsg,
-                            countryCode
-                          )}
+                              : batchStaffMsg;
+                            const smsHref = buildSmsUrl(rec.phone, smsMsg, countryCode);
+                            void requestSendConfirmation({
+                              channel: 'sms',
+                              channelLabel: 'رسالة نصية SMS',
+                              title: `هل تريد إرسال رسالة SMS إلى ${rec.label}؟`,
+                              recipientLabel: rec.label,
+                              recipientPhone: rec.phone,
+                              previewText: smsMsg,
+                              isAutomatic: false,
+                            }).then((approved) => {
+                              if (!approved) return;
+                              suppressBeforeUnloadTemporarily(3000);
+                              window.location.href = smsHref;
+                            });
+                          }}
                           className="px-2.5 py-1.5 text-[11px] font-bold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg"
                         >
                           SMS
-                        </a>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -3939,12 +4040,12 @@ export function DebtCollectionsView({
       {/* MODAL: ADD CUSTOMER / EDIT OPENING BALANCE (UNMIXED 3 CURRENCIES!)  */}
       {/* =================================================================== */}
       {openingModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-1.5 sm:p-3 overflow-y-auto amh-backdrop-fade">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-2 sm:p-3 overflow-y-auto amh-backdrop-fade">
           <form
             onSubmit={handleSaveOpeningBalanceModal}
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl lg:max-w-3xl overflow-hidden shadow-2xl amh-sheet-up"
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl lg:max-w-3xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl amh-sheet-up"
           >
-            <div className="px-5 py-4 border-b border-indigo-200 bg-indigo-50/70 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-indigo-200 bg-indigo-50/70 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
                   <Wallet className="w-4 h-4 text-indigo-700" />
@@ -3961,13 +4062,14 @@ export function DebtCollectionsView({
               <button
                 type="button"
                 onClick={() => setOpeningModalOpen(false)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-indigo-100/70"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-slate-800 mb-1">اسم العميل *</label>
@@ -4143,7 +4245,7 @@ export function DebtCollectionsView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setOpeningModalOpen(false)}
@@ -4171,12 +4273,12 @@ export function DebtCollectionsView({
       {/* PER-CUSTOMER SCHEDULE CONFIGURATION MODAL                           */}
       {/* =================================================================== */}
       {editingCustomer && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-1.5 sm:p-3 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-2 sm:p-3 overflow-y-auto">
           <form
             onSubmit={handleSaveCustomerSchedule}
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl lg:max-w-3xl overflow-hidden shadow-2xl"
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl lg:max-w-3xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900">
                   تخصيص خيار تحصيل الدين: {editingCustomer.name}
@@ -4191,13 +4293,14 @@ export function DebtCollectionsView({
               <button
                 type="button"
                 onClick={() => setEditingCustomer(null)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
+            <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <label className="flex items-center gap-2.5 cursor-pointer p-3 bg-slate-50 border border-slate-200 rounded-xl">
                 <input
                   type="checkbox"
@@ -4363,7 +4466,7 @@ export function DebtCollectionsView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setEditingCustomer(null)}
@@ -4374,7 +4477,7 @@ export function DebtCollectionsView({
               <button
                 type="submit"
                 disabled={savingSchedule}
-                className="px-4 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-xl hover:bg-sky-800 disabled:opacity-50"
+                className="px-4 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-xl disabled:opacity-50"
               >
                 {savingSchedule ? 'جارٍ الحفظ...' : 'حفظ خيارات العميل'}
               </button>
@@ -4387,9 +4490,9 @@ export function DebtCollectionsView({
       {/* SINGLE-CUSTOMER MANAGER / STAFF ALERT MODAL                         */}
       {/* =================================================================== */}
       {staffAlertCustomer && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-1.5 sm:p-3">
-          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-[96vw] sm:max-w-xl overflow-hidden shadow-2xl">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-2 sm:p-3 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-[96vw] sm:max-w-xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display text-sm font-bold text-slate-900 flex items-center gap-1.5">
                 <UserCheck className="w-4 h-4 text-amber-600" />
                 <span>تذكير المدير والموظفين بالعميل</span>
@@ -4397,12 +4500,13 @@ export function DebtCollectionsView({
               <button
                 type="button"
                 onClick={() => setStaffAlertCustomer(null)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3 text-xs">
+            <div className="p-5 space-y-3 text-xs flex-1 overflow-y-auto">
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl whitespace-pre-line text-slate-700 leading-relaxed">
                 {buildStaffDebtAlertMessage([staffAlertCustomer], settings, staffAlertCustomer, {
                   getPartySummaries: getPartyCurrencySummaries,
@@ -4448,12 +4552,28 @@ export function DebtCollectionsView({
                           واتساب
                         </a>
                         {isPhoneDevice() && (
-                          <a
-                            href={buildSmsUrl(rec.phone, msg, countryCode)}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const smsHref = buildSmsUrl(rec.phone, msg, countryCode);
+                              void requestSendConfirmation({
+                                channel: 'sms',
+                                channelLabel: 'رسالة نصية SMS',
+                                title: `هل تريد إرسال رسالة SMS إلى ${rec.label}؟`,
+                                recipientLabel: rec.label,
+                                recipientPhone: rec.phone,
+                                previewText: msg,
+                                isAutomatic: false,
+                              }).then((approved) => {
+                                if (!approved) return;
+                                suppressBeforeUnloadTemporarily(3000);
+                                window.location.href = smsHref;
+                              });
+                            }}
                             className="px-2.5 py-1.5 text-[11px] font-bold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg"
                           >
                             SMS
-                          </a>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -4469,12 +4589,12 @@ export function DebtCollectionsView({
       {/* QUICK PAYMENT COLLECTION MODAL (UNMIXED MULTI-CURRENCY)             */}
       {/* =================================================================== */}
       {collectCustomer && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-1.5 sm:p-3 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-2 sm:p-3 overflow-y-auto">
           <form
             onSubmit={handleSubmitCollection}
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl overflow-hidden shadow-2xl"
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-[97vw] sm:max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900">
                   تحصيل دفعة دين — {collectCustomer.name}
@@ -4486,12 +4606,13 @@ export function DebtCollectionsView({
               <button
                 type="button"
                 onClick={() => setCollectCustomer(null)}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3.5 text-xs">
+            <div className="p-5 space-y-3.5 text-xs flex-1 overflow-y-auto">
               <div className="space-y-1.5">
                 <label className="block font-semibold text-slate-700">
                   أرصدة العميل حسب كل عملة (اضغط لاختيار عملة التحصيل):
@@ -4772,7 +4893,7 @@ export function DebtCollectionsView({
                 );
               })()}
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => handleOpenCustomerWhatsAppChat(collectCustomer)}

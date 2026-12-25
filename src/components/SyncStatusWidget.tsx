@@ -621,7 +621,7 @@ export function SyncStatusWidget({
                   {syncState.syncingNow
                     ? `جارٍ التحديث منذ ${formatElapsedArabic(elapsedSec)}`
                     : isQuotaPaused
-                    ? 'مزامنة مباشرة عبر الخادم (تجاوز حد السحابة)'
+                    ? 'Firestore متوقف مؤقتاً — المزامنة المباشرة عبر الخادم تعمل بشكل طبيعي'
                     : isUnlinkedCloud
                     ? 'وضع محلي مؤقت — اربط السحابة لرفع البيانات'
                     : hasError
@@ -815,10 +815,10 @@ export function SyncStatusWidget({
                 <div className="bg-amber-50 border border-amber-300 rounded-lg p-2.5 space-y-1.5 text-[11px] text-amber-950">
                   <div className="font-bold flex items-center gap-1.5 text-amber-900">
                     <HardDrive className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>تنبيه الحد اليومي المجاني للسحابة</span>
+                    <span>Firestore متوقف مؤقتاً — المزامنة المباشرة عبر الخادم تعمل بشكل طبيعي</span>
                   </div>
                   <p className="leading-relaxed text-amber-900">
-                    تم إيقاف الرفع السحابي مؤقتاً لمنع محاولات الاتصال المتكررة بعد بلوغ حصة الكتابة اليومية المجانية في Firestore. جميع عملياتك محفوظة محلياً بأمان (IndexedDB) وستُرفع تلقائياً عند تصفير الحصة غداً في منتصف الليل بتوقيت المحيط الهادئ (America/Los_Angeles).
+                    تم تجاوز الحصة اليومية المجانية لـ Firestore، لكن المزامنة المباشرة بين الكمبيوتر والهاتف عبر الخادم (Relay) والنسخ الاحتياطي الساعي إلى Google Drive يعملان بشكل طبيعي بالكامل بدون أي توقف. جميع عملياتك محفوظة محلياً بأمان (IndexedDB).
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
                     <a

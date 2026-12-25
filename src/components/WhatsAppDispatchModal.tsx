@@ -33,6 +33,7 @@ import {
   subscribeStrictBackgroundWaOnly,
   type BackgroundWaStatus,
 } from '../lib/whatsappBackgroundClient';
+import { requestSendConfirmation } from '../lib/preSendConfirmBus';
 import { generateInvoiceImageBlob } from '../lib/documentImage';
 import { BackgroundWhatsAppPanel } from './BackgroundWhatsAppPanel';
 import {
@@ -363,7 +364,9 @@ export function WhatsAppDispatchModal({
                 vouchers,
                 includeTotalsSummary,
               });
-        const res = await sendBackgroundWaMessage(rawP, msgToSend, activeCode);
+        const res = await sendBackgroundWaMessage(rawP, msgToSend, activeCode, {
+          skipConfirm: true,
+        });
         if (res.ok) {
           if (!newlySentIndices.includes(i)) newlySentIndices.push(i);
           sentPhonesList.push(`${item.partyName} (${cleanPhoneForSave(rawP, activeCode)})`);
@@ -384,6 +387,25 @@ export function WhatsAppDispatchModal({
       setSendingAllMulti(false);
       setSendingBg(false);
     }
+  };
+
+  const handleSendAllMultiWithConfirm = async (): Promise<boolean> => {
+    if (target.kind !== 'voucher' || multiVoucherTargets.length <= 1) return false;
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'واتساب بالخلفية (سند متعدد)',
+      title: `هل تريد إرسال السند ${target.voucher.voucherNo} إلى (${multiVoucherTargets.length}) أطراف؟`,
+      recipientLabel: `سند متعدد (${multiVoucherTargets.length} أطراف)`,
+      recipientCount: multiVoucherTargets.length,
+      recipientsPreview: multiVoucherTargets
+        .slice(0, 5)
+        .map((m) => `${m.partyName}${m.partyPhone ? ` (${m.partyPhone})` : ''}`),
+      previewText: message,
+      isAutomatic: Boolean(target.autoTriggered),
+    });
+    if (!approved) return false;
+    await handleSendAllMultiRecipientsNow();
+    return true;
   };
 
   const handleSendBackgroundNow = async () => {
@@ -414,13 +436,23 @@ export function WhatsAppDispatchModal({
             { parties, invoices, vouchers }
           );
           if (imgDoc?.blob) {
-            return sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode);
+            return sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode, {
+              recipientLabel,
+              title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
+              attachmentLabel: `صورة ${docTitle}`,
+            });
           }
         }
-        return sendBackgroundWaMessage(phone, message, activeCode);
+        return sendBackgroundWaMessage(phone, message, activeCode, {
+          recipientLabel,
+          title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
+        });
       };
 
       const res = await dispatchOneTarget();
+      if (res.cancelledByUser) {
+        return;
+      }
       if (!res.ok) {
         setBgError(res.error || 'تعذر الإرسال الصامت بالخلفية.');
         if (res.error && res.error.includes('غير مرتبط')) {
@@ -445,16 +477,34 @@ export function WhatsAppDispatchModal({
     if (!bgStatus.connected && !bgStatus.hasSavedSession) return;
     if (target.kind === 'voucher' && multiVoucherTargets.length > 1) {
       autoSentRef.current = true;
-      void handleSendAllMultiRecipientsNow().then(() => {
-        window.setTimeout(() => {
-          onClose();
-        }, 1800);
+      void handleSendAllMultiWithConfirm().then((didSend) => {
+        if (didSend) {
+          window.setTimeout(() => {
+            onClose();
+          }, 1800);
+        }
       });
       return;
     }
     if (!normalizedPhone) return;
     autoSentRef.current = true;
     void (async () => {
+      const approvedAuto = await requestSendConfirmation({
+        channel: target.kind === 'invoice' && attachFullInvoiceImage ? 'whatsapp_image' : 'whatsapp',
+        channelLabel:
+          target.kind === 'invoice' && attachFullInvoiceImage
+            ? 'واتساب (صورة الفاتورة + النص)'
+            : 'واتساب بالخلفية',
+        title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
+        recipientLabel,
+        recipientPhone: phone,
+        attachmentLabel:
+          target.kind === 'invoice' && attachFullInvoiceImage ? `صورة ${docTitle}` : undefined,
+        previewText: message,
+        isAutomatic: true,
+      });
+      if (!approvedAuto) return;
+
       setSendingBg(true);
       setBgError(null);
       try {
@@ -467,12 +517,14 @@ export function WhatsAppDispatchModal({
             { parties, invoices, vouchers }
           );
           if (imgDoc?.blob) {
-            res = await sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode);
+            res = await sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode, {
+              skipConfirm: true,
+            });
           } else {
-            res = await sendBackgroundWaMessage(phone, message, activeCode);
+            res = await sendBackgroundWaMessage(phone, message, activeCode, { skipConfirm: true });
           }
         } else {
-          res = await sendBackgroundWaMessage(phone, message, activeCode);
+          res = await sendBackgroundWaMessage(phone, message, activeCode, { skipConfirm: true });
         }
         if (res.ok) {
           setSentDone('background');
@@ -541,7 +593,17 @@ export function WhatsAppDispatchModal({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleOpenWhatsAppManual = () => {
+  const handleOpenWhatsAppManual = async () => {
+    const approved = await requestSendConfirmation({
+      channel: 'whatsapp',
+      channelLabel: 'فتح واتساب للإرسال',
+      title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
+      recipientLabel,
+      recipientPhone: phone,
+      previewText: message,
+      isAutomatic: false,
+    });
+    if (!approved) return;
     openInstalledWhatsAppApp(phone, message, activeCode);
     setSentDone('manual');
     setSentRecipientIndices((prev) =>
@@ -602,7 +664,7 @@ export function WhatsAppDispatchModal({
                   <button
                     type="button"
                     disabled={sendingAllMulti || sendingBg}
-                    onClick={() => void handleSendAllMultiRecipientsNow()}
+                    onClick={() => void handleSendAllMultiWithConfirm()}
                     className="px-3 py-1.5 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white rounded-lg inline-flex items-center gap-1.5 shadow-xs whitespace-nowrap"
                   >
                     {sendingAllMulti ? (
@@ -1019,7 +1081,7 @@ export function WhatsAppDispatchModal({
                   disabled={sendingBg || sendingAllMulti}
                   onClick={() =>
                     target.kind === 'voucher' && multiVoucherTargets.length > 1
-                      ? void handleSendAllMultiRecipientsNow()
+                      ? void handleSendAllMultiWithConfirm()
                       : void handleSendBackgroundNow()
                   }
                   className="px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
@@ -1049,7 +1111,7 @@ export function WhatsAppDispatchModal({
                     const st = await connectBackgroundWa({ reset: false });
                     if (st.connected) {
                       if (target.kind === 'voucher' && multiVoucherTargets.length > 1) {
-                        await handleSendAllMultiRecipientsNow();
+                        await handleSendAllMultiWithConfirm();
                       } else {
                         await handleSendBackgroundNow();
                       }

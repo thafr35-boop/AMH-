@@ -106,13 +106,17 @@ import { cleanPhoneForSave, normalizeWhatsAppPhone } from '../../lib/whatsapp';
 import { dispatchSystemBarNotification } from '../../lib/systemNotifications';
 import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
 import {
+  canMutateVouchersOnMobile,
   canRunInvoicesVouchersAutoSendOnThisDevice,
   isPhoneDevice,
   isPhoneReadOnlyMode,
+  MOBILE_VOUCHER_DANGER_MESSAGE,
+  MOBILE_VOUCHER_DANGER_TITLE,
 } from '../../lib/appMode';
 import { getPhoneOperationLabel } from '../../lib/syncEngine';
 import { compareDocsNewestFirst } from '../../lib/docSorting';
 import { isRecordActive } from '../../utils/balanceEngine';
+import { requestSendConfirmation } from '../../lib/preSendConfirmBus';
 
 export interface MobileSyncStatusInfo {
   isOnline: boolean;
@@ -240,6 +244,20 @@ interface MuhasibSoftMobileViewProps {
     partyPhone?: string;
     lines: VoucherLine[];
   }) => Promise<Voucher | null>;
+  onUpdateVoucher?: (
+    existingVoucher: Voucher,
+    input: {
+      date: string;
+      description: string;
+      cashbox: CashboxType;
+      currency?: CurrencyCode;
+      nativeAmount?: number;
+      partyId?: string;
+      partyName?: string;
+      partyPhone?: string;
+      lines: VoucherLine[];
+    }
+  ) => Promise<Voucher | null>;
   onWhatsAppVoucher: (voucher: Voucher, autoTriggered?: boolean) => void;
   sendingSingleBgId: string | null;
   sendingOmarReport: boolean;
@@ -685,6 +703,7 @@ export function MuhasibSoftMobileView({
   onUpdateAccount,
   onRecordQuickExpense,
   onCreateVoucher,
+  onUpdateVoucher,
   onWhatsAppVoucher,
   sendingSingleBgId,
   sendingOmarReport,
@@ -694,6 +713,8 @@ export function MuhasibSoftMobileView({
 }: MuhasibSoftMobileViewProps) {
   const today = todayISO();
   const readOnlyPhone = isPhoneReadOnlyMode();
+  const allowMobileVoucherEdit = canMutateVouchersOnMobile();
+  const canEditVouchers = !readOnlyPhone || allowMobileVoucherEdit;
 
   // Al-Muhasib Soft Top Category Tabs (الكل · العملاء · الموردين · المصاريف · الصناديق)
   const [categoryTab, setCategoryTab] = useState<MuhasibCategoryTab>('customers');
@@ -810,8 +831,10 @@ export function MuhasibSoftMobileView({
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  // Quick Entry Modal (+ له قبض / + عليه صرف-دين)
+  // Quick Entry Modal (+ له قبض / + عليه صرف-دين) & Controlled Mobile Voucher Edit
   const [entryOpen, setEntryOpen] = useState(false);
+  const [editingVoucher, setEditingVoucher] = useState<Voucher | null>(null);
+  const [mobileVoucherDangerConfirmOpen, setMobileVoucherDangerConfirmOpen] = useState(false);
   const [entryDirection, setEntryDirection] = useState<VoucherEntryDirection>('credit_receipt');
   const [entryPartyId, setEntryPartyId] = useState<string>('');
   const [entryPartySearch, setEntryPartySearch] = useState('');
@@ -1617,8 +1640,10 @@ export function MuhasibSoftMobileView({
     party?: Party | null,
     preferredCurrency?: CurrencyCode
   ) => {
-    if (readOnlyPhone) return;
+    if (!canEditVouchers) return;
     setFabMenuOpen(false);
+    setEditingVoucher(null);
+    setMobileVoucherDangerConfirmOpen(false);
     setEntryDirection(direction);
     setEntryPartyId(party?.id || '');
     setEntryPartySearch(party?.name || '');
@@ -1644,6 +1669,44 @@ export function MuhasibSoftMobileView({
     setEntryOpen(true);
   };
 
+  const openEditQuickVoucher = (voucher: Voucher, fallbackParty?: Party | null) => {
+    if (!canEditVouchers || !onUpdateVoucher) return;
+    if (voucher.status === 'reversed') return;
+    setFabMenuOpen(false);
+    setEditingVoucher(voucher);
+    setMobileVoucherDangerConfirmOpen(false);
+    setEntryDirection(voucher.voucherType === 'payment' ? 'debit_charge' : 'credit_receipt');
+    const matchedParty =
+      (voucher.partyId ? parties.find((p) => p.id === voucher.partyId) : undefined) ||
+      fallbackParty ||
+      (voucher.partyName
+        ? parties.find((p) => String(p.name || '').trim() === String(voucher.partyName || '').trim())
+        : undefined) ||
+      null;
+    setEntryPartyId(matchedParty?.id || voucher.partyId || '');
+    setEntryPartySearch(matchedParty?.name || voucher.partyName || '');
+    setEntryCurrency(voucher.currency || settings.baseCurrency || 'YER');
+    const initAmt =
+      typeof voucher.nativeAmount === 'number' && voucher.nativeAmount > 0
+        ? voucher.nativeAmount
+        : Number(voucher.totalAmount) || 0;
+    setEntryAmount(initAmt > 0 ? String(initAmt) : '');
+    const cb: CashboxType = voucher.cashbox && ALL_CASHBOXES.includes(voucher.cashbox)
+      ? voucher.cashbox
+      : 'main';
+    setEntryCashbox(cb);
+    const cbLine = (voucher.lines || []).find((l) =>
+      ['1101', '1102', '1110', '1120', '1130', '1140'].includes(l.accountCode)
+    );
+    setEntryCashboxCurrency(cb === 'main' ? 'YER' : cbLine?.currency || voucher.currency || 'YER');
+    setEntryCashboxManual(false);
+    setEntryCashboxOverride('');
+    setEntryDate(voucher.date || today);
+    setEntryNote(voucher.description || '');
+    setEntryAutoWa(false);
+    setEntryOpen(true);
+  };
+
   const entryPartyObj = useMemo(
     () => parties.find((p) => p.id === entryPartyId) || null,
     [parties, entryPartyId]
@@ -1660,14 +1723,14 @@ export function MuhasibSoftMobileView({
       .slice(0, 8);
   }, [parties, entryPartySearch]);
 
-  const handleSubmitQuickEntry = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (readOnlyPhone) return;
+  const commitQuickEntrySave = async () => {
+    if (!canEditVouchers) return;
     if (entrySaving || entrySubmitLockRef.current) return;
     if (!entryPartyObj) return;
     const nativeVal = Number((Number(entryAmount) || 0).toFixed(2));
     if (nativeVal <= 0) return;
 
+    setMobileVoucherDangerConfirmOpen(false);
     entrySubmitLockRef.current = true;
     setEntrySaving(true);
     try {
@@ -1762,6 +1825,30 @@ export function MuhasibSoftMobileView({
             },
           ];
 
+      if (editingVoucher && onUpdateVoucher) {
+        const updated = await onUpdateVoucher(editingVoucher, {
+          date: entryDate,
+          description: finalDesc,
+          cashbox: entryCashbox,
+          currency: entryCurrency,
+          nativeAmount: nativeVal,
+          partyId: entryPartyObj.id,
+          partyName: entryPartyObj.name,
+          partyPhone: entryPartyObj.phone || undefined,
+          lines,
+        });
+        if (updated) {
+          setEditingVoucher(null);
+          setEntryOpen(false);
+          showToast(
+            `تم تعديل السند #${editingVoucher.voucherNo} ومزامنته مباشرة مع الكمبيوتر ✓`
+          );
+        } else {
+          showToast('تعذر تعديل السند — يرجى المحاولة مرة أخرى.');
+        }
+        return;
+      }
+
       const created = await onCreateVoucher({
         voucherType: isReceipt ? 'receipt' : 'payment',
         date: entryDate,
@@ -1779,22 +1866,39 @@ export function MuhasibSoftMobileView({
         setEntryOpen(false);
         showToast(
           isReceipt
-            ? `تم حفظ سند قبض (له) ${formatMoney(nativeVal, entryCurrency)} — متزامن سحابياً ✓`
-            : `تم حفظ سند صرف / دين (عليه) ${formatMoney(nativeVal, entryCurrency)} — متزامن سحابياً ✓`
+            ? `تم حفظ سند قبض (له) ${formatMoney(nativeVal, entryCurrency)} ومزامنته مباشرة ✓`
+            : `تم حفظ سند صرف / دين (عليه) ${formatMoney(nativeVal, entryCurrency)} ومزامنته مباشرة ✓`
         );
         if (entryAutoWa && canRunInvoicesVouchersAutoSendOnThisDevice()) {
           onWhatsAppVoucher(created, true);
         }
       } else {
-        showToast('تعذر حفظ السند — يرجى التأكد من الاتصال بالسحابة ثم المحاولة مرة أخرى.');
+        showToast('تعذر حفظ السند — يرجى المحاولة مرة أخرى.');
       }
     } catch (err) {
       console.error('[Mobile Quick Entry Save Error]:', err);
-      showToast('تعذر حفظ السند في السحابة — يرجى إعادة المحاولة.');
+      showToast('تعذر حفظ السند — يرجى إعادة المحاولة.');
     } finally {
       entrySubmitLockRef.current = false;
       setEntrySaving(false);
     }
+  };
+
+  const handleSubmitQuickEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditVouchers) return;
+    if (entrySaving || entrySubmitLockRef.current) return;
+    if (!entryPartyObj) return;
+    const nativeVal = Number((Number(entryAmount) || 0).toFixed(2));
+    if (nativeVal <= 0) return;
+
+    // MANDATORY DANGER WARNING CONFIRMATION ON MOBILE (v2.46.0)
+    if (allowMobileVoucherEdit) {
+      setMobileVoucherDangerConfirmOpen(true);
+      return;
+    }
+
+    await commitQuickEntrySave();
   };
 
   // Cloud Live Sync Indicator + Computer Presence
@@ -1859,7 +1963,7 @@ export function MuhasibSoftMobileView({
     }, 1000);
     return () => window.clearInterval(t);
   }, [syncState?.syncingNow]);
-  const showMobileSyncBanner = false;
+  const showMobileSyncBanner = hasSyncDriftOrError;
 
   const syncBadge = useMemo(() => {
     if (!syncState) return null;
@@ -2920,7 +3024,7 @@ export function MuhasibSoftMobileView({
                   </button>
                 )}
               </div>
-              {!readOnlyPhone && (
+              {canEditVouchers && (
                 <button
                   type="button"
                   data-amh-write="true"
@@ -3454,8 +3558,8 @@ export function MuhasibSoftMobileView({
               style={swipeDragX ? { transform: `translateX(${swipeDragX}px)` } : undefined}
             >
               <div className="max-w-5xl mx-auto space-y-2">
-                {/* Row 1: + له (سند قبض) | + عليه (سند صرف) — Tactile Primary CTAs (Desktop/Master only) */}
-                {!readOnlyPhone && (
+                {/* Row 1: + له (سند قبض) | + عليه (سند صرف) — Allowed on PC and guarded Mobile */}
+                {canEditVouchers && (
                   <div className="grid grid-cols-2 gap-2" data-amh-write="true">
                     <button
                       type="button"
@@ -3672,21 +3776,31 @@ export function MuhasibSoftMobileView({
                         <MessageCircle className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
                         <span>واتساب</span>
                       </button>
-                      <a
-                        href={buildCustomerSmsUrl(
-                          selectedParty,
-                          buildCustomerReminderMsg(selectedParty)
-                        )}
-                        onPointerDown={() => suppressBeforeUnloadTemporarily(3000)}
+                      <button
+                        type="button"
                         onClick={() => {
-                          suppressBeforeUnloadTemporarily(3000);
-                          void onMarkReminderDispatched(selectedParty);
+                          const msg = buildCustomerReminderMsg(selectedParty);
+                          const smsHref = buildCustomerSmsUrl(selectedParty, msg);
+                          void requestSendConfirmation({
+                            channel: 'sms',
+                            channelLabel: 'رسالة نصية SMS',
+                            title: `هل تريد إرسال رسالة SMS إلى ${selectedParty.name}؟`,
+                            recipientLabel: selectedParty.name,
+                            recipientPhone: selectedParty.phone || '',
+                            previewText: msg,
+                            isAutomatic: false,
+                          }).then((approved) => {
+                            if (!approved) return;
+                            suppressBeforeUnloadTemporarily(3000);
+                            void onMarkReminderDispatched(selectedParty);
+                            window.location.href = smsHref;
+                          });
                         }}
                         className="flex-1 min-h-[38px] px-1.5 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-xl text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 touch-manipulation"
                       >
                         <MessageSquare className="w-3.5 h-3.5 shrink-0 text-[#D9B23B]" />
                         <span>SMS</span>
-                      </a>
+                      </button>
                       {isValidAutoTextPhone(selectedParty.phone, countryCode) ? (
                         <a
                           href={`tel:${selectedParty.phone}`}
@@ -3936,6 +4050,24 @@ export function MuhasibSoftMobileView({
                                     {getPhoneOperationLabel(row.linkedVoucher || row.linkedInvoice)}
                                   </span>
                                 )}
+                                {canEditVouchers &&
+                                  onUpdateVoucher &&
+                                  row.linkedVoucher &&
+                                  row.linkedVoucher.status !== 'reversed' &&
+                                  row.linkedVoucher.sourceModule !== 'invoice' && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openEditQuickVoucher(row.linkedVoucher!, selectedParty);
+                                      }}
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-[9.5px] font-extrabold touch-manipulation"
+                                      title="تعديل هذا السند"
+                                    >
+                                      <Pencil className="w-2.5 h-2.5" />
+                                      <span>تعديل</span>
+                                    </button>
+                                  )}
                               </div>
                             </td>
                             <td
@@ -4641,7 +4773,7 @@ export function MuhasibSoftMobileView({
         >
           <form
             onSubmit={handleSubmitQuickEntry}
-            className="ms-voucher-sheet w-full sm:max-w-lg min-h-dvh sm:min-h-[680px] sm:max-h-[92dvh] sm:rounded-2xl overflow-hidden shadow-2xl flex flex-col relative amh-sheet-up pb-[env(safe-area-inset-bottom)]"
+            className="ms-voucher-sheet w-full sm:max-w-lg h-dvh sm:h-auto sm:min-h-[680px] sm:max-h-[92dvh] sm:rounded-2xl overflow-y-auto sm:overflow-hidden shadow-2xl flex flex-col relative amh-sheet-up pb-[env(safe-area-inset-bottom)]"
           >
             {/* 1. ROYAL-BLUE GRADIENT TOP BAR */}
             <div
@@ -4661,7 +4793,11 @@ export function MuhasibSoftMobileView({
                   <ArrowLeft className="w-6 h-6 text-white" />
                 </button>
                 <span className="font-display text-lg font-extrabold text-white truncate">
-                  {entryDirection === 'credit_receipt' ? 'سند قبض' : 'سند صرف'}
+                  {editingVoucher
+                    ? `تعديل سند #${editingVoucher.voucherNo}`
+                    : entryDirection === 'credit_receipt'
+                    ? 'سند قبض'
+                    : 'سند صرف'}
                 </span>
               </div>
 
@@ -4759,6 +4895,19 @@ export function MuhasibSoftMobileView({
               />
             )}
 
+            {/* MANDATORY MOBILE DANGER BANNER (v2.46.0) */}
+            {allowMobileVoucherEdit && (
+              <div
+                role="alert"
+                className="mx-2 mt-2 rounded-xl border-2 border-red-500 bg-gradient-to-l from-red-50 via-amber-50 to-red-50 px-3.5 py-2.5 text-red-950 shadow-sm flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div className="text-[11.5px] leading-relaxed font-bold">
+                  {MOBILE_VOUCHER_DANGER_MESSAGE}
+                </div>
+              </div>
+            )}
+
             {/* 2. ORDERED VOUCHER ENTRY CARD: 1. التاريخ -> 2. الاسم -> 3. إضافة قيد -> 4. العملة -> 5. الملاحظة -> 6. إضافة وترحيل */}
             <div className="ms-voucher-card mx-2 mt-2 rounded-xl px-3.5 pt-2.5 pb-3.5 space-y-3 relative z-25">
               {/* STEP 1: التاريخ + نوع السند (قبض/صرف) + الصندوق */}
@@ -4766,7 +4915,7 @@ export function MuhasibSoftMobileView({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-extrabold text-[#0E6BB3]">1. تاريخ السند</span>
                   <span className="font-mono-num text-xs font-extrabold text-slate-500">
-                    سند رقم #{vouchers.length + 1}
+                    {editingVoucher ? `تعديل #${editingVoucher.voucherNo}` : `سند رقم #${vouchers.length + 1}`}
                   </span>
                 </div>
 
@@ -4958,7 +5107,7 @@ export function MuhasibSoftMobileView({
                       className="ms-voucher-entry-input w-full py-2 px-3 text-right text-base font-bold text-slate-950 rounded-xl border border-slate-300"
                     />
                   </div>
-                  {onCreateParty && (
+                  {!readOnlyPhone && onCreateParty && (
                     <button
                       type="button"
                       onClick={() =>
@@ -4995,7 +5144,7 @@ export function MuhasibSoftMobileView({
                         </span>
                       </button>
                     ))}
-                    {onCreateParty &&
+                    {!readOnlyPhone && onCreateParty &&
                       (() => {
                         const qTrim = entryPartySearch.trim();
                         const hasExact =
@@ -5181,6 +5330,75 @@ export function MuhasibSoftMobileView({
                 </div>
               </div>
             </div>
+            {/* MANDATORY DANGER WARNING CONFIRMATION DIALOG ON MOBILE (v2.46.0) */}
+            {mobileVoucherDangerConfirmOpen && (
+              <div
+                className="fixed inset-0 z-[70] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="mobile-voucher-danger-title"
+                dir="rtl"
+              >
+                <div className="w-full max-w-sm max-h-[92dvh] flex flex-col bg-white rounded-2xl border-2 border-red-500 shadow-2xl overflow-hidden my-auto">
+                  <div className="bg-gradient-to-l from-red-600 via-red-700 to-amber-700 px-4 py-3 text-white flex items-center gap-2">
+                    <AlertTriangle className="w-5 h-5 shrink-0" />
+                    <h3 id="mobile-voucher-danger-title" className="font-display font-extrabold text-sm">
+                      {MOBILE_VOUCHER_DANGER_TITLE}
+                    </h3>
+                  </div>
+                  <div className="p-4 space-y-3 text-right">
+                    <p className="text-xs font-bold leading-relaxed text-red-950 bg-red-50 border border-red-200 rounded-xl p-3">
+                      {MOBILE_VOUCHER_DANGER_MESSAGE}
+                    </p>
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1 text-xs">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500 font-semibold">العملية:</span>
+                        <span className="font-extrabold text-slate-900">
+                          {editingVoucher
+                            ? `تعديل سند #${editingVoucher.voucherNo}`
+                            : entryDirection === 'credit_receipt'
+                            ? 'إضافة سند قبض (له)'
+                            : 'إضافة سند صرف / دين (عليه)'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500 font-semibold">الحساب / الطرف:</span>
+                        <span className="font-extrabold text-slate-900 truncate">{entryPartyObj?.name || '—'}</span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500 font-semibold">المبلغ والعملة:</span>
+                        <span className="font-mono-num font-extrabold text-red-700" dir="ltr">
+                          {formatMoney(Number(entryAmount) || 0, entryCurrency)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500 font-semibold">الصندوق:</span>
+                        <span className="font-extrabold text-slate-900">{CASHBOX_LABELS[entryCashbox]}</span>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={entrySaving}
+                        onClick={() => void commitQuickEntrySave()}
+                        className="py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shadow-sm"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>تأكيد الحفظ والمزامنة</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={entrySaving}
+                        onClick={() => setMobileVoucherDangerConfirmOpen(false)}
+                        className="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold"
+                      >
+                        إلغاء ومراجعة
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </form>
         </div>
       )}
@@ -5202,8 +5420,9 @@ export function MuhasibSoftMobileView({
 
       {/* ================================================================= */}
       {/* FLOATING AL-MUHASIB SOFT SPEED-DIAL FAB (+ عملية / مصروف / حساب)   */}
+      {/* On Mobile: ONLY + سند قبض (له) and + سند صرف / دين (عليه) shown    */}
       {/* ================================================================= */}
-      {!readOnlyPhone &&
+      {canEditVouchers &&
         !anyFullSheetOpen &&
         !multiSelectMode &&
         !seqQueue.queue &&
@@ -5218,22 +5437,26 @@ export function MuhasibSoftMobileView({
           <div className="no-print fixed bottom-[76px] left-3.5 z-30 flex flex-col items-end gap-2">
             {fabMenuOpen && (
               <div className="flex flex-col items-end gap-2 mb-1 amh-disclosure-in">
-                <button
-                  type="button"
-                  onClick={() => openCreateAccountEditor()}
-                  className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-900 shadow-lg text-xs font-extrabold inline-flex items-center gap-2"
-                >
-                  <UserPlus className="w-4 h-4 text-[#B89122]" />
-                  <span>+ إضافة حساب (عميل / مورد / مصروف)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openExpenseModal('home_expense')}
-                  className="px-4 py-2.5 rounded-xl bg-rose-600 text-white shadow-lg text-xs font-extrabold inline-flex items-center gap-2"
-                >
-                  <Home className="w-4 h-4" />
-                  <span>+ تسجيل مصروف (مصروف البيت / مصاريف)</span>
-                </button>
+                {!readOnlyPhone && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openCreateAccountEditor()}
+                      className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-900 shadow-lg text-xs font-extrabold inline-flex items-center gap-2"
+                    >
+                      <UserPlus className="w-4 h-4 text-[#B89122]" />
+                      <span>+ إضافة حساب (عميل / مورد / مصروف)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openExpenseModal('home_expense')}
+                      className="px-4 py-2.5 rounded-xl bg-rose-600 text-white shadow-lg text-xs font-extrabold inline-flex items-center gap-2"
+                    >
+                      <Home className="w-4 h-4" />
+                      <span>+ تسجيل مصروف (مصروف البيت / مصاريف)</span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => openQuickEntry('debit_charge')}

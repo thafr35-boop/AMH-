@@ -48,6 +48,7 @@ import {
   resolvePeerRole,
   saveRelayUnifiedBackup,
   subscribeSyncRelaySse,
+  upsertMobileVoucherRelayOp,
   type SyncRelayIncomingOp,
 } from './server/syncRelayService.ts';
 
@@ -976,7 +977,7 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    let liveVersion = '2.45.0';
+    let liveVersion = '2.46.5';
     try {
       const metaPath = path.resolve(process.cwd(), 'version-meta.json');
       if (fs.existsSync(metaPath)) {
@@ -3683,6 +3684,63 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
   app.post('/api/sync/push', handleRelayPush);
   app.post('/api/relay/push', handleRelayPush);
 
+  // Guarded Mobile Voucher Entry/Edit endpoint (v2.46.0):
+  // Validates Firebase ID token / X-AMH-Key, enforces `collection === 'vouchers'` only,
+  // rejects deletes and non-voucher collections with HTTP 403, stamps `sourceDevice: 'mobile'`.
+  app.post('/api/relay/mobile-voucher-upsert', async (req, res) => {
+    const authCtx = await verifyRelayOrBackupAuth(req);
+    if (!authCtx) {
+      res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: valid Firebase ID token or X-AMH-Key required.',
+      });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        deviceId?: string;
+        platform?: string;
+        deviceName?: string;
+        collection?: string;
+        op?: string;
+        docId?: string;
+        updatedAtMs?: number;
+        voucher?: Record<string, unknown>;
+        data?: Record<string, unknown>;
+      };
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+      const voucherPayload =
+        body.voucher && typeof body.voucher === 'object'
+          ? body.voucher
+          : body.data && typeof body.data === 'object'
+          ? body.data
+          : undefined;
+      const result = upsertMobileVoucherRelayOp({
+        uid: authCtx.uid,
+        sourceDeviceId: typeof body.deviceId === 'string' ? body.deviceId : '',
+        sourcePlatform: typeof body.platform === 'string' ? body.platform : 'apk',
+        sourceDeviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+        userAgent,
+        collection: typeof body.collection === 'string' ? body.collection : 'vouchers',
+        op: typeof body.op === 'string' ? body.op : 'upsert',
+        docId: typeof body.docId === 'string' ? body.docId : undefined,
+        data: voucherPayload,
+        updatedAtMs: typeof body.updatedAtMs === 'number' ? body.updatedAtMs : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Mobile voucher upsert failed',
+      });
+    }
+  });
+
   app.post('/api/relay/replace-snapshot', async (req, res) => {
     const authCtx = await verifyRelayOrBackupAuth(req);
     if (!authCtx) {
@@ -4614,5 +4672,13 @@ ${JSON.stringify(compactContext).slice(0, 14000)}`;
     prewarmSavedWhatsAppSessions();
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[AMH Server] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[AMH Server] Uncaught exception:', err);
+});
 
 void startServer();

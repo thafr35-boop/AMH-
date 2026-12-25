@@ -347,9 +347,18 @@ export function useDailyReportScheduler(
           rec.blob,
           rec.filename,
           caption,
-          sourceRef.current.settings.whatsappCountryCode || '967'
+          sourceRef.current.settings.whatsappCountryCode || '967',
+          {
+            title: `هل تريد إرسال التقرير اليومي (${rec.dateISO}) عبر واتساب؟`,
+            recipientLabel: `+${targetPhone}`,
+          }
         );
-        if (res.ok) {
+        if (res.cancelledByUser) {
+          setStatusBanner({
+            kind: 'info',
+            text: `تم إلغاء إرسال الملف ${rec.filename} بناءً على اختيارك.`,
+          });
+        } else if (res.ok) {
           await saveDailyPdfToDeviceVault({
             ...rec,
             whatsappSentAt: new Date().toISOString(),

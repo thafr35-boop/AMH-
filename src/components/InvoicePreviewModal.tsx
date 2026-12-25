@@ -200,8 +200,17 @@ export function InvoicePreviewModal({
             targetPhone,
             imgDoc.blob,
             summaryText.slice(0, 3400),
-            settings.whatsappCountryCode || '967'
+            settings.whatsappCountryCode || '967',
+            {
+              recipientLabel: invoice.partyName,
+              title: `هل تريد إرسال صورة الفاتورة (${invoice.invoiceNo}) عبر واتساب؟`,
+              attachmentLabel: imgDoc.filename,
+            }
           );
+          if (bgRes.cancelledByUser) {
+            showTimedFeedback('warning', 'تم إلغاء الإرسال بناءً على اختيارك.', false, 3000);
+            return;
+          }
           if (bgRes.ok) {
             showTimedFeedback(
               'success',
@@ -280,8 +289,17 @@ export function InvoicePreviewModal({
               doc.file,
               doc.filename,
               summaryText.slice(0, 3400),
-              settings.whatsappCountryCode || '967'
+              settings.whatsappCountryCode || '967',
+              {
+                recipientLabel: invoice.partyName,
+                title: `هل تريد إرسال ملف الفاتورة PDF (${invoice.invoiceNo}) عبر واتساب؟`,
+              }
             );
+            if (bgRes.cancelledByUser) {
+              URL.revokeObjectURL(doc.blobUrl);
+              showTimedFeedback('warning', 'تم إلغاء إرسال ملف PDF بناءً على اختيارك.', false, 3000);
+              return;
+            }
             if (bgRes.ok) {
               URL.revokeObjectURL(doc.blobUrl);
               showTimedFeedback(

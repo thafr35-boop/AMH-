@@ -74,21 +74,49 @@ export function InstallmentsView({
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerName.trim() || !deviceName.trim() || totalPrice <= 0) return;
+    const cleanCustomer = customerName.trim();
+    const cleanDevice = deviceName.trim();
+    const parsedTotal = Number(totalPrice);
+    const parsedDown = Number(downPayment);
+    const parsedMonths = Number(monthsCount);
+    if (!cleanCustomer) {
+      setFormError('يرجى إدخال اسم العميل أولاً.');
+      return;
+    }
+    if (!cleanDevice) {
+      setFormError('يرجى إدخال اسم الجهاز ومواصفاته.');
+      return;
+    }
+    if (!Number.isFinite(parsedTotal) || parsedTotal <= 0) {
+      setFormError('يرجى إدخال سعر إجمالي صحيح أكبر من صفر.');
+      return;
+    }
+    if (!Number.isFinite(parsedDown) || parsedDown < 0) {
+      setFormError('الدفعة المقدمة لا يمكن أن تكون قيمة سالبة.');
+      return;
+    }
+    if (parsedDown >= parsedTotal) {
+      setFormError('الدفعة المقدمة يجب أن تكون أقل من السعر الإجمالي لتوليد الأقساط.');
+      return;
+    }
+    if (!Number.isInteger(parsedMonths) || parsedMonths < 1 || parsedMonths > 48) {
+      setFormError('عدد الأشهر يجب أن يكون رقماً صحيحاً بين 1 و 48 شهراً.');
+      return;
+    }
     setSaving(true);
     setFormError(null);
     try {
       await onCreateContract({
         customerId: customerId || undefined,
-        customerName: customerName.trim(),
+        customerName: cleanCustomer,
         customerPhone: cleanPhoneForSave(customerPhone, settings.whatsappCountryCode),
         guarantorName: guarantorName.trim(),
         guarantorPhone: cleanPhoneForSave(guarantorPhone, settings.whatsappCountryCode),
-        deviceName: deviceName.trim(),
+        deviceName: cleanDevice,
         imei: imei.trim(),
-        totalPrice: Number(totalPrice) || 0,
-        downPayment: Number(downPayment) || 0,
-        monthsCount: Number(monthsCount) || 6,
+        totalPrice: parsedTotal,
+        downPayment: parsedDown,
+        monthsCount: parsedMonths,
         startDate,
       });
       setModalOpen(false);
@@ -389,12 +417,12 @@ export function InstallmentsView({
 
       {/* Create Installment Contract Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleCreate}
-            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="font-display text-base font-bold text-slate-900">
                 إنشاء عقد بيع بالتقسيط
               </h3>
@@ -404,19 +432,20 @@ export function InstallmentsView({
                   setFormError(null);
                   setModalOpen(false);
                 }}
-                className="p-1 text-slate-500 hover:text-slate-900"
+                aria-label="إغلاق"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {formError && (
-              <div className="mx-5 mt-4 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold">
+              <div className="mx-5 mt-3 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold shrink-0">
                 {formError}
               </div>
             )}
 
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs flex-1 overflow-y-auto">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">بحث واختيار العميل</label>
                 <SearchableSelect
@@ -575,7 +604,7 @@ export function InstallmentsView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}

@@ -29,7 +29,7 @@ function readAppVersion() {
   } catch {
     // fallback below
   }
-  return '2.45.0';
+  return '2.46.0';
 }
 
 function computeAndroidVersionCode(semver) {

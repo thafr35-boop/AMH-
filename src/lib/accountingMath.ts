@@ -77,6 +77,8 @@ export function detectDuplicateVoucherToday(params: {
   const targetDay = dateIso.slice(0, 10);
   for (const v of vouchers) {
     if (!v || v.id === excludeVoucherId) continue;
+    if ((v as { isDeleted?: boolean }).isDeleted === true) continue;
+    if (v.status === 'reversed' || v.sourceRef === 'TRANSFER') continue;
     if (v.voucherType !== voucherType) continue;
     if (v.partyId !== partyId) continue;
     if ((v.date || '').slice(0, 10) !== targetDay) continue;

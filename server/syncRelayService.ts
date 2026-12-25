@@ -911,6 +911,362 @@ export function pushSyncRelayOps(
   };
 }
 
+const MOBILE_ALLOWED_VOUCHER_TYPES = new Set(['receipt', 'payment', 'transfer', 'journal']);
+const MOBILE_ALLOWED_CURRENCIES = new Set(['YER', 'SAR', 'USD']);
+
+/**
+ * Controlled Mobile Write Route (v2.46.0):
+ * Allows Mobile ONLY to upsert (add/edit) records in `vouchers` (receipt/payment/transfer/journal).
+ * Strictly rejects any non-voucher collection, any delete/soft-delete, or malformed amounts with HTTP 403/400.
+ */
+export function upsertMobileVoucherRelayOp(params: {
+  uid: string;
+  sourceDeviceId: string;
+  sourcePlatform?: string;
+  sourceDeviceName?: string;
+  userAgent?: string;
+  collection?: string;
+  op?: string;
+  docId?: string;
+  data?: Record<string, unknown>;
+  updatedAtMs?: number;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  message?: string;
+  deduplicated?: boolean;
+  latestSeq: number;
+  rev: number;
+  serverRev: number;
+  docId?: string;
+  voucher?: Record<string, unknown>;
+  peerSummary: RelayPeerSummary;
+} {
+  const state = ensureState(params.uid);
+  const now = Date.now();
+  const cleanDeviceId = String(params.sourceDeviceId || '').trim().slice(0, 128) || 'mobile-unknown';
+  const cleanPlatform =
+    String(params.sourcePlatform || 'apk')
+      .trim()
+      .toLowerCase()
+      .slice(0, 32) || 'apk';
+
+  const reqCollection = String(params.collection || 'vouchers').trim();
+  if (reqCollection !== 'vouchers') {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'mobile_voucher_only',
+      message: 'يُسمح للهاتف بالإضافة أو التعديل في جدول السندات (vouchers) فقط.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const rawOpType = String(params.op || 'upsert').trim().toLowerCase();
+  const rawData =
+    params.data && typeof params.data === 'object' && !Array.isArray(params.data)
+      ? params.data
+      : null;
+
+  if (
+    rawOpType === 'delete' ||
+    !rawData ||
+    rawData.isDeleted === true ||
+    String(rawData.status || '').toLowerCase() === 'deleted'
+  ) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'mobile_delete_forbidden',
+      message: 'لا يُسمح بحذف السندات أو مسح البيانات من الهاتف.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const docId = String(params.docId || rawData.id || '')
+    .trim()
+    .slice(0, 160);
+  if (!docId || !/^[A-Za-z0-9._:-]+$/.test(docId)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'invalid_voucher_id',
+      message: 'معرف السند غير صالح.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const voucherType = String(rawData.voucherType || '').trim().toLowerCase();
+  if (!MOBILE_ALLOWED_VOUCHER_TYPES.has(voucherType)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'invalid_voucher_type',
+      message: 'نوع السند غير مسموح به من الهاتف (قبض / صرف / تحويل فقط).',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const currency = String(rawData.currency || 'YER').trim().toUpperCase();
+  if (!MOBILE_ALLOWED_CURRENCIES.has(currency)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'invalid_currency',
+      message: 'عملة السند غير صالحة (YER / SAR / USD).',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const totalAmount = Number(rawData.totalAmount ?? 0);
+  const nativeAmount =
+    rawData.nativeAmount !== undefined && rawData.nativeAmount !== null
+      ? Number(rawData.nativeAmount)
+      : totalAmount;
+  if (
+    !Number.isFinite(totalAmount) ||
+    totalAmount < 0 ||
+    !Number.isFinite(nativeAmount) ||
+    nativeAmount < 0
+  ) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'invalid_amount',
+      message: 'مبلغ السند يجب أن يكون رقماً صحيحاً موجباً.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const linesRaw = Array.isArray(rawData.lines) ? rawData.lines : [];
+  let hasPositiveAmount = totalAmount > 0 || nativeAmount > 0;
+  for (const line of linesRaw) {
+    if (!line || typeof line !== 'object') {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'invalid_voucher_line',
+        message: 'أحد أسطر القيد في السند غير صالح.',
+        latestSeq: state.latestSeq,
+        rev: state.rev || state.latestSeq,
+        serverRev: state.rev || state.latestSeq,
+        peerSummary: buildPeerSummary(params.uid),
+      };
+    }
+    const rec = line as Record<string, unknown>;
+    const d = Number(rec.debit ?? 0);
+    const c = Number(rec.credit ?? 0);
+    if (!Number.isFinite(d) || d < 0 || !Number.isFinite(c) || c < 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'invalid_line_amount',
+        message: 'قيم المدين والدائن في السند يجب أن تكون أرقاماً موجبة.',
+        latestSeq: state.latestSeq,
+        rev: state.rev || state.latestSeq,
+        serverRev: state.rev || state.latestSeq,
+        peerSummary: buildPeerSummary(params.uid),
+      };
+    }
+    if (d > 0 || c > 0) hasPositiveAmount = true;
+  }
+
+  if (!hasPositiveAmount) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'zero_amount',
+      message: 'لا يمكن حفظ سند بقيمة صفر.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  if (!state.collections.vouchers) {
+    state.collections.vouchers = {};
+  }
+  const bucket = state.collections.vouchers;
+  const existing = bucket[docId];
+  const incomingMs =
+    Number.isFinite(Number(params.updatedAtMs)) && Number(params.updatedAtMs) > 0
+      ? Number(params.updatedAtMs)
+      : now;
+
+  // Reject stale overwrite if PC already edited this exact voucher more recently
+  if (
+    existing &&
+    existing.op === 'upsert' &&
+    !existing.isDeleted &&
+    existing.updatedAtMs > incomingMs + CLOCK_SKEW_TOLERANCE_MS
+  ) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'stale_voucher_conflict',
+      message: 'تم تعديل هذا السند من الكمبيوتر بنسخة أحدث — حدّث البيانات ثم أعد المحاولة.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      docId,
+      voucher: existing.data,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
+
+  const sanitizedData = sanitizeJsonDoc(rawData);
+  const existingRateAtTime =
+    existing?.data && Number(existing.data.exchangeRateAtTime) > 0
+      ? Number(existing.data.exchangeRateAtTime)
+      : 0;
+  const incomingRateAtTime =
+    Number(sanitizedData.exchangeRateAtTime) > 0
+      ? Number(sanitizedData.exchangeRateAtTime)
+      : Number(sanitizedData.exchangeRate) > 0
+      ? Number(sanitizedData.exchangeRate)
+      : existingRateAtTime > 0
+      ? existingRateAtTime
+      : 1;
+
+  // Exact retry deduplication (ignoring volatile fields)
+  if (existing && existing.op === 'upsert' && !existing.isDeleted && existing.data) {
+    const stripVolatile = (obj: Record<string, unknown>) => {
+      const clone: Record<string, unknown> = {};
+      for (const key of Object.keys(obj).sort()) {
+        if (
+          key === 'rev' ||
+          key === 'updatedAt' ||
+          key === 'isDeleted' ||
+          key === 'sourceDevice' ||
+          key === 'mobileEditedAt'
+        ) {
+          continue;
+        }
+        clone[key] = obj[key];
+      }
+      return JSON.stringify(clone);
+    };
+    const nextNormCandidate = {
+      ...sanitizedData,
+      id: docId,
+      ownerId: params.uid,
+      voucherType,
+      currency,
+      exchangeRateAtTime: incomingRateAtTime,
+    };
+    if (stripVolatile(existing.data) === stripVolatile(nextNormCandidate)) {
+      touchPeerPresence(state, {
+        deviceId: cleanDeviceId,
+        platform: cleanPlatform,
+        deviceName: params.sourceDeviceName,
+        deviceRole: 'mobile_secondary',
+        userAgent: params.userAgent,
+      });
+      schedulePersist(params.uid);
+      return {
+        ok: true,
+        deduplicated: true,
+        latestSeq: state.latestSeq,
+        rev: state.rev || state.latestSeq,
+        serverRev: state.rev || state.latestSeq,
+        docId,
+        voucher: existing.data,
+        peerSummary: buildPeerSummary(params.uid),
+      };
+    }
+  }
+
+  state.latestSeq += 1;
+  state.rev = state.latestSeq;
+  const updatedIso = new Date(incomingMs).toISOString();
+  const stampedVoucher: Record<string, unknown> = {
+    ...sanitizedData,
+    id: docId,
+    ownerId: params.uid,
+    voucherType,
+    currency,
+    exchangeRateAtTime: incomingRateAtTime,
+    sourceDevice: 'mobile',
+    mobileEditedAt: updatedIso,
+    updatedAt: updatedIso,
+    rev: state.rev,
+    isDeleted: false,
+  };
+
+  bucket[docId] = {
+    id: docId,
+    op: 'upsert',
+    isDeleted: false,
+    data: stampedVoucher,
+    updatedAtMs: incomingMs,
+    seq: state.latestSeq,
+    rev: state.rev,
+    sourceDeviceId: cleanDeviceId,
+    sourcePlatform: cleanPlatform,
+  };
+
+  const ev: SyncRelayDeltaEvent = {
+    seq: state.latestSeq,
+    rev: state.rev,
+    collection: 'vouchers',
+    docId,
+    op: 'upsert',
+    data: stampedVoucher,
+    isDeleted: false,
+    updatedAtMs: incomingMs,
+    sourceDeviceId: cleanDeviceId,
+    sourcePlatform: cleanPlatform,
+    serverTs: now,
+  };
+  state.events.push(ev);
+  if (state.events.length > MAX_DELTA_EVENTS) {
+    state.events = state.events.slice(-MAX_DELTA_EVENTS);
+  }
+  state.updatedAt = now;
+
+  touchPeerPresence(state, {
+    deviceId: cleanDeviceId,
+    platform: cleanPlatform,
+    deviceName: params.sourceDeviceName,
+    lastSeqAcked: state.latestSeq,
+    deviceRole: 'mobile_secondary',
+    userAgent: params.userAgent,
+  });
+
+  schedulePersist(params.uid);
+  broadcastEventToSubscribers(params.uid, ev);
+
+  return {
+    ok: true,
+    latestSeq: state.latestSeq,
+    rev: state.rev,
+    serverRev: state.rev,
+    docId,
+    voucher: stampedVoucher,
+    peerSummary: buildPeerSummary(params.uid),
+  };
+}
+
 export function pullSyncRelaySince(
   uid: string,
   sinceSeqRaw: number,
@@ -964,10 +1320,81 @@ export function pullSyncRelaySince(
   const forceSnapshot = Boolean(peerMeta?.forceSnapshot);
   const allowDisasterRestore = Boolean(peerMeta?.allowDisasterRestore);
 
-  // STRICT ONE-WAY SYNC AUTHORITY: PC (pc_primary) MUST NEVER pull routine updates or Phone records
-  // from Relay. Only allow PC to pull when Relay is empty (rev === 0, to trigger auto-rehydration) or
-  // during an explicit disaster restore when the PC database was wiped/lost.
+  // STRICT ONE-WAY SYNC AUTHORITY — WITH v2.46.0 MOBILE VOUCHER EXCEPTION:
+  // PC (pc_primary) MUST NEVER pull routine updates from non-voucher collections or any deletes.
+  // However, PC MUST pull verified mobile-authored voucher upserts (`vouchers` only) so vouchers
+  // added/edited on Mobile sync immediately and accurately even after PC was offline or Firestore quota paused.
   if (callerRole === 'pc_primary' && !allowDisasterRestore && state.latestSeq > 0) {
+    const isMobilePlatform = (plat?: string) => {
+      const p = String(plat || '').toLowerCase();
+      return p === 'apk' || p === 'ios' || p === 'mobile' || p === 'android';
+    };
+    const isMobileVoucherData = (data?: Record<string, unknown>) =>
+      Boolean(data && String(data.sourceDevice || '').toLowerCase() === 'mobile');
+
+    const mobileVoucherEventsByDoc = new Map<string, SyncRelayDeltaEvent>();
+    for (const ev of state.events) {
+      if (
+        ev.seq > sinceSeq &&
+        (!excludeDeviceId || ev.sourceDeviceId !== excludeDeviceId) &&
+        ev.collection === 'vouchers' &&
+        ev.op === 'upsert' &&
+        !ev.isDeleted &&
+        (isMobilePlatform(ev.sourcePlatform) || isMobileVoucherData(ev.data))
+      ) {
+        mobileVoucherEventsByDoc.set(ev.docId, {
+          ...ev,
+          rev: ev.rev || ev.seq,
+        });
+      }
+    }
+
+    // Fallback scan of materialized vouchers bucket in case ring buffer rotated while PC was offline
+    const voucherBucket = state.collections.vouchers;
+    if (voucherBucket) {
+      for (const [docId, entry] of Object.entries(voucherBucket)) {
+        if (
+          entry &&
+          entry.op === 'upsert' &&
+          !entry.isDeleted &&
+          entry.seq > sinceSeq &&
+          (!excludeDeviceId || entry.sourceDeviceId !== excludeDeviceId) &&
+          (isMobilePlatform(entry.sourcePlatform) || isMobileVoucherData(entry.data)) &&
+          !mobileVoucherEventsByDoc.has(docId)
+        ) {
+          mobileVoucherEventsByDoc.set(docId, {
+            seq: entry.seq,
+            rev: entry.rev || entry.seq,
+            collection: 'vouchers',
+            op: 'upsert',
+            docId,
+            data: entry.data,
+            isDeleted: false,
+            updatedAtMs: entry.updatedAtMs,
+            sourceDeviceId: entry.sourceDeviceId,
+            sourcePlatform: entry.sourcePlatform,
+            serverTs: entry.updatedAtMs || Date.now(),
+          });
+        }
+      }
+    }
+
+    if (mobileVoucherEventsByDoc.size > 0) {
+      const mobileEvents = Array.from(mobileVoucherEventsByDoc.values()).sort(
+        (a, b) => a.seq - b.seq
+      );
+      return {
+        ok: true,
+        mode: 'delta',
+        latestSeq: state.latestSeq,
+        rev: currentRev,
+        serverRev: currentRev,
+        events: mobileEvents,
+        activeSubscribers,
+        peerSummary,
+      };
+    }
+
     return {
       ok: true,
       mode: 'noop',

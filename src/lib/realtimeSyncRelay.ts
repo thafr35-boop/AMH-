@@ -1,5 +1,5 @@
 import { auth } from './firebase';
-import { isPhoneReadOnlyMode } from './appMode';
+import { canMutateVouchersOnMobile, isPhoneReadOnlyMode } from './appMode';
 import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from './appPackager';
 import { resolveDesktopAuthBridgeCandidates } from './mobileAuthBridge';
 import { getOrCreateDeviceIdentity } from './syncEngine';
@@ -1386,4 +1386,211 @@ export async function deleteUnifiedBackupFromRelay(
   }
   return false;
 }
+
+// ---------------------------------------------------------------------------
+// Guarded Mobile Voucher Upsert + Offline Outbox (v2.46.0)
+// Bypasses Firestore daily quota completely by routing to /api/relay/mobile-voucher-upsert
+// ---------------------------------------------------------------------------
+
+const MOBILE_VOUCHER_OUTBOX_PREFIX = 'amh_mobile_voucher_outbox_v1_';
+
+export interface MobileVoucherOutboxItem {
+  docId: string;
+  voucher: Record<string, unknown>;
+  updatedAtMs: number;
+  platform: string;
+}
+
+function readMobileVoucherOutbox(uid: string): Map<string, MobileVoucherOutboxItem> {
+  const map = new Map<string, MobileVoucherOutboxItem>();
+  if (typeof window === 'undefined' || !uid) return map;
+  try {
+    const raw = window.localStorage.getItem(`${MOBILE_VOUCHER_OUTBOX_PREFIX}${uid}`);
+    if (!raw) return map;
+    const arr = JSON.parse(raw) as MobileVoucherOutboxItem[];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (item && item.docId && item.voucher) {
+          map.set(item.docId, item);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return map;
+}
+
+function writeMobileVoucherOutbox(uid: string, map: Map<string, MobileVoucherOutboxItem>): void {
+  if (typeof window === 'undefined' || !uid) return;
+  const key = `${MOBILE_VOUCHER_OUTBOX_PREFIX}${uid}`;
+  try {
+    if (map.size === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(Array.from(map.values()).slice(-200)));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getMobileVoucherOutboxCount(uid: string | null | undefined): number {
+  if (!uid) return 0;
+  return readMobileVoucherOutbox(uid).size;
+}
+
+export interface MobileVoucherUpsertResult {
+  ok: boolean;
+  queued?: boolean;
+  deduplicated?: boolean;
+  latestSeq?: number;
+  rev?: number;
+  peerSummary?: RelayPeerSummary;
+  error?: string;
+}
+
+export async function pushMobileVoucherToRelay(
+  uid: string,
+  voucher: Record<string, unknown>,
+  options?: { platform?: string; updatedAtMs?: number }
+): Promise<MobileVoucherUpsertResult> {
+  if (!uid || !voucher || typeof voucher !== 'object') {
+    return { ok: false, error: 'بيانات السند غير مكتملة' };
+  }
+  if (!canMutateVouchersOnMobile() && isPhoneReadOnlyMode()) {
+    return { ok: false, error: 'غير مسموح بهذه العملية على هذا الجهاز' };
+  }
+  const docId = String(voucher.id || '').trim();
+  if (!docId) {
+    return { ok: false, error: 'معرف السند مفقود' };
+  }
+  const nowMs =
+    options?.updatedAtMs && options.updatedAtMs > 0 ? options.updatedAtMs : Date.now();
+  const identity = getOrCreateDeviceIdentity();
+  const platform = options?.platform || identity.platform || 'apk';
+  const sanitizedVoucher = sanitizeRelayDoc(
+    { ...voucher, id: docId, ownerId: uid, sourceDevice: 'mobile', isDeleted: false },
+    nowMs
+  );
+
+  // Always queue first so offline/interrupted submits survive app restarts
+  const outbox = readMobileVoucherOutbox(uid);
+  outbox.set(docId, { docId, voucher: sanitizedVoucher, updatedAtMs: nowMs, platform });
+  writeMobileVoucherOutbox(uid, outbox);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: true, queued: true };
+  }
+
+  const idToken = await getFreshIdToken(uid);
+  if (!idToken) {
+    return { ok: true, queued: true, error: 'بانتظار توثيق جلسة Google للمزامنة' };
+  }
+
+  const bodyText = JSON.stringify({
+    deviceId: getTabRelayDeviceId(),
+    platform,
+    deviceName: identity.deviceName,
+    collection: 'vouchers',
+    op: 'upsert',
+    docId,
+    updatedAtMs: nowMs,
+    voucher: sanitizedVoucher,
+  });
+  const encoded = await encodeJsonBodyWithOptionalGzip(bodyText);
+
+  const trySend = async (url: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        ...encoded.headers,
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: encoded.body,
+    });
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      deduplicated?: boolean;
+      latestSeq?: number;
+      rev?: number;
+      message?: string;
+      error?: string;
+      peerSummary?: RelayPeerSummary;
+    } | null;
+    return { status: res.status, ok: res.ok && Boolean(parsed?.ok), parsed };
+  };
+
+  try {
+    let out = await trySend(await resolveRelayHttpUrl('/api/relay/mobile-voucher-upsert'));
+    if (!out.ok && out.status >= 500) {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin) {
+        out = await trySend(`${origin}/api/relay/mobile-voucher-upsert`);
+      }
+    }
+    if (out.ok) {
+      const curOutbox = readMobileVoucherOutbox(uid);
+      const item = curOutbox.get(docId);
+      if (item && item.updatedAtMs <= nowMs) {
+        curOutbox.delete(docId);
+        writeMobileVoucherOutbox(uid, curOutbox);
+      }
+      return {
+        ok: true,
+        queued: false,
+        deduplicated: Boolean(out.parsed?.deduplicated),
+        latestSeq: out.parsed?.latestSeq,
+        rev: out.parsed?.rev,
+        peerSummary: out.parsed?.peerSummary,
+      };
+    }
+    if (out.status === 400 || out.status === 403 || out.status === 409) {
+      const curOutbox = readMobileVoucherOutbox(uid);
+      curOutbox.delete(docId);
+      writeMobileVoucherOutbox(uid, curOutbox);
+      return {
+        ok: false,
+        error: out.parsed?.message || out.parsed?.error || `رفض الخادم السند (${out.status})`,
+      };
+    }
+    return {
+      ok: true,
+      queued: true,
+      error: out.parsed?.message || `تم الحفظ محلياً وبانتظار المزامنة (HTTP ${out.status})`,
+    };
+  } catch {
+    return { ok: true, queued: true };
+  }
+}
+
+let mobileVoucherFlushPromise: Promise<number> | null = null;
+
+export async function flushMobileVoucherOutbox(uid: string): Promise<number> {
+  if (!uid) return 0;
+  if (mobileVoucherFlushPromise) return mobileVoucherFlushPromise;
+  const task = (async () => {
+    const outbox = readMobileVoucherOutbox(uid);
+    if (outbox.size === 0) return 0;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
+    let flushed = 0;
+    for (const item of Array.from(outbox.values())) {
+      const res = await pushMobileVoucherToRelay(uid, item.voucher, {
+        platform: item.platform,
+        updatedAtMs: item.updatedAtMs,
+      });
+      if (res.ok && !res.queued) {
+        flushed += 1;
+      }
+    }
+    return flushed;
+  })();
+  mobileVoucherFlushPromise = task;
+  try {
+    return await task;
+  } finally {
+    mobileVoucherFlushPromise = null;
+  }
+}
+
 

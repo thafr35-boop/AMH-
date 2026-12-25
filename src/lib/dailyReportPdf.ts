@@ -260,11 +260,18 @@ export function extractDailyReportData(
   const baseCur = source.settings.baseCurrency || 'YER';
 
   const dayInvoices = source.invoices
-    .filter((inv) => inv.status !== 'cancelled' && (inv.date || '').slice(0, 10) === cleanDate)
+    .filter(
+      (inv) =>
+        inv &&
+        inv.isDeleted !== true &&
+        inv.status !== 'cancelled' &&
+        (inv.date || '').slice(0, 10) === cleanDate
+    )
     .sort((a, b) => a.invoiceNo.localeCompare(b.invoiceNo));
 
   const dayRepairs: DailyRepairActivity[] = [];
   for (const r of source.repairs) {
+    if (!r || (r as { isDeleted?: boolean }).isDeleted === true) continue;
     const createdDate = extractRecordDateISO(r.createdAt);
     const deliveredDate = extractRecordDateISO(r.deliveredAt);
     const updatedDate = extractRecordDateISO(r.updatedAt);
@@ -285,7 +292,13 @@ export function extractDailyReportData(
   dayRepairs.sort((a, b) => a.card.ticketNo.localeCompare(b.card.ticketNo));
 
   const dayVouchers = source.vouchers
-    .filter((v) => v.status !== 'reversed' && (v.date || '').slice(0, 10) === cleanDate)
+    .filter(
+      (v) =>
+        v &&
+        v.isDeleted !== true &&
+        v.status !== 'reversed' &&
+        (v.date || '').slice(0, 10) === cleanDate
+    )
     .sort((a, b) => a.voucherNo.localeCompare(b.voucherNo));
 
   const dayInstallmentEvents: DailyInstallmentActivity[] = [];
@@ -361,7 +374,7 @@ export function extractDailyReportData(
   }
 
   for (const rep of dayRepairs) {
-    const s = ensure(baseCur);
+    const s = ensure(rep.card.currency || baseCur);
     s.repairsTotal += rep.card.totalCost || 0;
     s.repairsCollected +=
       rep.card.status === 'delivered'
@@ -371,7 +384,7 @@ export function extractDailyReportData(
 
   const invByRef = new Map<string, Invoice>();
   for (const inv of source.invoices) {
-    if (!inv || inv.status === 'cancelled') continue;
+    if (!inv || inv.isDeleted === true || inv.status === 'cancelled') continue;
     if (inv.invoiceNo) invByRef.set(String(inv.invoiceNo).trim(), inv);
     if (inv.id) invByRef.set(String(inv.id).trim(), inv);
     if (inv.originalNo) invByRef.set(String(inv.originalNo).trim(), inv);
@@ -394,7 +407,7 @@ export function extractDailyReportData(
       const diff = (line.debit || 0) - (line.credit || 0);
       if (line.accountCode === '1101' || line.accountCode === '1102') s.netCashMain += diff;
       if (
-        ['1103', '1104', '1105', '1106', '1107', '1108', '1109', '1110'].includes(line.accountCode)
+        ['1103', '1104', '1105', '1106', '1107', '1108', '1109', '1110', '1120'].includes(line.accountCode)
       ) {
         s.netCashBank += diff;
       }
@@ -414,6 +427,8 @@ export function extractDailyReportData(
         x.purchasesReturnTotal > 0 ||
         x.receiptsTotal > 0 ||
         x.paymentsTotal > 0 ||
+        x.repairsTotal > 0 ||
+        x.repairsCollected > 0 ||
         Math.abs(x.netCashMain) > 0.001 ||
         Math.abs(x.netCashMaintenance) > 0.001 ||
         Math.abs(x.netCashBank) > 0.001)
@@ -1528,8 +1543,27 @@ export async function generateSaveAndSendDailyReport(params: {
     blob,
     filename,
     caption,
-    params.settings.whatsappCountryCode || '967'
+    params.settings.whatsappCountryCode || '967',
+    {
+      title: `هل تريد إرسال التقرير اليومي PDF (${report.dateISO}) إلى واتساب؟`,
+      recipientLabel: `+${cleanedPhone}`,
+      isAutomatic: params.allowInteractiveFallback === false,
+    }
   );
+
+  if (bgRes.cancelledByUser) {
+    return {
+      ok: true,
+      filename,
+      pageCount,
+      sizeBytes: blob.size,
+      savedLocally: true,
+      downloadedToDevice,
+      whatsappMethod: 'skipped',
+      message: `تم حفظ التقرير اليومي (${filename}) على الجهاز، وإلغاء الإرسال عبر واتساب بناءً على اختيارك.`,
+      record,
+    };
+  }
 
   if (bgRes.ok) {
     record.whatsappSentAt = new Date().toISOString();

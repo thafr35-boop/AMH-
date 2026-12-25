@@ -341,6 +341,11 @@ export function AccountStatementPrintModal({
             const fx =
               !line.currency && linkedInv?.exchangeRate
                 ? linkedInv.exchangeRate
+                : Number(v.exchangeRateAtTime) > 0 && moveCur === (v.currency || baseMoveCur)
+                ? Number(v.exchangeRateAtTime)
+                : Number((v as { exchangeRate?: number }).exchangeRate) > 0 &&
+                  moveCur === (v.currency || baseMoveCur)
+                ? Number((v as { exchangeRate?: number }).exchangeRate)
                 : moveCur === baseCur
                 ? 1
                 : Number(ratesMap[moveCur]) || 1;
@@ -890,16 +895,20 @@ export function AccountStatementPrintModal({
           }
           if (includeVoucherDetails && m.linkedVoucher && !m.linkedInvoice) {
             for (const vl of m.linkedVoucher.lines) {
+              const vlCur = vl.currency || m.linkedVoucher.currency || settings.baseCurrency;
+              const vlNative = typeof vl.nativeAmount === 'number' && vl.nativeAmount > 0 ? vl.nativeAmount : null;
+              const vlDebit = vl.debit > 0 ? (vlNative ?? vl.debit) : 0;
+              const vlCredit = vl.credit > 0 ? (vlNative ?? vl.credit) : 0;
               out.push([
                 vl.accountCode,
                 vl.accountName,
-                m.linkedVoucher.currency,
+                vlCur,
                 m.date,
                 m.linkedVoucher.voucherNo,
                 'تفصيل قيد سند',
                 vl.memo || m.linkedVoucher.description,
-                vl.debit,
-                vl.credit,
+                vlDebit,
+                vlCredit,
                 m.runningBalance,
               ]);
             }

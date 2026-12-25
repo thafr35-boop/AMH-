@@ -233,9 +233,11 @@ export function useSmartGroupBotSync(params: {
 
       const today = realTodayISO();
       const localKey = `amh_group_bot_briefing_sent_${uid}_${today}`;
+      const declinedKey = `amh_group_bot_briefing_declined_${uid}_${today}`;
       if (cfg.lastBriefingDate === today) return;
       try {
         if (window.localStorage.getItem(localKey) === '1') return;
+        if (window.sessionStorage.getItem(declinedKey) === '1') return;
       } catch {
         // ignore storage read error
       }
@@ -262,7 +264,15 @@ export function useSmartGroupBotSync(params: {
           wakeWords: cfg.wakeWords,
         });
         const msg = buildDailyGroupExecutiveBriefing(currentIntel);
-        const res = await sendGroupBotBriefing(msg, 'briefing');
+        const res = await sendGroupBotBriefing(msg, 'briefing', { isAutomatic: true });
+        if (res.cancelledByUser) {
+          try {
+            window.sessionStorage.setItem(declinedKey, '1');
+          } catch {
+            // ignore
+          }
+          return;
+        }
         if (res.ok) {
           try {
             window.localStorage.setItem(localKey, '1');

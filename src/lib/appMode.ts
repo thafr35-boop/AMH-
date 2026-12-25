@@ -191,13 +191,25 @@ export function canRunInvoicesVouchersAutoSendOnThisDevice(): boolean {
 
 export const PHONE_READ_ONLY_EVENT = 'amh-phone-readonly-blocked';
 export const PHONE_READ_ONLY_MESSAGE =
-  'الهاتف في وضع العرض فقط: يتم جلب وعرض البيانات من الكمبيوتر فقط ولا يُسمح بالإضافة أو التعديل أو الحذف من الهاتف.';
+  'الهاتف في وضع العرض فقط: يتم جلب وعرض البيانات من الكمبيوتر فقط ولا يُسمح بتعديل الفواتير أو الأصناف أو الإعدادات أو الحذف من الهاتف. يُسمح فقط بإضافة أو تعديل السندات مع تأكيد إشعار الخطر.';
+
+export const MOBILE_VOUCHER_DANGER_TITLE = 'إشعار خطر محاسبي';
+export const MOBILE_VOUCHER_DANGER_MESSAGE =
+  '⚠️ إشعار خطر محاسبي: أنت تقوم الآن بإدخال أو تعديل سند مباشرة من الهاتف على قاعدة البيانات المشتركة. تأكد من صحة المبلغ والعملة والحساب بدقة، حيث سيؤثر التعديل فوراً على الأرصدة في الهاتف والكمبيوتر.';
 
 /**
- * Policy: Phone / APK / Mobile browser is strictly READ-ONLY (fetch & view only).
- * All additions, edits, deletes, backups, and automatic ledger tasks run ONLY on Computer.
+ * Policy: Phone / APK / Mobile browser is strictly READ-ONLY for Invoices, Inventory,
+ * Parties, Products, Repairs, Installments, Settings, Backups, and all Deletes.
  */
 export function isPhoneReadOnlyMode(): boolean {
+  return isPhoneDevice();
+}
+
+/**
+ * Controlled exception (v2.46.0): Mobile may ONLY add or edit Vouchers (receipt, payment, transfer)
+ * after passing the mandatory danger warning confirmation modal.
+ */
+export function canMutateVouchersOnMobile(): boolean {
   return isPhoneDevice();
 }
 

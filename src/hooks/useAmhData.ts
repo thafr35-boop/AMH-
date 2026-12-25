@@ -135,10 +135,12 @@ import {
 import {
   clearStoredRelayOutbox,
   enqueueRelayPush,
+  flushMobileVoucherOutbox,
   flushRelayOutbox,
   flushRelayOutboxDetailed,
   getStoredRelaySeq,
   pullRelaySince,
+  pushMobileVoucherToRelay,
   pushRelayAuthoritativeSnapshot,
   pushRelaySnapshotChunked,
   scheduleRelayAck,
@@ -2552,8 +2554,21 @@ export function useAmhData(
   const applyRelayDeltaEvent = useCallback(
     async (targetUid: string, ev: SyncRelayDeltaEvent) => {
       if (!targetUid) return;
-      // STRICT ONE-WAY SYNC: Computer (pc_primary) NEVER pulls or merges live updates from Phone/Relay.
-      if (deviceRole === 'pc_primary') return;
+      const isMobileVoucherUpsert =
+        ev.collection === 'vouchers' &&
+        ev.op === 'upsert' &&
+        !ev.isDeleted &&
+        ev.data?.isDeleted !== true &&
+        Boolean(ev.data) &&
+        (ev.data?.sourceDevice === 'mobile' ||
+          ev.sourcePlatform === 'apk' ||
+          ev.sourcePlatform === 'ios' ||
+          ev.sourcePlatform === 'mobile');
+
+      // STRICT AUTHORITY: Computer (pc_primary) ONLY merges incoming Mobile voucher upserts
+      // (never overwrites other collections and never accepts deletes from Mobile).
+      if (deviceRole === 'pc_primary' && !isMobileVoucherUpsert) return;
+
       if (ev.collection === 'autotext') {
         if (ev.op === 'upsert' && ev.data) {
           applyRemoteAutoTextSyncBundle(ev.data);
@@ -2583,7 +2598,7 @@ export function useAmhData(
             antiWipeGuard: prefs.antiWipeGuard,
             timestampConflictGuard: prefs.timestampConflictGuard,
             deviceRole,
-            pcPrimaryAuthority: prefs.pcPrimaryAuthority,
+            pcPrimaryAuthority: deviceRole === 'pc_primary' ? false : prefs.pcPrimaryAuthority,
             skipWatermarkUpdate: true,
             enqueueMergedForCloud: false,
             ignoreLocallyDeleted: false,
@@ -2596,15 +2611,47 @@ export function useAmhData(
             applyRemoteAutoTextSyncBundle(autoJson);
           }
         }
+        // On PC (Master), immediately re-weight balanceChecksum after merging an incoming Mobile voucher
+        if (deviceRole === 'pc_primary' && isMobileVoucherUpsert) {
+          const snapAfter = readEmbeddedWorkspaceData(targetUid);
+          const nextSettings = normalizeWorkspaceSettings(snapAfter.settings || null, targetUid);
+          const nextChk = computeBalanceChecksum(
+            snapAfter.accounts,
+            snapAfter.parties,
+            snapAfter.invoices,
+            snapAfter.vouchers,
+            nextSettings
+          );
+          setActiveBalanceChecksum(nextChk);
+          setLocalBalanceChecksum(nextChk);
+          // Broadcast updated authoritative balanceChecksum back to Relay so Phone sees 0.00 ✓
+          enqueueRelayPush(
+            targetUid,
+            [
+              {
+                collection: 'vouchers',
+                docId: ev.docId,
+                op: 'upsert',
+                data: { ...ev.data, id: ev.docId },
+                updatedAtMs: Math.max(ev.updatedAtMs || 0, Date.now()),
+              },
+            ],
+            currentDevice.platform
+          );
+        }
       }
       if (ev.seq > getStoredRelaySeq(targetUid)) {
         setStoredRelaySeq(targetUid, ev.seq);
         scheduleRelayAck(targetUid, ev.seq);
       }
-      setLastSyncSummary(`مزامنة فورية مباشر (${ev.collection}) ✓`);
+      setLastSyncSummary(
+        deviceRole === 'pc_primary' && isMobileVoucherUpsert
+          ? 'تم استلام وموازنة سند وارد من الهاتف ✓'
+          : `مزامنة فورية مباشر (${ev.collection}) ✓`
+      );
       recordSyncSuccess(0);
     },
-    [deviceRole, recordSyncSuccess]
+    [deviceRole, currentDevice.platform, recordSyncSuccess]
   );
 
   const collectPcAuthoritativeDeleteOps = useCallback(
@@ -2914,6 +2961,11 @@ export function useAmhData(
         setLocalBalanceChecksum(preChk);
       }
 
+      // Flush queued offline Mobile vouchers BEFORE pulling so edits survive offline/quota pauses
+      if (deviceRole === 'mobile_secondary') {
+        await flushMobileVoucherOutbox(targetUid);
+      }
+
       const pushRes = await flushRelayOutboxDetailed(targetUid, currentDevice.platform);
       if (pushRes.peerSummary) {
         updatePeerSummary(pushRes.peerSummary);
@@ -2947,6 +2999,32 @@ export function useAmhData(
 
       if (pullRes.peerSummary) {
         updatePeerSummary(pullRes.peerSummary);
+      }
+
+      // On PC (Master), merge any incoming Mobile voucher delta FIRST so checksum checks never overwrite it
+      if (deviceRole === 'pc_primary' && pullRes.mode === 'delta' && Array.isArray(pullRes.events)) {
+        const incomingMobileVouchers = pullRes.events.filter(
+          (ev) =>
+            ev.collection === 'vouchers' &&
+            ev.op === 'upsert' &&
+            !ev.isDeleted &&
+            ev.data?.isDeleted !== true &&
+            Boolean(ev.data) &&
+            (ev.data?.sourceDevice === 'mobile' ||
+              ev.sourcePlatform === 'apk' ||
+              ev.sourcePlatform === 'ios' ||
+              ev.sourcePlatform === 'mobile')
+        );
+        if (incomingMobileVouchers.length > 0) {
+          beginEmbeddedDbBatch();
+          try {
+            for (const ev of incomingMobileVouchers) {
+              await applyRelayDeltaEvent(targetUid, ev);
+            }
+          } finally {
+            endEmbeddedDbBatch(true);
+          }
+        }
       }
 
       const serverResetBehindClient = pullRes.latestSeq < sinceSeq;
@@ -3145,9 +3223,23 @@ export function useAmhData(
         deviceRole === 'mobile_secondary' ||
         coreMissingLocally ||
         Boolean(options?.allowDisasterRestore);
-      const mobileHealKey = `${remotePeerChk}:${effectivePullRes.latestSeq}`;
+      const remoteCountsSig = remoteCounts
+        ? relayTrackedCols.map((c) => `${c}:${Number(remoteCounts[c]) || 0}`).join('|')
+        : '';
+      const mobileHealKey = `${remotePeerChk}:${effectivePullRes.latestSeq}:${remoteCountsSig}`;
       const nowHealMs = Date.now();
       const canCooldownHeal = nowHealMs - lastMobileHealAttemptMsRef.current >= 15_000;
+      const missingRemoteDocsPre = Boolean(
+        remoteCounts &&
+          relayTrackedCols.some((col) => {
+            const localArr = (localSnapNow as unknown as Record<string, unknown[]>)[col];
+            const localLen = Array.isArray(localArr) ? localArr.length : 0;
+            const remLen = Number(remoteCounts[col]) || 0;
+            return deviceRole === 'mobile_secondary'
+              ? Boolean(pullRes.peerSummary?.hasBusinessData) && remLen !== localLen
+              : remLen > localLen;
+          })
+      );
       const mobileChecksumDrifted = Boolean(
         deviceRole === 'mobile_secondary' &&
           pullRes.peerSummary?.hasBusinessData &&
@@ -3163,38 +3255,27 @@ export function useAmhData(
         effectivePullRes.mode !== 'snapshot' &&
         (options?.forceSnapshot ||
           mobileChecksumDrifted ||
-          (remoteCounts &&
-            (relayForcedSnapSeqRef.current !== effectivePullRes.latestSeq || canCooldownHeal)))
+          (missingRemoteDocsPre &&
+            (lastMobileChecksumHealRef.current !== mobileHealKey ||
+              relayForcedSnapSeqRef.current !== effectivePullRes.latestSeq ||
+              canCooldownHeal)))
       ) {
-        const missingRemoteDocs = Boolean(
-          remoteCounts &&
-            relayTrackedCols.some((col) => {
-              const localArr = (localSnapNow as unknown as Record<string, unknown[]>)[col];
-              const localLen = Array.isArray(localArr) ? localArr.length : 0;
-              const remLen = Number(remoteCounts[col]) || 0;
-              return deviceRole === 'mobile_secondary'
-                ? Boolean(pullRes.peerSummary?.hasBusinessData) && remLen !== localLen
-                : remLen > localLen;
-            })
+        relayForcedSnapSeqRef.current = effectivePullRes.latestSeq;
+        lastMobileHealAttemptMsRef.current = nowHealMs;
+        if (mobileChecksumDrifted || missingRemoteDocsPre) {
+          lastMobileChecksumHealRef.current = mobileHealKey;
+        }
+        const snapRes = await pullRelaySince(
+          targetUid,
+          0,
+          sinceSeq,
+          true,
+          Boolean(options?.allowDisasterRestore || coreMissingLocally)
         );
-        if (options?.forceSnapshot || missingRemoteDocs || mobileChecksumDrifted) {
-          relayForcedSnapSeqRef.current = effectivePullRes.latestSeq;
-          lastMobileHealAttemptMsRef.current = nowHealMs;
-          if (mobileChecksumDrifted) {
-            lastMobileChecksumHealRef.current = mobileHealKey;
-          }
-          const snapRes = await pullRelaySince(
-            targetUid,
-            0,
-            sinceSeq,
-            true,
-            Boolean(options?.allowDisasterRestore || coreMissingLocally)
-          );
-          if (snapRes && snapRes.ok) {
-            effectivePullRes = snapRes;
-            if (snapRes.peerSummary) {
-              updatePeerSummary(snapRes.peerSummary);
-            }
+        if (snapRes && snapRes.ok) {
+          effectivePullRes = snapRes;
+          if (snapRes.peerSummary) {
+            updatePeerSummary(snapRes.peerSummary);
           }
         }
       }
@@ -3215,10 +3296,59 @@ export function useAmhData(
             await applyRelayDeltaEvent(targetUid, ev);
             appliedCount += 1;
           }
+
+          // Post-delta Mobile integrity guard: if delta events left counts or checksum different
+          // from PC peerSummary inside this same sync cycle, upgrade immediately to atomic snapshot
+          // BEFORE ending the DB batch so UI never flashes intermediate 474 vs 475 drift.
+          if (
+            deviceRole === 'mobile_secondary' &&
+            pullRes.peerSummary?.hasBusinessData &&
+            lastMobileChecksumHealRef.current !== mobileHealKey
+          ) {
+            const postDeltaSnap = readEmbeddedWorkspaceData(targetUid);
+            const postDeltaCountDrift = Boolean(
+              remoteCounts &&
+                relayTrackedCols.some((col) => {
+                  const arr = (postDeltaSnap as unknown as Record<string, unknown[]>)[col];
+                  const len = Array.isArray(arr) ? arr.length : 0;
+                  return len !== (Number(remoteCounts[col]) || 0);
+                })
+            );
+            const postDeltaChk = remotePeerChk
+              ? computeBalanceChecksum(
+                  postDeltaSnap.accounts,
+                  postDeltaSnap.parties,
+                  postDeltaSnap.invoices,
+                  postDeltaSnap.vouchers,
+                  normalizeWorkspaceSettings(postDeltaSnap.settings || null, targetUid)
+                )
+              : '';
+            const postDeltaChkDrift = Boolean(
+              remotePeerChk && postDeltaChk && remotePeerChk !== postDeltaChk
+            );
+            if (postDeltaCountDrift || postDeltaChkDrift) {
+              lastMobileChecksumHealRef.current = mobileHealKey;
+              lastMobileHealAttemptMsRef.current = Date.now();
+              const catchupSnap = await pullRelaySince(
+                targetUid,
+                0,
+                sinceSeq,
+                true,
+                Boolean(options?.allowDisasterRestore || coreMissingLocally)
+              );
+              if (catchupSnap && catchupSnap.ok && catchupSnap.mode === 'snapshot') {
+                effectivePullRes = catchupSnap;
+                if (catchupSnap.peerSummary) {
+                  updatePeerSummary(catchupSnap.peerSummary);
+                }
+              }
+            }
+          }
         } finally {
           endEmbeddedDbBatch(true);
         }
-      } else if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
+      }
+      if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
         const canVerbatimReplaceOnMobile =
           deviceRole === 'mobile_secondary' &&
           (!options?.skipCollections || options.skipCollections.size === 0) &&
@@ -4290,11 +4420,16 @@ export function useAmhData(
         })();
 
         if (remoteChanged && !skipFirestoreBecauseMobileRelayIsAuthoritative) {
-          // Wave 1: Pull ALL core financial collections in parallel (updates UI immediately upon merge!)
-          await Promise.allSettled(CORE_PRIORITY_COLS.map((c) => syncSingleCollection(c)));
-          // Wave 2: Pull secondary logs/archives in parallel (skip if quota paused during Wave 1)
-          if (!isFirestoreQuotaPaused() && SECONDARY_COLS.length > 0) {
-            await Promise.allSettled(SECONDARY_COLS.map((c) => syncSingleCollection(c)));
+          beginEmbeddedDbBatch();
+          try {
+            // Wave 1: Pull ALL core financial collections in parallel before committing UI notify
+            await Promise.allSettled(CORE_PRIORITY_COLS.map((c) => syncSingleCollection(c)));
+            // Wave 2: Pull secondary logs/archives in parallel (skip if quota paused during Wave 1)
+            if (!isFirestoreQuotaPaused() && SECONDARY_COLS.length > 0) {
+              await Promise.allSettled(SECONDARY_COLS.map((c) => syncSingleCollection(c)));
+            }
+          } finally {
+            endEmbeddedDbBatch(true);
           }
           if (fullScanFallbackCols.length > 0 && !lastShieldNote) {
             lastShieldNote = `فهرس التحديث التدريجي غير مفعّل في (${fullScanFallbackCols.join('، ')}) — تم إجراء مطابقة كاملة لضمان الدقة.`;
@@ -9893,6 +10028,38 @@ export function useAmhData(
         updatedAt: now,
       };
 
+      // Controlled Mobile Voucher Entry (v2.46.0): save strictly `vouchers/${id}` locally
+      // and sync via quota-proof `/api/relay/mobile-voucher-upsert` (never blocked on Firestore quota).
+      if (isPhoneReadOnlyMode()) {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const mobileVoucherPayload = {
+          ...voucherPayload,
+          id,
+          sourceDevice: 'mobile' as const,
+          mobileEditedAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        await localCommitBatch([
+          {
+            type: 'set',
+            path: `vouchers/${id}`,
+            data: sanitizePlainValueForCloud(mobileVoucherPayload) as Record<string, unknown>,
+            merge: false,
+          },
+        ]);
+        markLocalDataChanged();
+        broadcastCrossTabSyncSignal(uid, 'local_write');
+        void pushMobileVoucherToRelay(uid, mobileVoucherPayload as unknown as Record<string, unknown>, {
+          platform: currentDevice.platform,
+          updatedAtMs: nowMs,
+        }).then((res) => {
+          if (res.peerSummary) updatePeerSummary(res.peerSummary);
+        });
+        return mobileVoucherPayload as unknown as Voucher;
+      }
+
       batch.set(doc(db, 'vouchers', id), voucherPayload);
 
       // Aggregate accounting effect per unique account code (prevents overwrite when multiple rows share an account)
@@ -10086,9 +10253,18 @@ export function useAmhData(
         clampStr(input.description?.trim() || existingVoucher.description || 'سند محاسبي', 400) ||
         'سند محاسبي';
 
+      const preservedRateAtTime =
+        typeof existingVoucher.exchangeRateAtTime === 'number' &&
+        existingVoucher.exchangeRateAtTime > 0 &&
+        existingVoucher.currency === voucherCurrency &&
+        existingVoucher.date === voucherDate
+          ? existingVoucher.exchangeRateAtTime
+          : fxRate;
+
       const updatePatch = {
         date: voucherDate || todayISO(),
         currency: voucherCurrency,
+        exchangeRateAtTime: preservedRateAtTime,
         totalAmount: safeTotalAmount,
         nativeAmount: safeTotalAmount,
         description: safeDesc,
@@ -10100,6 +10276,41 @@ export function useAmhData(
         ...(isPhoneOperator ? { sourcePlatform: currentDevice.platform, recordedBy: editOperatorLabel } : {}),
         updatedAt: now,
       };
+
+      // Controlled Mobile Voucher Edit (v2.46.0): update strictly `vouchers/${id}` locally
+      // and push via quota-proof `/api/relay/mobile-voucher-upsert`.
+      if (isPhoneReadOnlyMode()) {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const updatedMobileVoucher = {
+          ...existingVoucher,
+          ...updatePatch,
+          id: existingVoucher.id,
+          ownerId: uid,
+          sourceDevice: 'mobile' as const,
+          mobileEditedAt: nowIso,
+          updatedAt: nowIso,
+          isDeleted: false,
+        };
+        await localCommitBatch([
+          {
+            type: 'set',
+            path: `vouchers/${existingVoucher.id}`,
+            data: sanitizePlainValueForCloud(updatedMobileVoucher) as Record<string, unknown>,
+            merge: true,
+          },
+        ]);
+        markLocalDataChanged();
+        broadcastCrossTabSyncSignal(uid, 'local_write');
+        void pushMobileVoucherToRelay(
+          uid,
+          updatedMobileVoucher as unknown as Record<string, unknown>,
+          { platform: currentDevice.platform, updatedAtMs: nowMs }
+        ).then((res) => {
+          if (res.peerSummary) updatePeerSummary(res.peerSummary);
+        });
+        return updatedMobileVoucher as unknown as Voucher;
+      }
 
       batch.update(doc(db, 'vouchers', existingVoucher.id), updatePatch);
 
