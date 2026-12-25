@@ -739,7 +739,11 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
     const resDir = path.join(workDir, 'android', 'app', 'src', 'main', 'res');
     if (fs.existsSync(resDir)) {
       for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
-        if (entry.isDirectory() && entry.name.startsWith('mipmap-')) {
+        if (
+          entry.isDirectory() &&
+          entry.name.startsWith('mipmap-') &&
+          !entry.name.includes('anydpi')
+        ) {
           const mipDir = path.join(resDir, entry.name);
           fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher.png'));
           fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher_round.png'));
@@ -815,7 +819,10 @@ function buildCapacitorApk(spec, version, versionCode) {
     if (fs.existsSync(gradlewPath)) {
       fs.chmodSync(gradlewPath, 0o755);
     }
-    const gradleCmd = process.platform === 'win32' ? 'gradlew.bat assembleDebug' : './gradlew assembleDebug';
+    const gradleCmd =
+      process.platform === 'win32'
+        ? 'gradlew.bat assembleDebug --no-daemon --stacktrace'
+        : './gradlew assembleDebug --no-daemon --stacktrace';
     execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
 
     const builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
