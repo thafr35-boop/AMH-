@@ -49,6 +49,11 @@ target_link_libraries(AMH-Accounting PRIVATE
   advapi32
 )
 
+if(MSVC)
+  # resources.rc already embeds app.manifest (1 24); disable MSVC's default manifest to prevent CVT1100.
+  set_property(TARGET AMH-Accounting APPEND_STRING PROPERTY LINK_FLAGS " /MANIFEST:NO")
+endif()
+
 if(MINGW)
   target_link_options(AMH-Accounting PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
