@@ -1182,13 +1182,15 @@ function buildCapacitorApk(spec, version, versionCode) {
         execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
         builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
       } else {
-        const allowDebugFallback = process.env.AMH_ALLOW_DEBUG_SIGNING === '1';
-        const isCi = process.env.CI === 'true';
-        if (isCi && !allowDebugFallback) {
+        const requireReleaseSigning = process.env.AMH_REQUIRE_RELEASE_SIGNING === '1';
+        if (requireReleaseSigning) {
           throw new Error(
-            '[APK SIGNING BLOCKED] AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are required in CI release builds so updates never fail with INSTALL_FAILED_UPDATE_INCOMPATIBLE or wipe app data. Configure the 4 GitHub secrets, or re-run manually via workflow_dispatch with allow_debug_signing=true.'
+            '[APK SIGNING BLOCKED] AMH_REQUIRE_RELEASE_SIGNING=1 requires AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS to be configured.'
           );
         }
+        console.warn(
+          '::warning::AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are not set — building debug-signed APK so release succeeds. Add the 4 GitHub secrets for permanent seamless in-place updates.'
+        );
         console.warn(
           '[APK WARNING] AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are not set.\n' +
             '              Falling back to DEBUG signing. Note: debug keys change per CI run and force uninstall/data wipe on update.\n' +

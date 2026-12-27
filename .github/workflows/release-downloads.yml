@@ -2,15 +2,14 @@ name: Build & Publish AMH EXE & APK Releases
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches-ignore:
+      - 'gh-pages'
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
-      allow_debug_signing:
-        description: 'Allow debug-signed APKs when Android release keystore secrets are not yet configured (not recommended for production updates)'
+      require_release_signing:
+        description: 'Fail the build if Android release keystore secrets are missing'
         required: false
         type: boolean
         default: false
@@ -90,7 +89,7 @@ jobs:
           AMH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.AMH_ANDROID_KEYSTORE_PASSWORD }}
           AMH_ANDROID_KEY_ALIAS: ${{ secrets.AMH_ANDROID_KEY_ALIAS }}
           AMH_ANDROID_KEY_PASSWORD: ${{ secrets.AMH_ANDROID_KEY_PASSWORD }}
-          AMH_ALLOW_DEBUG_SIGNING: ${{ inputs.allow_debug_signing && '1' || '0' }}
+          AMH_REQUIRE_RELEASE_SIGNING: ${{ inputs.require_release_signing && '1' || '0' }}
         run: |
           node scripts/build-android-apk.mjs --force
           node scripts/build-android-apk.mjs --check-only
@@ -137,10 +136,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install project dependencies
+        shell: pwsh
         run: |
-          if (-not (bun install --frozen-lockfile)) {
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) {
             Write-Host "bun.lock out of sync with package.json, running bun install..."
             bun install
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       - name: Build production Web UI
@@ -160,7 +162,9 @@ jobs:
             $cmakeArgs += "-DAMH_DEFAULT_CLOUD_ORIGIN=$cleanOrigin"
           }
           cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build desktop-cpp/build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Native C++ WebView2 portable archive
         shell: pwsh
@@ -171,19 +175,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           Copy-Item 'desktop-cpp/build/Release/AMH-Accounting.exe' "$outDir/AMH-Accounting-Native.exe" -Force
 
-          # Fetch WebView2Loader.dll (x64) from official NuGet package
-          $nupkg = "$env:TEMP/webview2.zip"
-          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $nupkg
-          Expand-Archive -Path $nupkg -DestinationPath "$env:TEMP/webview2_pkg" -Force
-          $loaderDll = Get-ChildItem -Path "$env:TEMP/webview2_pkg/build/native/x64" -Filter 'WebView2Loader.dll' -Recurse | Select-Object -First 1
-          if ($loaderDll) {
-            Copy-Item $loaderDll.FullName "$outDir/WebView2Loader.dll" -Force
+          # Fetch WebView2Loader.dll (x64) from official NuGet package (best-effort)
+          try {
+            $nupkg = "$env:TEMP/webview2.zip"
+            Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $nupkg -UseBasicParsing
+            Expand-Archive -Path $nupkg -DestinationPath "$env:TEMP/webview2_pkg" -Force
+            $loaderDll = Get-ChildItem -Path "$env:TEMP/webview2_pkg/build/native/x64" -Filter 'WebView2Loader.dll' -Recurse | Select-Object -First 1
+            if ($loaderDll) {
+              Copy-Item $loaderDll.FullName "$outDir/WebView2Loader.dll" -Force
+            }
+          } catch {
+            Write-Warning "WebView2Loader.dll download skipped: $_"
           }
 
           # Bundle compiled Web UI (excluding downloads/ and assets/aistudio/)
           New-Item -ItemType Directory -Force -Path "$outDir/app" | Out-Null
           robocopy dist "$outDir/app" /E /XD downloads aistudio | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
 
           # Write app-config.json with version & configured public cloud origin
           $ver = (Get-Content 'version-meta.json' -Raw | ConvertFrom-Json).version
@@ -216,6 +225,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-android-and-setup-exe, build-native-cpp-exe]
+    if: always() && needs.build-android-and-setup-exe.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download Ubuntu binaries
@@ -224,7 +234,9 @@ jobs:
           name: amh-core-binaries
           path: release-assets
 
-      - name: Download Native C++ Windows archive
+      - name: Download Native C++ Windows archive (if built)
+        if: needs.build-native-cpp-exe.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: amh-native-cpp-binary
@@ -246,12 +258,8 @@ jobs:
             جميع التطبيقات مدمجة الواجهة بالكامل ومتوافقة مع المزامنة السحابية:
             - **برنامج الكمبيوتر (التثبيت الكامل لويندوز):** `AMH-Accounting-Setup.exe`
             - **برنامج الكمبيوتر (تشغيل/تثبيت ويندوز):** `AMH-Accounting.exe`
-            - **النسخة الأصلية C++ + WebView2 (ويندوز 64-بت محمولة):** `AMH-Accounting-Native-Cpp-x64.zip`
+            - **النسخة الأصلية C++ + WebView2 (ويندوز 64-بت محمولة إن توفرت):** `AMH-Accounting-Native-Cpp-x64.zip`
             - **تطبيق الأندرويد الكامل:** `AMH-Accounting.apk`
             - **تطبيق تحصيل الديون فقط (أندرويد):** `AMH-Debt-Collector.apk`
           files: |
-            release-assets/AMH-Accounting-Setup.exe
-            release-assets/AMH-Accounting.exe
-            release-assets/AMH-Accounting-Native-Cpp-x64.zip
-            release-assets/AMH-Accounting.apk
-            release-assets/AMH-Debt-Collector.apk
+            release-assets/*

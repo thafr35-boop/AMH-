@@ -1,6 +1,13 @@
+#include <winsock2.h>
 #include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #include <objbase.h>
+#include <objidl.h>
+#include <algorithm>
+using std::min;
+using std::max;
 #include <gdiplus.h>
 #include <shlobj.h>
 #include <shlwapi.h>

@@ -21,11 +21,18 @@ add_executable(AMH-Accounting WIN32
 )
 
 if(AMH_DEFAULT_CLOUD_ORIGIN)
-  target_compile_definitions(AMH-Accounting PRIVATE "AMH_DEFAULT_CLOUD_ORIGIN=\"${AMH_DEFAULT_CLOUD_ORIGIN}\"")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/amh_build_config.h"
+    "#pragma once\n#define AMH_DEFAULT_CLOUD_ORIGIN \"${AMH_DEFAULT_CLOUD_ORIGIN}\"\n")
+  if(MSVC)
+    target_compile_options(AMH-Accounting PRIVATE "/FI${CMAKE_CURRENT_BINARY_DIR}/amh_build_config.h")
+  else()
+    target_compile_options(AMH-Accounting PRIVATE "-include" "${CMAKE_CURRENT_BINARY_DIR}/amh_build_config.h")
+  endif()
 endif()
 
 target_include_directories(AMH-Accounting PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_link_libraries(AMH-Accounting PRIVATE
