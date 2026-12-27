@@ -1471,7 +1471,7 @@ export async function uploadUnifiedBackupToRelayDetailed(
         ...payloadHeaders,
         Authorization: `Bearer ${idToken}`,
       },
-      timeoutMs: 45_000,
+      timeoutMs: 120_000,
       onByteProgress: (loaded, total, rawPct) => {
         const mappedPct = 18 + Math.round((rawPct / 100) * 76);
         onProgress?.({

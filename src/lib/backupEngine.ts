@@ -835,26 +835,45 @@ export async function uploadCloudBackupSnapshot(params: {
   };
 
   // Write manifest IN THE FIRST BATCH so firestore.rules existsAfter(/backups/{backupId})
-  // always passes even when a workspace spans multiple batches (> 50 sections).
-  const BATCH_LIMIT = 45;
+  // always passes even when a workspace spans multiple batches.
+  // Use smaller 15-section batches so large backups (5000+ records) upload reliably on slower connections.
+  const BATCH_LIMIT = 15;
   const totalSections = Math.max(1, sectionWrites.length);
   const totalBatches = Math.max(1, Math.ceil(sectionWrites.length / BATCH_LIMIT));
 
-  const commitWithTimeout = async (commitPromise: Promise<void>, batchNo: number) => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        commitPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`FIRESTORE_BATCH_TIMEOUT_${batchNo}`)),
-            20_000
-          );
-        }),
-      ]);
-    } finally {
-      if (timer !== null) clearTimeout(timer);
+  const commitBatchWithRetry = async (
+    buildBatch: () => ReturnType<typeof writeBatch>,
+    batchNo: number
+  ) => {
+    const maxAttempts = 3;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const batch = buildBatch();
+        await Promise.race([
+          batch.commit(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`FIRESTORE_BATCH_TIMEOUT_${batchNo}`)),
+              60_000
+            );
+          }),
+        ]);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const isTimeout =
+          err instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(err.message);
+        if (!isTimeout || isQuotaExceededError(err) || attempt >= maxAttempts) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     }
+    throw lastErr;
   };
 
   try {
@@ -867,9 +886,11 @@ export async function uploadCloudBackupSnapshot(params: {
         totalBatches: 1,
         label: 'جارٍ رفع ترويسة النسخة إلى حساب جوجل (Firestore)...',
       });
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'backups', backupId), manifestData);
-      await commitWithTimeout(batch.commit(), 1);
+      await commitBatchWithRetry(() => {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'backups', backupId), manifestData);
+        return batch;
+      }, 1);
       params.onProgress?.({
         done: 1,
         total: 1,
@@ -891,14 +912,16 @@ export async function uploadCloudBackupSnapshot(params: {
           totalBatches,
           label: `جارٍ رفع الدفعة ${batchIndex} من ${totalBatches} (${committedCount}/${totalSections} قسم)...`,
         });
-        const batch = writeBatch(db);
-        if (i === 0) {
-          batch.set(doc(db, 'backups', backupId), manifestData);
-        }
-        for (const sw of slice) {
-          batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
-        }
-        await commitWithTimeout(batch.commit(), batchIndex);
+        await commitBatchWithRetry(() => {
+          const batch = writeBatch(db);
+          if (i === 0) {
+            batch.set(doc(db, 'backups', backupId), manifestData);
+          }
+          for (const sw of slice) {
+            batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+          }
+          return batch;
+        }, batchIndex);
         committedCount += slice.length;
         params.onProgress?.({
           done: committedCount,
