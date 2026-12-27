@@ -583,6 +583,11 @@ void LocalHttpServer::HandleClient(SOCKET clientSock) {
         std::lock_guard<std::mutex> lk(cloudMutex_);
         cloudOrigin_ = nextOrigin;
       }
+      if (!configPath_.empty()) {
+        std::string updatedCfg = std::string("{\"mode\":\"native-cpp-webview2\",\"version\":\"") + kAmhCppVersion +
+                                 "\",\"cloudOrigin\":\"" + EscapeJsonString(nextOrigin) + "\"}";
+        WriteFileBytesW(configPath_, updatedCfg.data(), updatedCfg.size());
+      }
       WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
         "{\"ok\":true,\"cloudOrigin\":\"" + EscapeJsonString(nextOrigin) + "\"}", "no-store");
     } else {
@@ -1301,7 +1306,7 @@ void LocalHttpServer::ProxyApiRequest(
        respBody.find("<!DOCTYPE html") != std::string::npos ||
        respBody.find("<!doctype html") != std::string::npos)) {
     WriteHttpResponseStr(clientSock, 502, "Bad Gateway", "application/json; charset=utf-8",
-      "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}",
+      "{\"ok\":false,\"authGate\":true,\"error\":\"الرابط السحابي الحالي هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز. احتفظ بالتطبيق المثبّت من GitHub، وانشر التطبيق مرة واحدة من زر Publish ثم الصق الرابط العام المنشور في الخانة أدناه واضغط «حفظ وتحديث الآن» (أو أضفه في متغير AMH_CLOUD_URL على GitHub).\"}",
       "no-store");
     return;
   }

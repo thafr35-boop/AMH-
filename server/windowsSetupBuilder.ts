@@ -3951,7 +3951,7 @@ public class AMHLocalUiServer {
                 bodyPreview.IndexOf("__cookie_check", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 bodyPreview.IndexOf("applet-auth-bridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 bodyPreview.IndexOf("<!doctype html", StringComparison.OrdinalIgnoreCase) >= 0) {
-              string htmlGateErr = "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}";
+              string htmlGateErr = "{\"ok\":false,\"authGate\":true,\"error\":\"الرابط السحابي الحالي هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز. احتفظ بالتطبيق المثبّت من GitHub، وانشر التطبيق مرة واحدة من زر Publish ثم الصق الرابط العام المنشور في الخانة أدناه واضغط «حفظ وتحديث الآن» (أو أضفه في متغير AMH_CLOUD_URL على GitHub).\"}";
               WriteBytes(stream, 502, "Bad Gateway", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(htmlGateErr), "no-store", false);
               return;
             }
