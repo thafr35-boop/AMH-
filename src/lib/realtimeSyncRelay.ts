@@ -3,6 +3,11 @@ import { canMutateVouchersOnMobile, isPhoneDevice, isPhoneReadOnlyMode } from '.
 import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from './appPackager';
 import { resolveDesktopAuthBridgeCandidates } from './mobileAuthBridge';
 import { getOrCreateDeviceIdentity } from './syncEngine';
+import {
+  CLOUD_ORIGIN_CHANGED_EVENT,
+  getSavedCustomCloudOrigin,
+  isPreviewAuthGateOrigin,
+} from './customCloudOrigin';
 
 export interface SyncRelayOp {
   collection: string;
@@ -89,6 +94,13 @@ let cachedRelayBaseUrl: string | null = null;
 let resolvingBasePromise: Promise<string> | null = null;
 let activeBalanceChecksum = '';
 
+if (typeof window !== 'undefined') {
+  window.addEventListener(CLOUD_ORIGIN_CHANGED_EVENT, () => {
+    cachedRelayBaseUrl = null;
+    resolvingBasePromise = null;
+  });
+}
+
 export function setActiveBalanceChecksum(checksum: string): void {
   activeBalanceChecksum = String(checksum || '').trim().slice(0, 128);
 }
@@ -154,6 +166,11 @@ export async function resolveRelayStreamOrigin(): Promise<string> {
 
     // Windows EXE (localhost:45731) AND Android APK (https://localhost / capacitor:) MUST connect
     // directly to the authoritative HTTPS cloud server so local static servers never intercept /api/sync/*
+    const savedCustom = getSavedCustomCloudOrigin();
+    if (savedCustom && !isPreviewAuthGateOrigin(savedCustom)) {
+      cachedRelayBaseUrl = savedCustom;
+      return cachedRelayBaseUrl;
+    }
     const customOrigin = (window as unknown as { __AMH_CLOUD_ORIGIN__?: unknown }).__AMH_CLOUD_ORIGIN__;
     if (typeof customOrigin === 'string' && /^https:\/\//i.test(customOrigin.trim())) {
       cachedRelayBaseUrl = customOrigin.trim().replace(/\/+$/, '');

@@ -1,4 +1,5 @@
 import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from './appPackager';
+import { getSavedCustomCloudOrigin, isPreviewAuthGateOrigin } from './customCloudOrigin';
 import { isLocalhostOrigin } from './firebase';
 
 export interface MobileAuthBridgeSession {
@@ -58,6 +59,11 @@ export function resolveAuthBridgeOrigin(): string {
 export async function resolveDesktopAuthBridgeCandidates(): Promise<string[]> {
   const fallback = resolveAuthBridgeOrigin();
   const candidates: string[] = [];
+
+  const savedCustom = getSavedCustomCloudOrigin();
+  if (savedCustom && !isPreviewAuthGateOrigin(savedCustom)) {
+    candidates.push(savedCustom);
+  }
 
   if (typeof window !== 'undefined' && isLocalhostOrigin()) {
     try {

@@ -524,7 +524,7 @@ export function BackgroundWhatsAppPanel({
           {isExeClient && !status.connected && (
             <div className="pt-2 border-t border-red-200 space-y-1.5">
               <div className="text-[11px] font-bold text-slate-800">
-                رابط الخادم العام المنشور (اختياري — لحفظه مباشرة داخل تطبيق الويندوز بدون إعادة تثبيت):
+                رابط الخادم العام المنشور (يحفظ داخل EXE/APK لتفعيل واتساب والمزامنة وربط جوجل بدون إعادة تثبيت):
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input

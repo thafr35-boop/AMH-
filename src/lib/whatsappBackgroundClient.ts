@@ -2,6 +2,11 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './firebase';
 import { normalizeWhatsAppPhone } from './whatsapp';
 import { requestSendConfirmation } from './preSendConfirmBus';
+import {
+  getSavedCustomCloudOrigin,
+  isPreviewAuthGateOrigin,
+  saveCustomCloudOrigin,
+} from './customCloudOrigin';
 
 export type BackgroundWaConnectionState =
   | 'disconnected'
@@ -115,11 +120,6 @@ let connectingStartedClientAt = 0;
 const WA_AUTH_GATE_ERROR =
   'الرابط السحابي الحالي محمي ببوابة معاينة AI Studio ولا يسمح بالربط المباشر من APK/EXE. احتفظ بالتطبيق المثبّت من GitHub وأضف رابط الخادم المنشور العام في إعدادات «رابط الخادم السحابي» أو في متغير AMH_CLOUD_URL على GitHub.';
 
-function isPreviewAuthGateOrigin(origin: string): boolean {
-  const clean = String(origin || '').trim().toLowerCase();
-  return clean.includes('ais-pre-') || clean.includes('ais-dev-');
-}
-
 function applyStatusFailure(errorMessage: string, forceStopSpinner = false): BackgroundWaStatus {
   consecutiveStatusFailures += 1;
   // Never drop an actively connected session on a single transient network blip
@@ -150,18 +150,39 @@ function isEmbeddedLocalDesktopServer(): boolean {
   return params.get('embedded') === '1' && (host === 'localhost' || host === '127.0.0.1');
 }
 
+function isLocalApkClient(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isEmbeddedLocalDesktopServer()) return false;
+  const proto = window.location.protocol;
+  if (proto === 'capacitor:' || proto === 'ionic:' || proto === 'file:') return true;
+  const host = (window.location.hostname || '').toLowerCase();
+  if (host !== 'localhost' && host !== '127.0.0.1') return false;
+  const port = window.location.port || '';
+  const win = window as unknown as Record<string, unknown>;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return (
+    Boolean(win.Capacitor) ||
+    Boolean(win.cordova) ||
+    Boolean(win.AMHNativeSms) ||
+    Boolean(win.AMHNativeNotify) ||
+    (!port && proto === 'https:') ||
+    /Capacitor|Cordova|Android|wv/i.test(ua)
+  );
+}
+
 let resolvedDesktopCloudOrigin: string | null = null;
 let desktopCloudOriginPromise: Promise<string> | null = null;
 
 function getRemoteCloudOrigin(): string {
+  const savedCustom = getSavedCustomCloudOrigin();
+  if (savedCustom && !isPreviewAuthGateOrigin(savedCustom)) {
+    return savedCustom;
+  }
   if (resolvedDesktopCloudOrigin && /^https?:\/\//i.test(resolvedDesktopCloudOrigin)) {
     return resolvedDesktopCloudOrigin;
   }
-  if (typeof window !== 'undefined') {
-    const customOrigin = (window as unknown as { __AMH_CLOUD_ORIGIN__?: unknown }).__AMH_CLOUD_ORIGIN__;
-    if (typeof customOrigin === 'string' && /^https?:\/\//i.test(customOrigin.trim())) {
-      return customOrigin.trim().replace(/\/+$/, '');
-    }
+  if (savedCustom) {
+    return savedCustom;
   }
   return FALLBACK_REMOTE_ORIGIN;
 }
@@ -211,6 +232,9 @@ function resolveWaApiUrl(endpoint: string): string {
   const proto = window.location.protocol;
   if (isEmbeddedLocalDesktopServer()) {
     return endpoint;
+  }
+  if (isLocalApkClient()) {
+    return `${getRemoteCloudOrigin()}${endpoint}`;
   }
   if (proto === 'http:' || proto === 'https:') {
     return endpoint;
@@ -503,7 +527,7 @@ async function authedFetch(
     if (canFallbackDirect) {
       return await execute(directCloudUrl, headers);
     }
-    if (isLocalProxy && isPreviewGate) {
+    if ((isLocalProxy || isLocalApkClient()) && isPreviewGate) {
       return new Response(
         JSON.stringify({ ok: false, authGate: true, error: WA_AUTH_GATE_ERROR }),
         { status: 502, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
@@ -721,18 +745,35 @@ export async function connectBackgroundWa(options?: {
 }
 
 export function isEmbeddedDesktopWaClient(): boolean {
-  return isEmbeddedLocalDesktopServer();
+  return isEmbeddedLocalDesktopServer() || isLocalApkClient();
 }
 
 export async function updateDesktopWaCloudOrigin(
   rawUrl: string
 ): Promise<{ ok: boolean; cloudOrigin?: string; error?: string }> {
-  if (!isEmbeddedLocalDesktopServer()) {
-    return { ok: false, error: 'هذه الخاصية متاحة داخل تطبيق الويندوز EXE فقط.' };
+  const isExe = isEmbeddedLocalDesktopServer();
+  const isApk = isLocalApkClient();
+  if (!isExe && !isApk) {
+    return { ok: false, error: 'هذه الخاصية متاحة داخل تطبيق الويندوز EXE أو الأندرويد APK فقط.' };
   }
   const clean = (rawUrl || '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^\s/]+/i.test(clean)) {
-    return { ok: false, error: 'يرجى إدخال رابط خادم صحيح يبدأ بـ https://' };
+  if (!/^https:\/\/[^\s/]+/i.test(clean)) {
+    return { ok: false, error: 'يرجى إدخال رابط خادم منشور صحيح يبدأ بـ https://' };
+  }
+  if (isPreviewAuthGateOrigin(clean)) {
+    return {
+      ok: false,
+      error: 'هذا رابط معاينة خاص محمي بـ AI Studio (ais-pre / ais-dev). انشر التطبيق من زر Publish ثم الصق الرابط العام المنشور.',
+    };
+  }
+  if (isApk) {
+    const saved = saveCustomCloudOrigin(clean);
+    if (!saved) {
+      return { ok: false, error: 'يرجى إدخال رابط خادم عام صحيح (ليس localhost أو ais-dev).' };
+    }
+    resolvedDesktopCloudOrigin = saved;
+    consecutiveStatusFailures = 0;
+    return { ok: true, cloudOrigin: saved };
   }
   try {
     const res = await fetchWithTimeout(
@@ -748,12 +789,10 @@ export async function updateDesktopWaCloudOrigin(
     if (!res.ok || !data?.ok || !data.cloudOrigin) {
       return { ok: false, error: data?.error || 'تعذر حفظ رابط الخادم داخل تطبيق الويندوز.' };
     }
-    resolvedDesktopCloudOrigin = data.cloudOrigin;
-    if (typeof window !== 'undefined') {
-      (window as unknown as { __AMH_CLOUD_ORIGIN__?: string }).__AMH_CLOUD_ORIGIN__ = data.cloudOrigin;
-    }
+    const saved = saveCustomCloudOrigin(data.cloudOrigin) || data.cloudOrigin;
+    resolvedDesktopCloudOrigin = saved;
     consecutiveStatusFailures = 0;
-    return { ok: true, cloudOrigin: data.cloudOrigin };
+    return { ok: true, cloudOrigin: saved };
   } catch {
     return { ok: false, error: 'تعذر التواصل مع الخادم المحلي لتطبيق الويندوز.' };
   }
