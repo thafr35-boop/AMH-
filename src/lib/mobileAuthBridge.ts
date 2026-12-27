@@ -119,14 +119,19 @@ export async function startMobileAuthBridgeSession(
 ): Promise<MobileAuthBridgeSession> {
   const candidates = await resolveDesktopAuthBridgeCandidates();
   let chosenOrigin = candidates[0] || resolveAuthBridgeOrigin();
-  let data: { sid?: string; pollSecret?: string; expiresInMs?: number } | null = null;
+  let sid = '';
+  let pollSecret = '';
+  let expiresInMs = 5 * 60 * 1000;
 
   for (const origin of candidates) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 2500) : 0;
     try {
       const res = await fetch(`${origin}/api/auth-bridge/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client: 'android-apk' }),
+        signal: ctrl?.signal,
       });
       if (res.ok) {
         const parsed = (await res.json()) as {
@@ -136,24 +141,28 @@ export async function startMobileAuthBridgeSession(
         };
         if (parsed?.sid && parsed?.pollSecret) {
           chosenOrigin = origin;
-          data = parsed;
+          sid = parsed.sid;
+          pollSecret = parsed.pollSecret;
+          expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
           break;
         }
       }
     } catch {
-      // Try next origin candidate
+      // Cross-origin proxy 302 /__cookie_check.html or timeout in Android WebView:
+      // fall through cleanly to direct Chrome deep-link auth (amh://auth) + AMH-PAIR.
+    } finally {
+      if (timer) window.clearTimeout(timer);
     }
-  }
-
-  if (!data?.sid || !data?.pollSecret) {
-    throw new Error('تعذر إنشاء جلسة تسجيل الدخول عبر المتصفح. تأكد من الاتصال بالإنترنت.');
   }
 
   const query = new URLSearchParams({
     authBridge: '1',
     mobile: '1',
-    sid: data.sid,
+    returnOrigin: 'amh://auth',
   });
+  if (sid) {
+    query.set('sid', sid);
+  }
   if (forceAccountPicker) {
     query.set('prompt', 'select_account');
   }
@@ -161,12 +170,12 @@ export async function startMobileAuthBridgeSession(
   const chromeIntentUrl = buildAndroidChromeIntentUrl(chromeFallbackUrl);
 
   return {
-    sid: data.sid,
-    pollSecret: data.pollSecret,
+    sid,
+    pollSecret,
     bridgeOrigin: chosenOrigin,
     chromeFallbackUrl,
     chromeIntentUrl,
-    expiresAt: Date.now() + (Number(data.expiresInMs) || 5 * 60 * 1000),
+    expiresAt: Date.now() + expiresInMs,
     clientType: 'android-apk',
   };
 }

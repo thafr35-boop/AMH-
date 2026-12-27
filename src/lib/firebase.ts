@@ -867,13 +867,28 @@ export function formatGoogleAuthErrorArabic(error: unknown): string {
   if (/network-request-failed|offline|unavailable|failed to fetch|timeout|aborted/i.test(combined)) {
     return 'تعذر الاتصال بخوادم Google — تحقق من اتصال الإنترنت ثم اضغط «إعادة المحاولة».';
   }
+  if (/operation-not-allowed/i.test(combined)) {
+    return 'تسجيل الدخول بحساب Google غير مفعّل في إعدادات الخادم (operation-not-allowed).';
+  }
+  if (/operation-not-supported-in-this-environment|web-storage-unsupported/i.test(combined)) {
+    return 'المتصفح الحالي يقيّد نوافذ تسجيل الدخول أو تخزين الجلسة — اسمح بملفات تعريف الارتباط أو جرّب متصفح Chrome العادي ثم اضغط «إعادة المحاولة».';
+  }
+  if (/internal-error|missing-initial-state/i.test(combined)) {
+    return 'تعذر إكمال نافذة Google السحابية (internal-error) — سيتم التحويل التلقائي لتسجيل الدخول بالصفحة الكاملة أو اضغط «إعادة المحاولة».';
+  }
+  if (/invalid-api-key|app-not-authorized|configuration-not-found/i.test(combined)) {
+    return `إعدادات ربط Google غير مطابقة (${code || 'config-error'}). يرجى استخدام رمز الربط السحابي (AMH-PAIR) أو المحاولة من المتصفح.`;
+  }
   if (/expired|invalid-credential/i.test(combined)) {
     return 'انتهت صلاحية رمز المصادقة — يرجى الضغط على «إعادة المحاولة» لتجديد الدخول.';
   }
   if (msg && /[\u0600-\u06FF]/.test(msg)) {
     return msg;
   }
-  return 'تعذر إتمام تسجيل الدخول بحساب Google. اضغط «إعادة المحاولة» أو استخدم رمز الربط السحابي (AMH-PAIR).';
+  const detailTag = code || (msg ? msg.slice(0, 60) : '');
+  return detailTag
+    ? `تعذر إتمام تسجيل الدخول بحساب Google (${detailTag}). اضغط «إعادة المحاولة» أو استخدم رمز الربط السحابي (AMH-PAIR).`
+    : 'تعذر إتمام تسجيل الدخول بحساب Google. اضغط «إعادة المحاولة» أو استخدم رمز الربط السحابي (AMH-PAIR).';
 }
 
 export function handleFirestoreError(
@@ -990,14 +1005,38 @@ function isMobileBrowserEnv(): boolean {
   return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
 }
 
-export async function signInWithGoogle(forceAccountPicker = false) {
-  const provider = new GoogleAuthProvider();
-  provider.addScope('email');
-  provider.addScope('profile');
-  provider.addScope(GOOGLE_DRIVE_BACKUP_SCOPE);
-  if (forceAccountPicker) {
-    provider.setCustomParameters({ prompt: 'select_account' });
+function isExternalDesktopAuthBridgePage(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return (
+      params.get('authBridge') === '1' &&
+      !isLocalhostOrigin() &&
+      !isNativeMobileWebView() &&
+      !isCppWebView2Host()
+    );
+  } catch {
+    return false;
   }
+}
+
+const BRIDGE_REDIRECT_ATTEMPT_KEY = 'amh_bridge_redirect_attempted_v1';
+
+export async function signInWithGoogle(forceAccountPicker = false) {
+  const createProvider = (withDriveScope: boolean) => {
+    const p = new GoogleAuthProvider();
+    p.addScope('email');
+    p.addScope('profile');
+    if (withDriveScope) {
+      p.addScope(GOOGLE_DRIVE_BACKUP_SCOPE);
+    }
+    if (forceAccountPicker) {
+      p.setCustomParameters({ prompt: 'select_account' });
+    }
+    return p;
+  };
+
+  const provider = createProvider(true);
   try {
     await setPersistence(auth, indexedDBLocalPersistence);
   } catch {
@@ -1006,7 +1045,15 @@ export async function signInWithGoogle(forceAccountPicker = false) {
     });
   }
   try {
-    return await signInWithPopup(auth, provider);
+    const res = await signInWithPopup(auth, provider);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.removeItem(BRIDGE_REDIRECT_ATTEMPT_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    return res;
   } catch (err) {
     const code =
       typeof err === 'object' && err !== null && 'code' in err
@@ -1014,21 +1061,55 @@ export async function signInWithGoogle(forceAccountPicker = false) {
         : '';
     const msg = err instanceof Error ? err.message : String(err || '');
     const combined = `${code} ${msg}`;
-    // On regular mobile browsers (NOT inside Android WebView APK, where accounts.google.com
-    // blocks WebView navigations with 403 disallowed_useragent), fall back to redirect flow.
-    if (
-      isMobileBrowserEnv() &&
-      !isNativeMobileWebView() &&
-      !isLocalhostOrigin() &&
-      /popup-blocked|operation-not-supported-in-this-environment|web-storage-unsupported|internal-error/i.test(
+
+    const isPopupRecoverable =
+      /popup-blocked|operation-not-supported-in-this-environment|web-storage-unsupported|internal-error|missing-initial-state|cors-unsupported/i.test(
         combined
-      )
-    ) {
-      await signInWithRedirect(auth, provider);
-      return new Promise<never>(() => {
-        // Browser is navigating to Google OAuth redirect
-      });
+      );
+
+    // For real external browsers running DesktopAuthBridge (?authBridge=1) or regular mobile browsers:
+    // fall back once to full-page signInWithRedirect so popup/COOP/partitioned-cookie errors never block EXE login.
+    const canUseRedirectFallback =
+      isPopupRecoverable &&
+      !isNativeMobileWebView() &&
+      !isCppWebView2Host() &&
+      !isLocalhostOrigin() &&
+      (isMobileBrowserEnv() || isExternalDesktopAuthBridgePage());
+
+    if (canUseRedirectFallback) {
+      let alreadyTriedRedirect = false;
+      try {
+        const lastAttempt = Number(window.sessionStorage.getItem(BRIDGE_REDIRECT_ATTEMPT_KEY) || 0);
+        alreadyTriedRedirect = lastAttempt > 0 && Date.now() - lastAttempt < 2 * 60 * 1000;
+      } catch {
+        alreadyTriedRedirect = false;
+      }
+      if (!alreadyTriedRedirect) {
+        try {
+          window.sessionStorage.setItem(BRIDGE_REDIRECT_ATTEMPT_KEY, String(Date.now()));
+        } catch {
+          // ignore
+        }
+        await signInWithRedirect(auth, provider);
+        return new Promise<never>(() => {
+          // Browser is navigating to Google OAuth redirect
+        });
+      }
     }
+
+    // Secondary fallback for DesktopAuthBridge: if Drive OAuth scope caused an internal/consent failure,
+    // retry popup once with basic Google sign-in scopes so the EXE login still completes cleanly.
+    if (
+      isExternalDesktopAuthBridgePage() &&
+      /internal-error|invalid-oauth|access_denied|admin_policy_enforced/i.test(combined)
+    ) {
+      try {
+        return await signInWithPopup(auth, createProvider(false));
+      } catch {
+        // Keep original error for transparent Arabic reporting below
+      }
+    }
+
     throw err;
   }
 }

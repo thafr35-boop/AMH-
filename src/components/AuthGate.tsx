@@ -205,8 +205,6 @@ export function AuthGate({ bridgeAuthError }: Props) {
         return;
       }
       if (!activeBridgeSession.sid || !activeBridgeSession.pollSecret) {
-        updateActiveBridgeSession(null);
-        setBusy(false);
         return;
       }
       try {

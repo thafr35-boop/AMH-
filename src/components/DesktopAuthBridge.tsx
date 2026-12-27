@@ -149,7 +149,9 @@ export function DesktopAuthBridge() {
       if (accessToken) hashParams.set('amh_access_token', accessToken);
 
       const resolvedReturnUrl =
-        returnOrigin && returnOrigin !== 'amh://auth'
+        returnOrigin === 'amh://auth'
+          ? `amh://auth?autosync=1#${hashParams.toString()}`
+          : returnOrigin
           ? `${returnOrigin}/?platform=${
               isMobileBridge ? 'apk' : 'exe'
             }&embedded=1&autosync=1#${hashParams.toString()}`
@@ -328,6 +330,11 @@ export function DesktopAuthBridge() {
     void consumeGoogleRedirectTokens().then((res) => {
       if (cancelled || !res) return;
       if (res.idToken || res.accessToken) {
+        try {
+          window.sessionStorage.removeItem('amh_bridge_redirect_attempted_v1');
+        } catch {
+          // ignore
+        }
         setBusy(true);
         void finalizeBridgeTokens({
           idToken: res.idToken,
@@ -457,7 +464,7 @@ export function DesktopAuthBridge() {
 
             {isMobileBridge ? (
               <a
-                href={returnApkUrl}
+                href={!relayedToApp && returnTargetUrl ? returnTargetUrl : returnApkUrl}
                 className="w-full min-h-[48px] py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2"
               >
                 <Smartphone className="w-4 h-4 shrink-0" />
