@@ -521,7 +521,7 @@ export function BackgroundWhatsAppPanel({
               </span>
             </div>
           )}
-          {isExeClient && /Publish|معاينة|AI Studio/i.test(status.lastError) && (
+          {isExeClient && !status.connected && (
             <div className="pt-2 border-t border-red-200 space-y-1.5">
               <div className="text-[11px] font-bold text-slate-800">
                 رابط الخادم العام المنشور (اختياري — لحفظه مباشرة داخل تطبيق الويندوز بدون إعادة تثبيت):

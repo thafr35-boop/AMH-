@@ -3873,8 +3873,12 @@ public class AMHLocalUiServer {
       req.Method = method;
       req.AllowAutoRedirect = false;
       req.ServicePoint.Expect100Continue = false;
-      req.Timeout = isSseTarget ? 600000 : 75000;
-      req.ReadWriteTimeout = isSseTarget ? 600000 : 75000;
+      bool isUploadTarget =
+        rawTarget.StartsWith("/api/sync/backup", StringComparison.OrdinalIgnoreCase) ||
+        rawTarget.StartsWith("/api/backup/", StringComparison.OrdinalIgnoreCase);
+      int reqTimeoutMs = isSseTarget ? 600000 : (isUploadTarget ? 125000 : 75000);
+      req.Timeout = reqTimeoutMs;
+      req.ReadWriteTimeout = reqTimeoutMs;
       if (isSseTarget) {
         req.AllowWriteStreamBuffering = false;
       } else {
@@ -3962,7 +3966,12 @@ public class AMHLocalUiServer {
         using (var outMs = new MemoryStream()) {
           if (respStream != null) respStream.CopyTo(outMs);
           byte[] outBytes = outMs.ToArray();
-          if (rawTarget.StartsWith("/api/whatsapp/", StringComparison.OrdinalIgnoreCase)) {
+          bool isApiAuthCheckRoute =
+            rawTarget.StartsWith("/api/whatsapp/", StringComparison.OrdinalIgnoreCase) ||
+            rawTarget.StartsWith("/api/sync/", StringComparison.OrdinalIgnoreCase) ||
+            rawTarget.StartsWith("/api/relay/", StringComparison.OrdinalIgnoreCase) ||
+            rawTarget.StartsWith("/api/backup/", StringComparison.OrdinalIgnoreCase);
+          if (isApiAuthCheckRoute) {
             string bodyPreview = outBytes.Length > 0
               ? Encoding.UTF8.GetString(outBytes, 0, Math.Min(outBytes.Length, 1024))
               : "";

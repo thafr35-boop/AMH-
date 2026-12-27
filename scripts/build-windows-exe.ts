@@ -163,7 +163,7 @@ async function main() {
   assert(localServerText.includes('/__amh_update_cloud'), 'local-server.ps1 missing /__amh_update_cloud');
   assert(localServerText.includes('/__amh_shutdown'), 'local-server.ps1 missing /__amh_shutdown');
   assert(localServerText.includes('ProxyApiRequest'), 'local-server.ps1 missing /api/* proxy');
-  assert(localServerText.includes('req.Timeout = isSseTarget ? 600000 : 75000'), 'local-server.ps1 missing SSE/cloud proxy timeout');
+  assert(localServerText.includes('int reqTimeoutMs = isSseTarget ? 600000 : (isUploadTarget ? 125000 : 75000)'), 'local-server.ps1 missing SSE/upload/cloud proxy timeout');
   assert(localServerText.includes('_backupsDir'), 'local-server.ps1 missing 14-day rolling disk backups');
   assert(localServerText.includes('_lastDailyBackupUtc'), 'local-server.ps1 missing 15-minute daily backup throttle');
   assert(localServerText.includes('X-AMH-Refresh-Token'), 'local-server.ps1 missing X-AMH-Refresh-Token forwarding');

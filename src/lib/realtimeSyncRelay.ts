@@ -1431,20 +1431,19 @@ export async function uploadUnifiedBackupToRelayDetailed(
   const origin = await resolveRelayStreamOrigin();
   const exeLocal = isDesktopExeLocalOrigin();
 
-  const endpointCandidates: Array<{ url: string; label: string }> = [
-    { url: primaryUrl, label: 'الاتصال المباشر بخادم المزامنة' },
-  ];
-  if (exeLocal && primaryUrl !== '/api/sync/backup') {
-    endpointCandidates.push({
-      url: '/api/sync/backup',
-      label: 'وكيل الكمبيوتر المحلي (EXE)',
-    });
-  } else if (origin && `${origin}/api/sync/backup` !== primaryUrl) {
-    endpointCandidates.push({
-      url: `${origin}/api/sync/backup`,
-      label: 'الخادم السحابي البديل',
-    });
-  }
+  const endpointCandidates: Array<{ url: string; label: string }> = exeLocal
+    ? [
+        { url: '/api/sync/backup', label: 'وكيل الكمبيوتر المحلي (EXE)' },
+        ...(primaryUrl !== '/api/sync/backup' && !/ais-pre-|ais-dev-/i.test(primaryUrl)
+          ? [{ url: primaryUrl, label: 'الاتصال المباشر بخادم المزامنة' }]
+          : []),
+      ]
+    : [
+        { url: primaryUrl, label: 'الاتصال المباشر بخادم المزامنة' },
+        ...(origin && `${origin}/api/sync/backup` !== primaryUrl
+          ? [{ url: `${origin}/api/sync/backup`, label: 'الخادم السحابي البديل' }]
+          : []),
+      ];
 
   let lastError = '';
   let terminalAuthOrSizeError = false;
@@ -1482,14 +1481,25 @@ export async function uploadUnifiedBackupToRelayDetailed(
       },
     });
     if (!res.ok) {
-      if (res.status === 413) {
+      let parsedErr: { authGate?: boolean; error?: string } | null = null;
+      try {
+        parsedErr = JSON.parse(res.text) as { authGate?: boolean; error?: string };
+      } catch {
+        parsedErr = null;
+      }
+      if (parsedErr?.authGate) {
+        lastError =
+          parsedErr.error ||
+          'الرابط السحابي الحالي محمي ببوابة معاينة AI Studio — أضف رابط الخادم المنشور العام في الإعدادات.';
+        terminalAuthOrSizeError = true;
+      } else if (res.status === 413) {
         lastError = 'حجم النسخة أكبر من الحد المسموح على الخادم (25MB)';
         terminalAuthOrSizeError = true;
       } else if (res.status === 401 || res.status === 403) {
         lastError = 'انتهت صلاحية جلسة جوجل — يرجى إعادة تسجيل الدخول';
         terminalAuthOrSizeError = true;
       } else {
-        lastError = `رفض الخادم رفع النسخة (HTTP ${res.status})`;
+        lastError = parsedErr?.error || `رفض الخادم رفع النسخة (HTTP ${res.status})`;
       }
       return null;
     }

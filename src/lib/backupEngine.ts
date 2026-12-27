@@ -836,16 +836,41 @@ export async function uploadCloudBackupSnapshot(params: {
 
   // Write manifest IN THE FIRST BATCH so firestore.rules existsAfter(/backups/{backupId})
   // always passes even when a workspace spans multiple batches.
-  // Use smaller 15-section batches so large backups (5000+ records) upload reliably on slower connections.
-  const BATCH_LIMIT = 15;
+  // Use small, byte-budgeted batches (~280 KB / max 3 sections) so uploads never stall over
+  // Firestore HTTP long-polling inside the Windows EXE or on slower internet connections.
+  const MAX_SECTIONS_PER_BATCH = 3;
+  const MAX_BATCH_BYTES = 280 * 1024;
   const totalSections = Math.max(1, sectionWrites.length);
-  const totalBatches = Math.max(1, Math.ceil(sectionWrites.length / BATCH_LIMIT));
+  const sectionSizes = sectionWrites.map((sw) => {
+    try {
+      return JSON.stringify(sw.data).length;
+    } catch {
+      return 64 * 1024;
+    }
+  });
+  const sectionBatches: Array<Array<{ sw: SectionWrite; size: number }>> = [];
+  for (let i = 0; i < sectionWrites.length; i += 1) {
+    const sw = sectionWrites[i];
+    const size = sectionSizes[i];
+    const current = sectionBatches[sectionBatches.length - 1];
+    const currentBytes = current ? current.reduce((sum, item) => sum + item.size, 0) : 0;
+    const isFirstBatch = sectionBatches.length === 1;
+    // Keep batch 1 extra light (manifest + first section, max 2 sections) so it commits fast.
+    const batchCap = isFirstBatch ? 2 : MAX_SECTIONS_PER_BATCH;
+    if (!current || current.length >= batchCap || (current.length > 0 && currentBytes + size > MAX_BATCH_BYTES)) {
+      sectionBatches.push([{ sw, size }]);
+    } else {
+      current.push({ sw, size });
+    }
+  }
+  const totalBatches = Math.max(1, sectionBatches.length);
 
   const commitBatchWithRetry = async (
     buildBatch: () => ReturnType<typeof writeBatch>,
-    batchNo: number
+    batchNo: number,
+    timeoutMs = 35_000,
+    maxAttempts = 2
   ) => {
-    const maxAttempts = 3;
     let lastErr: unknown = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -856,7 +881,7 @@ export async function uploadCloudBackupSnapshot(params: {
           new Promise<never>((_, reject) => {
             timer = setTimeout(
               () => reject(new Error(`FIRESTORE_BATCH_TIMEOUT_${batchNo}`)),
-              60_000
+              timeoutMs
             );
           }),
         ]);
@@ -868,7 +893,7 @@ export async function uploadCloudBackupSnapshot(params: {
         if (!isTimeout || isQuotaExceededError(err) || attempt >= maxAttempts) {
           throw err;
         }
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        await new Promise((r) => setTimeout(r, 1200 * attempt));
       } finally {
         if (timer !== null) clearTimeout(timer);
       }
@@ -890,7 +915,7 @@ export async function uploadCloudBackupSnapshot(params: {
         const batch = writeBatch(db);
         batch.set(doc(db, 'backups', backupId), manifestData);
         return batch;
-      }, 1);
+      }, 1, 40_000, 3);
       params.onProgress?.({
         done: 1,
         total: 1,
@@ -901,9 +926,10 @@ export async function uploadCloudBackupSnapshot(params: {
       });
     } else {
       let committedCount = 0;
-      for (let i = 0; i < sectionWrites.length; i += BATCH_LIMIT) {
-        const batchIndex = Math.floor(i / BATCH_LIMIT) + 1;
-        const slice = sectionWrites.slice(i, i + BATCH_LIMIT);
+      for (let bIdx = 0; bIdx < sectionBatches.length; bIdx += 1) {
+        const batchIndex = bIdx + 1;
+        const slice = sectionBatches[bIdx].map((item) => item.sw);
+        const includeManifest = bIdx === 0;
         params.onProgress?.({
           done: committedCount,
           total: totalSections,
@@ -912,17 +938,57 @@ export async function uploadCloudBackupSnapshot(params: {
           totalBatches,
           label: `جارٍ رفع الدفعة ${batchIndex} من ${totalBatches} (${committedCount}/${totalSections} قسم)...`,
         });
-        await commitBatchWithRetry(() => {
-          const batch = writeBatch(db);
-          if (i === 0) {
-            batch.set(doc(db, 'backups', backupId), manifestData);
+        try {
+          await commitBatchWithRetry(
+            () => {
+              const batch = writeBatch(db);
+              if (includeManifest) {
+                batch.set(doc(db, 'backups', backupId), manifestData);
+              }
+              for (const sw of slice) {
+                batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+              }
+              return batch;
+            },
+            batchIndex,
+            35_000,
+            slice.length > 1 ? 1 : 2
+          );
+          committedCount += slice.length;
+        } catch (batchErr) {
+          const isTimeout =
+            batchErr instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(batchErr.message);
+          if (!isTimeout || isQuotaExceededError(batchErr) || slice.length <= 1) {
+            throw batchErr;
           }
-          for (const sw of slice) {
-            batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+          // Automatic per-section split fallback so a slow network finishes reliably instead of timing out
+          for (let sIdx = 0; sIdx < slice.length; sIdx += 1) {
+            const sw = slice[sIdx];
+            const includeManifestHere = includeManifest && sIdx === 0;
+            params.onProgress?.({
+              done: committedCount,
+              total: totalSections,
+              pct: Math.round((committedCount / totalSections) * 100),
+              batchIndex,
+              totalBatches,
+              label: `جارٍ رفع القسم ${committedCount + 1}/${totalSections} منفرداً لضمان الاستقرار...`,
+            });
+            await commitBatchWithRetry(
+              () => {
+                const batch = writeBatch(db);
+                if (includeManifestHere) {
+                  batch.set(doc(db, 'backups', backupId), manifestData);
+                }
+                batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+                return batch;
+              },
+              batchIndex,
+              45_000,
+              2
+            );
+            committedCount += 1;
           }
-          return batch;
-        }, batchIndex);
-        committedCount += slice.length;
+        }
         params.onProgress?.({
           done: committedCount,
           total: totalSections,

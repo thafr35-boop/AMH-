@@ -439,8 +439,8 @@ void LocalHttpServer::AcceptLoop(SOCKET listenSock) {
 void LocalHttpServer::HandleClient(SOCKET clientSock) {
   int nodelay = 1;
   setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-  DWORD rcvTimeout = 15000;
-  DWORD sndTimeout = 30000;
+  DWORD rcvTimeout = 60000;
+  DWORD sndTimeout = 60000;
   setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
   setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeout), sizeof(sndTimeout));
 
@@ -1160,13 +1160,24 @@ void LocalHttpServer::ProxyApiRequest(
     isSseTarget = true;
   }
 
+#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+  HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.51.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSess) {
+    hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.51.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  }
+#else
   HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.51.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#endif
   if (!hSess) {
     WriteHttpResponseStr(clientSock, 503, "Service Unavailable", "application/json; charset=utf-8",
       "{\"ok\":false,\"offline\":true}", "no-store");
     return;
   }
-  WinHttpSetTimeouts(hSess, 10000, 15000, 75000, isSseTarget ? 600000 : 75000);
+  bool isUploadTarget =
+    rawTarget.rfind("/api/sync/backup", 0) == 0 ||
+    rawTarget.rfind("/api/backup/", 0) == 0;
+  int reqTimeoutMs = isSseTarget ? 600000 : (isUploadTarget ? 125000 : 75000);
+  WinHttpSetTimeouts(hSess, 10000, 15000, reqTimeoutMs, reqTimeoutMs);
   HINTERNET hConn = WinHttpConnect(hSess, hostBuf, uc.nPort, 0);
   if (!hConn) {
     WinHttpCloseHandle(hSess);
@@ -1301,7 +1312,12 @@ void LocalHttpServer::ProxyApiRequest(
   WinHttpCloseHandle(hConn);
   WinHttpCloseHandle(hSess);
 
-  if (rawTarget.rfind("/api/whatsapp/", 0) == 0 &&
+  bool isApiAuthCheckRoute =
+    rawTarget.rfind("/api/whatsapp/", 0) == 0 ||
+    rawTarget.rfind("/api/sync/", 0) == 0 ||
+    rawTarget.rfind("/api/relay/", 0) == 0 ||
+    rawTarget.rfind("/api/backup/", 0) == 0;
+  if (isApiAuthCheckRoute &&
       (ctLow.find("text/html") != std::string::npos ||
        respBody.find("__cookie_check") != std::string::npos ||
        respBody.find("applet-auth-bridge") != std::string::npos ||

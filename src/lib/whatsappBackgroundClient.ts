@@ -115,6 +115,11 @@ let connectingStartedClientAt = 0;
 const WA_AUTH_GATE_ERROR =
   'الرابط السحابي الحالي محمي ببوابة معاينة AI Studio ولا يسمح بالربط المباشر من APK/EXE. احتفظ بالتطبيق المثبّت من GitHub وأضف رابط الخادم المنشور العام في إعدادات «رابط الخادم السحابي» أو في متغير AMH_CLOUD_URL على GitHub.';
 
+function isPreviewAuthGateOrigin(origin: string): boolean {
+  const clean = String(origin || '').trim().toLowerCase();
+  return clean.includes('ais-pre-') || clean.includes('ais-dev-');
+}
+
 function applyStatusFailure(errorMessage: string, forceStopSpinner = false): BackgroundWaStatus {
   consecutiveStatusFailures += 1;
   // Never drop an actively connected session on a single transient network blip
@@ -455,7 +460,10 @@ async function authedFetch(
   const primaryUrl = resolveWaApiUrl(endpoint);
   const liveOrigin = isLocalProxy ? await resolveLiveCloudOrigin() : getRemoteCloudOrigin();
   const directCloudUrl = `${liveOrigin}${endpoint}`;
-  const canFallbackDirect = isLocalProxy && directCloudUrl !== primaryUrl;
+  const isPreviewGate = isPreviewAuthGateOrigin(liveOrigin);
+  // Never fire direct cross-origin requests from localhost EXE to AI Studio preview origins
+  // (302 /__cookie_check.html lacks CORS headers and turns authGate into a misleading network error).
+  const canFallbackDirect = isLocalProxy && directCloudUrl !== primaryUrl && !isPreviewGate;
 
   const execute = async (url: string, reqHeaders: Record<string, string>): Promise<Response> => {
     let res = await fetchWithTimeout(url, { ...init, headers: reqHeaders }, timeoutMs);
@@ -494,6 +502,12 @@ async function authedFetch(
   } catch (primaryErr) {
     if (canFallbackDirect) {
       return await execute(directCloudUrl, headers);
+    }
+    if (isLocalProxy && isPreviewGate) {
+      return new Response(
+        JSON.stringify({ ok: false, authGate: true, error: WA_AUTH_GATE_ERROR }),
+        { status: 502, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
+      );
     }
     throw primaryErr;
   }
