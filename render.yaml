@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: amh-accounting-server
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: AMH_AUTO_BUMP
+        value: "0"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AMH_RELAY_SECRET_KEY
+        sync: false
