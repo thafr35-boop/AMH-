@@ -188,7 +188,12 @@ export function PdfProductImportModal({
         if (matchedProd) matchConfidence = 'similar';
       }
 
-      const qty = Math.max(1, Number(si.qty) || 1);
+      const rawQtyNum = Number(si.qty);
+      const qty = si.imei
+        ? 1
+        : Number.isFinite(rawQtyNum) && rawQtyNum > 0
+        ? Math.max(0.001, Number(rawQtyNum.toFixed(4)))
+        : 1;
       const rawUnitPrice = Math.max(0, Number(si.unitPrice) || 0);
       const rawCostPrice = Math.max(0, Number(si.costPrice) || rawUnitPrice);
       const rawRetailPrice = Math.max(
@@ -538,6 +543,8 @@ export function PdfProductImportModal({
       const invoicePayload: InvoiceImportedLinePayload[] = [];
       let createdCount = 0;
       let updatedCount = 0;
+      let failedCount = 0;
+      const failedNames: string[] = [];
 
       const effectiveImportCurrency: CurrencyCode =
         mode === 'invoice' && detectedInvoiceHeader?.currency
@@ -617,6 +624,9 @@ export function PdfProductImportModal({
             targetSku = created.sku;
             createdNew = true;
             createdCount += 1;
+          } else {
+            failedCount += 1;
+            if (failedNames.length < 3) failedNames.push(cleanName);
           }
         } else if (onUpdateProduct && (mode === 'inventory' || row.updateCatalogPrices)) {
           const existing = products.find((p) => p.id === targetProductId);
@@ -689,15 +699,39 @@ export function PdfProductImportModal({
       }
 
       if (mode === 'invoice' && onConfirmInvoiceItems) {
+        if (invoicePayload.length === 0 && failedCount > 0) {
+          setErrorMsg(
+            `تعذر إنشاء ${failedCount} صنف في قاعدة البيانات المحلية (${failedNames.join('، ')}). يرجى التأكد من تسجيل الدخول والمحاولة مجدداً.`
+          );
+          return;
+        }
+        if (failedCount > 0) {
+          setErrorMsg(
+            `تم إدراج ${invoicePayload.length} صنف وتعذر إنشاء ${failedCount} صنف (${failedNames.join('، ')}).`
+          );
+        }
         onConfirmInvoiceItems(invoicePayload, detectedInvoiceHeader);
-        onClose();
+        if (failedCount === 0) onClose();
       } else {
+        if (createdCount === 0 && updatedCount === 0 && failedCount > 0) {
+          setErrorMsg(
+            `تعذر حفظ ${failedCount} صنف جديد (${failedNames.join('، ')}) — تأكد من تسجيل الدخول وحاول مرة أخرى.`
+          );
+          return;
+        }
+        if (failedCount > 0) {
+          setErrorMsg(
+            `تعذر حفظ ${failedCount} صنف (${failedNames.join('، ')}) بينما تم استيراد ${createdCount + updatedCount} صنف.`
+          );
+        }
         setImportSuccessText(
-          `تم الاستيراد بنجاح: إضافة ${createdCount} صنف افتتاحي جديد${updatedCount > 0 ? ` وتحديث رصيد ${updatedCount} صنف موجود` : ''}.`
+          `تم الاستيراد بنجاح: إضافة ${createdCount} صنف افتتاحي جديد${updatedCount > 0 ? ` وتحديث رصيد ${updatedCount} صنف موجود` : ''}${failedCount > 0 ? ` (فشل ${failedCount} صنف)` : ''}.`
         );
-        setTimeout(() => {
-          onClose();
-        }, 1200);
+        if (failedCount === 0) {
+          setTimeout(() => {
+            onClose();
+          }, 1200);
+        }
       }
     } catch (err) {
       setErrorMsg(

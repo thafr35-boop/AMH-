@@ -114,13 +114,31 @@ export const googleProvider = new GoogleAuthProvider();
 export const GOOGLE_DRIVE_BACKUP_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 googleProvider.addScope(GOOGLE_DRIVE_BACKUP_SCOPE);
 
-// Strictly in-memory OAuth access token cache for Google Drive backup API calls
-// (NEVER persisted in localStorage or sessionStorage).
+export const GOOGLE_OAUTH_CLIENT_ID = String(
+  (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || ''
+).trim();
+
+const AMH_DRIVE_TOKEN_STORAGE_KEY = 'amh_drive_token_meta_v1';
+const DRIVE_PRE_EXPIRY_REFRESH_MS = 10 * 60 * 1000;
+const DRIVE_DEFAULT_TTL_SEC = 3600;
+
+interface PersistedDriveTokenMeta {
+  token: string;
+  expiresAtMs: number;
+  grantedAtMs: number;
+  uid: string;
+  email?: string;
+}
+
 let cachedGoogleDriveAccessToken: string | null = null;
+let cachedGoogleDriveExpiresAtMs = 0;
+let cachedGoogleDriveUid = '';
+let drivePreExpiryTimer: number | null = null;
+let inFlightSilentDriveRefresh: Promise<string | null> | null = null;
 const driveTokenListeners = new Set<(connected: boolean) => void>();
 
 function notifyDriveTokenListeners(): void {
-  const connected = Boolean(cachedGoogleDriveAccessToken);
+  const connected = isGoogleDriveTokenValid();
   driveTokenListeners.forEach((fn) => {
     try {
       fn(connected);
@@ -130,36 +148,329 @@ function notifyDriveTokenListeners(): void {
   });
 }
 
+function readPersistedDriveTokenMeta(expectedUid?: string | null): PersistedDriveTokenMeta | null {
+  if (!isBrowserEnv) return null;
+  try {
+    const raw = window.localStorage.getItem(AMH_DRIVE_TOKEN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedDriveTokenMeta>;
+    const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+    const expiresAtMs = Number(parsed.expiresAtMs || 0);
+    const grantedAtMs = Number(parsed.grantedAtMs || 0);
+    const uid = typeof parsed.uid === 'string' ? parsed.uid.trim() : '';
+    if (!token || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now() + 30_000) {
+      window.localStorage.removeItem(AMH_DRIVE_TOKEN_STORAGE_KEY);
+      return null;
+    }
+    if (expectedUid && uid && expectedUid !== uid) {
+      return null;
+    }
+    return {
+      token,
+      expiresAtMs,
+      grantedAtMs: grantedAtMs > 0 ? grantedAtMs : Date.now(),
+      uid,
+      email: typeof parsed.email === 'string' ? parsed.email : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedDriveTokenMeta(meta: PersistedDriveTokenMeta | null): void {
+  if (!isBrowserEnv) return;
+  try {
+    if (meta && meta.token) {
+      window.localStorage.setItem(AMH_DRIVE_TOKEN_STORAGE_KEY, JSON.stringify(meta));
+    } else {
+      window.localStorage.removeItem(AMH_DRIVE_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearDrivePreExpiryTimer(): void {
+  if (drivePreExpiryTimer !== null && isBrowserEnv) {
+    window.clearTimeout(drivePreExpiryTimer);
+  }
+  drivePreExpiryTimer = null;
+}
+
+function scheduleDrivePreExpiryRefresh(): void {
+  clearDrivePreExpiryTimer();
+  if (!isBrowserEnv || !cachedGoogleDriveAccessToken || cachedGoogleDriveExpiresAtMs <= 0) {
+    return;
+  }
+  const targetMs = cachedGoogleDriveExpiresAtMs - DRIVE_PRE_EXPIRY_REFRESH_MS;
+  const delayMs = Math.max(15_000, targetMs - Date.now());
+  // Cap single timer at 6 hours to avoid 32-bit setTimeout overflow
+  const clampedDelay = Math.min(delayMs, 6 * 60 * 60 * 1000);
+  drivePreExpiryTimer = window.setTimeout(() => {
+    drivePreExpiryTimer = null;
+    if (cachedGoogleDriveExpiresAtMs > Date.now() + DRIVE_PRE_EXPIRY_REFRESH_MS + 5_000) {
+      scheduleDrivePreExpiryRefresh();
+      return;
+    }
+    void requestSilentDriveTokenRefresh();
+  }, clampedDelay);
+}
+
+export function isGoogleDriveTokenValid(): boolean {
+  if (!cachedGoogleDriveAccessToken) return false;
+  if (cachedGoogleDriveExpiresAtMs > 0 && cachedGoogleDriveExpiresAtMs <= Date.now() + 15_000) {
+    return false;
+  }
+  return true;
+}
+
+export function getGoogleDriveTokenExpiresAt(): number {
+  return cachedGoogleDriveExpiresAtMs;
+}
+
 export function getGoogleDriveAccessToken(): string | null {
+  if (!isGoogleDriveTokenValid()) return null;
   return cachedGoogleDriveAccessToken;
 }
 
-export function setGoogleDriveAccessToken(token: string | null | undefined): void {
+export function setGoogleDriveAccessToken(
+  token: string | null | undefined,
+  expiresInSec = DRIVE_DEFAULT_TTL_SEC,
+  uidHint?: string | null
+): void {
   const clean = typeof token === 'string' && token.trim() ? token.trim() : null;
-  if (cachedGoogleDriveAccessToken === clean) return;
+  if (!clean) {
+    clearGoogleDriveAccessToken({ wipePersisted: true });
+    return;
+  }
+  const safeTtlSec = Number.isFinite(expiresInSec) && expiresInSec > 60 ? Math.floor(expiresInSec) : DRIVE_DEFAULT_TTL_SEC;
+  const now = Date.now();
+  const nextExpiresAt = now + safeTtlSec * 1000;
+  const resolvedUid = (uidHint || authInstance.currentUser?.uid || cachedGoogleDriveUid || '').trim();
+  const changed =
+    cachedGoogleDriveAccessToken !== clean ||
+    Math.abs(cachedGoogleDriveExpiresAtMs - nextExpiresAt) > 10_000;
+
   cachedGoogleDriveAccessToken = clean;
-  notifyDriveTokenListeners();
+  cachedGoogleDriveExpiresAtMs = nextExpiresAt;
+  if (resolvedUid) cachedGoogleDriveUid = resolvedUid;
+
+  writePersistedDriveTokenMeta({
+    token: clean,
+    expiresAtMs: nextExpiresAt,
+    grantedAtMs: now,
+    uid: resolvedUid,
+    email: authInstance.currentUser?.email || '',
+  });
+  scheduleDrivePreExpiryRefresh();
+  if (changed) {
+    notifyDriveTokenListeners();
+  }
 }
 
-export function clearGoogleDriveAccessToken(): void {
-  if (!cachedGoogleDriveAccessToken) return;
-  cachedGoogleDriveAccessToken = null;
+export function hydratePersistedGoogleDriveToken(expectedUid?: string | null): boolean {
+  if (isGoogleDriveTokenValid()) return true;
+  const restored = readPersistedDriveTokenMeta(expectedUid);
+  if (!restored) return false;
+  cachedGoogleDriveAccessToken = restored.token;
+  cachedGoogleDriveExpiresAtMs = restored.expiresAtMs;
+  cachedGoogleDriveUid = restored.uid;
+  scheduleDrivePreExpiryRefresh();
   notifyDriveTokenListeners();
+  return true;
+}
+
+export function clearGoogleDriveAccessToken(opts?: { wipePersisted?: boolean }): void {
+  clearDrivePreExpiryTimer();
+  const had = Boolean(cachedGoogleDriveAccessToken);
+  cachedGoogleDriveAccessToken = null;
+  cachedGoogleDriveExpiresAtMs = 0;
+  if (opts?.wipePersisted !== false) {
+    cachedGoogleDriveUid = '';
+    writePersistedDriveTokenMeta(null);
+  }
+  if (had) {
+    notifyDriveTokenListeners();
+  }
 }
 
 export function subscribeGoogleDriveConnection(cb: (connected: boolean) => void): () => void {
   driveTokenListeners.add(cb);
-  cb(Boolean(cachedGoogleDriveAccessToken));
+  if (!isGoogleDriveTokenValid()) {
+    hydratePersistedGoogleDriveToken(authInstance.currentUser?.uid || null);
+  }
+  cb(isGoogleDriveTokenValid());
   return () => {
     driveTokenListeners.delete(cb);
   };
 }
 
+let gisScriptPromise: Promise<boolean> | null = null;
+
+function ensureGoogleIdentityScriptLoaded(): Promise<boolean> {
+  if (!isBrowserEnv) return Promise.resolve(false);
+  const w = window as unknown as {
+    google?: { accounts?: { oauth2?: { initTokenClient?: unknown } } };
+  };
+  if (w.google?.accounts?.oauth2?.initTokenClient) {
+    return Promise.resolve(true);
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.resolve(false);
+  }
+  if (gisScriptPromise) return gisScriptPromise;
+  gisScriptPromise = new Promise<boolean>((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[data-amh-gis="1"]');
+    if (existing) {
+      const checkTimer = window.setTimeout(() => resolve(Boolean(w.google?.accounts?.oauth2?.initTokenClient)), 2500);
+      existing.addEventListener('load', () => {
+        window.clearTimeout(checkTimer);
+        resolve(Boolean(w.google?.accounts?.oauth2?.initTokenClient));
+      }, { once: true });
+      existing.addEventListener('error', () => {
+        window.clearTimeout(checkTimer);
+        resolve(false);
+      }, { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.setAttribute('data-amh-gis', '1');
+    const timeoutId = window.setTimeout(() => {
+      resolve(Boolean(w.google?.accounts?.oauth2?.initTokenClient));
+    }, 5000);
+    script.onload = () => {
+      window.clearTimeout(timeoutId);
+      resolve(Boolean(w.google?.accounts?.oauth2?.initTokenClient));
+    };
+    script.onerror = () => {
+      window.clearTimeout(timeoutId);
+      gisScriptPromise = null;
+      resolve(false);
+    };
+    document.head.appendChild(script);
+  });
+  return gisScriptPromise;
+}
+
+/**
+ * Attempts a silent Google Identity Services (GIS) OAuth access token renewal without disturbing the user.
+ * Safe in offline mode and WebView/EXE hosts (falls back cleanly to persisted metadata or manual re-link if blocked).
+ */
+export async function requestSilentDriveTokenRefresh(): Promise<string | null> {
+  if (!isBrowserEnv || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    return null;
+  }
+  if (inFlightSilentDriveRefresh) {
+    return inFlightSilentDriveRefresh;
+  }
+  inFlightSilentDriveRefresh = (async (): Promise<string | null> => {
+    // Inside standalone EXE localhost server, check optional local loopback silent refresh endpoint first
+    if (isLocalhostOrigin() && typeof fetch !== 'undefined') {
+      try {
+        const res = await fetch('/__amh_auth_bridge/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { accessToken?: string; expiresInSec?: number };
+          if (data?.accessToken) {
+            const ttlSec = Number(data.expiresInSec) || DRIVE_DEFAULT_TTL_SEC;
+            setGoogleDriveAccessToken(data.accessToken, ttlSec, authInstance.currentUser?.uid || null);
+            return data.accessToken;
+          }
+        }
+      } catch {
+        // Endpoint absent or offline — continue gracefully
+      }
+    }
+    // Invoke interactive-free GIS token client on HTTPS browser origins where Google OAuth JS origin is authorized
+    if (!GOOGLE_OAUTH_CLIENT_ID || isLocalhostOrigin() || isNativeMobileWebView()) {
+      return null;
+    }
+    const ready = await ensureGoogleIdentityScriptLoaded();
+    if (!ready) return null;
+
+    type GisTokenResponse = {
+      access_token?: string;
+      expires_in?: number | string;
+      error?: string;
+    };
+    const w = window as unknown as {
+      google?: {
+        accounts?: {
+          oauth2?: {
+            initTokenClient?: (cfg: {
+              client_id: string;
+              scope: string;
+              prompt?: string;
+              hint?: string;
+              callback: (resp: GisTokenResponse) => void;
+              error_callback?: (err: { type?: string }) => void;
+            }) => { requestAccessToken: (overrideConfig?: { prompt?: string }) => void };
+          };
+        };
+      };
+    };
+    const initClient = w.google?.accounts?.oauth2?.initTokenClient;
+    if (!initClient) return null;
+
+    const hintEmail =
+      authInstance.currentUser?.email ||
+      readPersistedDriveTokenMeta(authInstance.currentUser?.uid || null)?.email ||
+      undefined;
+
+    return await new Promise<string | null>((resolve) => {
+      let settled = false;
+      const done = (tok: string | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(tok);
+      };
+      const timer = window.setTimeout(() => done(null), 6500);
+      try {
+        const client = initClient({
+          client_id: GOOGLE_OAUTH_CLIENT_ID,
+          scope: `email profile ${GOOGLE_DRIVE_BACKUP_SCOPE}`,
+          prompt: '',
+          ...(hintEmail ? { hint: hintEmail } : {}),
+          callback: (resp) => {
+            if (resp && !resp.error && resp.access_token) {
+              const ttlSec = Number(resp.expires_in) || DRIVE_DEFAULT_TTL_SEC;
+              setGoogleDriveAccessToken(resp.access_token, ttlSec, authInstance.currentUser?.uid);
+              done(resp.access_token);
+            } else {
+              done(null);
+            }
+          },
+          error_callback: () => done(null),
+        });
+        client.requestAccessToken({ prompt: '' });
+      } catch {
+        done(null);
+      }
+    });
+  })().finally(() => {
+    inFlightSilentDriveRefresh = null;
+  });
+  return inFlightSilentDriveRefresh;
+}
+
 if (isBrowserEnv) {
+  // Hydrate any valid cached Drive token immediately on module boot
+  hydratePersistedGoogleDriveToken(authInstance.currentUser?.uid || null);
   try {
     authInstance.onAuthStateChanged((user) => {
-      if (!user) {
-        clearGoogleDriveAccessToken();
+      if (user) {
+        hydratePersistedGoogleDriveToken(user.uid);
+      } else {
+        // Do NOT wipe a valid persisted Drive token when auth.currentUser is null
+        // (Local-Only mode or transient Firebase hydration lag). Explicit signOutUser() clears it.
+        hydratePersistedGoogleDriveToken(null);
       }
     });
   } catch {
@@ -533,6 +844,38 @@ export function formatCloudErrorArabic(error: unknown): string {
   return 'تعذر إتمام العملية السحابية مؤقتاً — يرجى المحاولة مرة أخرى.';
 }
 
+export function formatGoogleAuthErrorArabic(error: unknown): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const combined = `${code} ${msg}`;
+
+  if (/disallowed_useragent/i.test(combined)) {
+    return 'متصفح التطبيق الداخلي مقيد بواسطة Google (disallowed_useragent) — اضغط زر «فتح نافذة Google السحابية الآمنة» لإتمام الدخول عبر متصفح النظام ثم العودة تلقائياً.';
+  }
+  if (/unauthorized-domain/i.test(combined)) {
+    return 'النطاق المحلي غير مخوّل لتسجيل الدخول المباشر (unauthorized-domain) — سيُفتح متصفح النظام الخارجي لإتمام التوثيق وإعادتك تلقائياً.';
+  }
+  if (/popup-blocked/i.test(combined)) {
+    return 'تم حظر النافذة المنبثقة لتسجيل الدخول — اسمح بالنوافذ المنبثقة أو استخدم متصفح النظام الخارجي لإكمال الدخول.';
+  }
+  if (/popup-closed-by-user|cancelled-popup-request/i.test(combined)) {
+    return 'تم إغلاق نافذة تسجيل الدخول قبل إتمامها. اضغط «إعادة المحاولة» للمتابعة.';
+  }
+  if (/network-request-failed|offline|unavailable|failed to fetch|timeout|aborted/i.test(combined)) {
+    return 'تعذر الاتصال بخوادم Google — تحقق من اتصال الإنترنت ثم اضغط «إعادة المحاولة».';
+  }
+  if (/expired|invalid-credential/i.test(combined)) {
+    return 'انتهت صلاحية رمز المصادقة — يرجى الضغط على «إعادة المحاولة» لتجديد الدخول.';
+  }
+  if (msg && /[\u0600-\u06FF]/.test(msg)) {
+    return msg;
+  }
+  return 'تعذر إتمام تسجيل الدخول بحساب Google. اضغط «إعادة المحاولة» أو استخدم رمز الربط السحابي (AMH-PAIR).';
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -704,12 +1047,13 @@ export async function consumeGoogleRedirectTokens() {
   if (!result?.user) return null;
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    setGoogleDriveAccessToken(credential.accessToken);
+    setGoogleDriveAccessToken(credential.accessToken, DRIVE_DEFAULT_TTL_SEC, result.user.uid);
   }
   return {
     user: result.user,
     idToken: credential?.idToken || '',
     accessToken: credential?.accessToken || '',
+    expiresInSec: DRIVE_DEFAULT_TTL_SEC,
   };
 }
 
@@ -717,18 +1061,19 @@ export async function signInWithGoogleAndExtractTokens(forceAccountPicker = fals
   const result = await signInWithGoogle(forceAccountPicker);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    setGoogleDriveAccessToken(credential.accessToken);
+    setGoogleDriveAccessToken(credential.accessToken, DRIVE_DEFAULT_TTL_SEC, result.user.uid);
   }
   return {
     user: result.user,
     idToken: credential?.idToken || '',
     accessToken: credential?.accessToken || '',
+    expiresInSec: DRIVE_DEFAULT_TTL_SEC,
   };
 }
 
 /**
  * Reuses the existing Firebase Auth instance to grant/refresh Google Drive backup permission
- * via popup and stores the OAuth access token strictly in memory.
+ * via popup and stores the OAuth access token with expiry metadata for automatic silent renewal.
  */
 export async function connectGoogleDriveWithPopup(): Promise<string> {
   const provider = new GoogleAuthProvider();
@@ -744,24 +1089,29 @@ export async function connectGoogleDriveWithPopup(): Promise<string> {
   if (!token) {
     throw new Error('لم يتم استلام صلاحية Google Drive — يرجى المحاولة مرة أخرى.');
   }
-  setGoogleDriveAccessToken(token);
+  setGoogleDriveAccessToken(token, DRIVE_DEFAULT_TTL_SEC, result.user?.uid);
   return token;
 }
 
 export async function signInWithGoogleTokens(
   idToken?: string | null,
-  accessToken?: string | null
+  accessToken?: string | null,
+  expiresInSec = DRIVE_DEFAULT_TTL_SEC
 ) {
+  // Always persist Drive accessToken immediately so Drive backup works even if Firebase Auth is offline/local-only
+  if (accessToken) {
+    setGoogleDriveAccessToken(accessToken, expiresInSec, authInstance.currentUser?.uid || null);
+  }
   const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
   const res = await signInWithCredential(auth, credential);
   if (accessToken) {
-    setGoogleDriveAccessToken(accessToken);
+    setGoogleDriveAccessToken(accessToken, expiresInSec, res.user?.uid);
   }
   return res;
 }
 
 export async function signOutUser() {
-  clearGoogleDriveAccessToken();
+  clearGoogleDriveAccessToken({ wipePersisted: true });
   clearCachedUserSession();
   return signOut(auth);
 }

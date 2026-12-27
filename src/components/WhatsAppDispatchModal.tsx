@@ -429,19 +429,32 @@ export function WhatsAppDispatchModal({
       }
       const dispatchOneTarget = async () => {
         if (target.kind === 'invoice' && attachFullInvoiceImage) {
-          const imgDoc = await generateInvoiceImageBlob(
-            target.invoice,
-            settings,
-            settings.invoiceTemplate,
-            { parties, invoices, vouchers }
-          );
-          if (imgDoc?.blob) {
-            return sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode, {
+          let imgBlob: Blob | null = null;
+          try {
+            const imgDoc = await Promise.race([
+              generateInvoiceImageBlob(target.invoice, settings, settings.invoiceTemplate, {
+                parties,
+                invoices,
+                vouchers,
+              }),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 12_000)),
+            ]);
+            imgBlob = imgDoc?.blob || null;
+          } catch {
+            imgBlob = null;
+          }
+          if (imgBlob) {
+            const imgRes = await sendBackgroundWaImage(phone, imgBlob, message, activeCode, {
               recipientLabel,
               title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
               attachmentLabel: `صورة ${docTitle}`,
             });
+            if (imgRes.ok || imgRes.cancelledByUser) return imgRes;
           }
+          // Automatic text fallback so customer always receives invoice notification
+          return sendBackgroundWaMessage(phone, message, activeCode, {
+            skipConfirm: true,
+          });
         }
         return sendBackgroundWaMessage(phone, message, activeCode, {
           recipientLabel,
@@ -510,16 +523,27 @@ export function WhatsAppDispatchModal({
       try {
         let res: { ok: boolean; phone: string; messageId?: string; error?: string };
         if (target.kind === 'invoice' && attachFullInvoiceImage) {
-          const imgDoc = await generateInvoiceImageBlob(
-            target.invoice,
-            settings,
-            settings.invoiceTemplate,
-            { parties, invoices, vouchers }
-          );
-          if (imgDoc?.blob) {
-            res = await sendBackgroundWaImage(phone, imgDoc.blob, message, activeCode, {
+          let imgBlob: Blob | null = null;
+          try {
+            const imgDoc = await Promise.race([
+              generateInvoiceImageBlob(target.invoice, settings, settings.invoiceTemplate, {
+                parties,
+                invoices,
+                vouchers,
+              }),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 12_000)),
+            ]);
+            imgBlob = imgDoc?.blob || null;
+          } catch {
+            imgBlob = null;
+          }
+          if (imgBlob) {
+            res = await sendBackgroundWaImage(phone, imgBlob, message, activeCode, {
               skipConfirm: true,
             });
+            if (!res.ok) {
+              res = await sendBackgroundWaMessage(phone, message, activeCode, { skipConfirm: true });
+            }
           } else {
             res = await sendBackgroundWaMessage(phone, message, activeCode, { skipConfirm: true });
           }

@@ -6,20 +6,20 @@
     --font-sans: 'Cairo', 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;
     --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
 
-    /* Architectural Graphite Gray & Metallic Gold Palette */
-    --bg-obsidian: #111214;
-    --bg-surface: #181A1E;
-    --bg-surface-2: #21242A;
-    --bg-surface-3: #2B2F37;
-    --border-steel: #343842;
-    --border-steel-strong: #484E5C;
+    /* Obsidian-Gold Pro Desktop ERP Palette */
+    --bg-obsidian: #0B0D11;
+    --bg-surface: #12161F;
+    --bg-surface-2: #171C28;
+    --bg-surface-3: #1E2434;
+    --border-steel: rgba(255, 255, 255, 0.08);
+    --border-steel-strong: #2A3244;
     --text-pearl: #F8F9FA;
     --text-silver: #D5D9E2;
     --text-muted: #9BA2B0;
-    --gold-bright: #F4D87B;
-    --gold-primary: #D9B23B;
+    --gold-bright: #E5C158;
+    --gold-primary: #D4AF37;
     --gold-deep: #B89122;
-    --gold-ink: #111214;
+    --gold-ink: #0B0D11;
 
     /* Unified Design Tokens: Radius Harmony & Semantic Surfaces */
     --radius-card: 14px;
@@ -30,8 +30,8 @@
   }
 
   html.theme-dark-gold {
-    --surface-elevated: #181A1E;
-    --divider-hairline: rgba(255, 255, 255, 0.08);
+    --surface-elevated: #12161F;
+    --divider-hairline: rgba(255, 255, 255, 0.07);
   }
 
   html.theme-classic {
@@ -151,7 +151,7 @@
 
   html.theme-dark-gold,
   html.theme-dark-gold body {
-    background-color: #111214;
+    background-color: #0B0D11;
     color: #F8F9FA;
     color-scheme: dark;
   }
@@ -283,13 +283,15 @@
     white-space: nowrap;
   }
 
-  /* Desktop ERP Table Ergonomics: Sticky Headers/Totals, Subtle Zebra, Gold Hover */
+  /* Desktop ERP Table Ergonomics: Sticky Glass-Blur Headers/Totals, Subtle Zebra, Gold Hover */
   @media (min-width: 1024px) {
     #root .overflow-y-auto table > thead > tr > th,
     #root .overflow-auto table > thead > tr > th {
       position: sticky;
       top: 0;
       z-index: 6;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
     }
 
     #root .overflow-y-auto table > tfoot > tr > td,
@@ -302,11 +304,11 @@
     }
 
     html.theme-dark-gold #root table tbody tr:nth-child(even) {
-      background-color: rgba(255, 255, 255, 0.02);
+      background-color: rgba(255, 255, 255, 0.018);
     }
 
     html.theme-dark-gold #root table tbody tr:hover {
-      background-color: rgba(217, 178, 59, 0.075);
+      background-color: rgba(212, 175, 55, 0.085);
     }
 
     html.theme-classic #root table tbody tr:nth-child(even) {
@@ -375,36 +377,40 @@
     accent-color: #D9B23B;
   }
 
-  /* Normalize legacy dark-blue shell tokens into pure neutral Graphite Grays */
+  /* Normalize shell & card tokens into Obsidian-Gold Pro surfaces (#0B0D11 / #12161F / #171C28) */
   html.theme-dark-gold .bg-\[\#080A0F\],
   html.theme-dark-gold .bg-\[\#090C12\],
-  html.theme-dark-gold .bg-\[\#072145\] {
-    background-color: #111214 !important;
+  html.theme-dark-gold .bg-\[\#072145\],
+  html.theme-dark-gold .bg-\[\#111214\] {
+    background-color: #0B0D11 !important;
   }
 
   html.theme-dark-gold .bg-\[\#0C0F17\],
   html.theme-dark-gold .bg-\[\#0D111A\],
   html.theme-dark-gold .bg-\[\#0D1119\],
-  html.theme-dark-gold .bg-\[\#11151E\] {
-    background-color: #181A1E !important;
+  html.theme-dark-gold .bg-\[\#11151E\],
+  html.theme-dark-gold .bg-\[\#181A1E\] {
+    background-color: #12161F !important;
   }
 
   html.theme-dark-gold .bg-\[\#141925\],
   html.theme-dark-gold .bg-\[\#151B28\],
-  html.theme-dark-gold .bg-\[\#161C28\] {
-    background-color: #21242A !important;
+  html.theme-dark-gold .bg-\[\#161C28\],
+  html.theme-dark-gold .bg-\[\#21242A\] {
+    background-color: #171C28 !important;
   }
 
   html.theme-dark-gold .bg-\[\#1C2333\],
   html.theme-dark-gold .bg-\[\#1E2636\],
-  html.theme-dark-gold .bg-\[\#1E2638\] {
-    background-color: #2B2F37 !important;
+  html.theme-dark-gold .bg-\[\#1E2638\],
+  html.theme-dark-gold .bg-\[\#2B2F37\] {
+    background-color: #1E2434 !important;
   }
 
   html.theme-dark-gold .hover\:bg-\[\#1C2333\]:hover,
   html.theme-dark-gold .hover\:bg-\[\#1E2636\]:hover,
   html.theme-dark-gold .hover\:bg-\[\#1E2638\]:hover {
-    background-color: #30353F !important;
+    background-color: #232A3C !important;
   }
 
   /* Surface Mapping across All Modules (Excludes White Paper Print Previews) */
@@ -416,17 +422,21 @@
   html.theme-dark-gold .bg-\[\#F4F6F8\],
   html.theme-dark-gold .bg-\[\#F8FAFC\],
   html.theme-dark-gold .bg-\[\#F8FAFD\] {
-    background-color: #181A1E !important;
+    background-color: #171C28 !important;
     color: #F8F9FA;
   }
 
   html.theme-dark-gold .bg-slate-50,
+  html.theme-dark-gold .bg-slate-50\/25,
+  html.theme-dark-gold .bg-slate-50\/30,
   html.theme-dark-gold .bg-slate-50\/40,
   html.theme-dark-gold .bg-slate-50\/50,
   html.theme-dark-gold .bg-slate-50\/60,
   html.theme-dark-gold .bg-slate-50\/70,
+  html.theme-dark-gold .bg-slate-50\/75,
   html.theme-dark-gold .bg-slate-50\/80,
   html.theme-dark-gold .bg-slate-50\/90,
+  html.theme-dark-gold .bg-slate-50\/95,
   html.theme-dark-gold .bg-\[\#F0F4F9\],
   html.theme-dark-gold .bg-\[\#EEF3FA\] {
     background-color: #202329 !important;
@@ -436,6 +446,7 @@
   html.theme-dark-gold .bg-slate-100,
   html.theme-dark-gold .bg-slate-100\/60,
   html.theme-dark-gold .bg-slate-100\/70,
+  html.theme-dark-gold .bg-slate-100\/75,
   html.theme-dark-gold .bg-slate-100\/80,
   html.theme-dark-gold .bg-slate-100\/90,
   html.theme-dark-gold .bg-slate-200,
@@ -464,6 +475,7 @@
   html.theme-dark-gold .bg-sky-50\/50,
   html.theme-dark-gold .bg-sky-50\/60,
   html.theme-dark-gold .bg-sky-50\/70,
+  html.theme-dark-gold .bg-sky-50\/75,
   html.theme-dark-gold .bg-sky-50\/80,
   html.theme-dark-gold .bg-sky-50\/90,
   html.theme-dark-gold .bg-sky-100,
@@ -498,6 +510,7 @@
   html.theme-dark-gold .bg-indigo-50\/50,
   html.theme-dark-gold .bg-indigo-50\/60,
   html.theme-dark-gold .bg-indigo-50\/70,
+  html.theme-dark-gold .bg-indigo-50\/75,
   html.theme-dark-gold .bg-indigo-50\/80,
   html.theme-dark-gold .bg-indigo-100,
   html.theme-dark-gold .bg-violet-50,
@@ -512,6 +525,7 @@
   html.theme-dark-gold .bg-emerald-50\/50,
   html.theme-dark-gold .bg-emerald-50\/60,
   html.theme-dark-gold .bg-emerald-50\/70,
+  html.theme-dark-gold .bg-emerald-50\/75,
   html.theme-dark-gold .bg-emerald-50\/80,
   html.theme-dark-gold .bg-emerald-50\/90,
   html.theme-dark-gold .bg-emerald-100,
@@ -538,6 +552,7 @@
   html.theme-dark-gold .bg-rose-50\/40,
   html.theme-dark-gold .bg-rose-50\/50,
   html.theme-dark-gold .bg-rose-50\/70,
+  html.theme-dark-gold .bg-rose-50\/75,
   html.theme-dark-gold .bg-rose-50\/90,
   html.theme-dark-gold .bg-rose-100,
   html.theme-dark-gold .bg-rose-200 {
@@ -789,23 +804,23 @@
     color: #181A1E !important;
   }
 
-  /* Crisp Graphite & Gold Table Styling (Dark Mode) */
+  /* Crisp Obsidian & Gold Table Styling (Dark Mode) */
   html.theme-dark-gold table thead th {
-    color: #ECCB5F !important;
-    background-color: #1E2127 !important;
-    border-color: #343842 !important;
+    color: #E5C158 !important;
+    background-color: rgba(23, 28, 40, 0.92) !important;
+    border-color: rgba(255, 255, 255, 0.08) !important;
   }
 
   html.theme-dark-gold table tbody tr:nth-child(even) {
-    background-color: rgba(255, 255, 255, 0.02);
+    background-color: rgba(255, 255, 255, 0.018);
   }
 
   html.theme-dark-gold table tbody tr:hover {
-    background-color: rgba(217, 178, 59, 0.08) !important;
+    background-color: rgba(212, 175, 55, 0.085) !important;
   }
 
   html.theme-dark-gold table tbody td {
-    border-color: #2A2E37;
+    border-color: rgba(255, 255, 255, 0.06);
   }
 
   /* ==========================================================================
@@ -1140,16 +1155,16 @@
   }
 
   html.theme-dark-gold .erp-status-bar {
-    background-color: #14161A;
+    background-color: #0B0D11;
     color: #C4C9D4;
-    border-top: 1px solid rgba(217, 178, 59, 0.3);
-    font-weight: 700;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    font-weight: 600;
   }
   html.theme-classic .erp-status-bar {
-    background-color: #23262D !important;
+    background-color: #1E2434 !important;
     color: #E5E7EB !important;
-    border-top: 1.5px solid #B88E1A !important;
-    font-weight: 700;
+    border-top: 1px solid rgba(212, 175, 55, 0.4) !important;
+    font-weight: 600;
   }
 
   .no-scrollbar::-webkit-scrollbar {
@@ -1342,10 +1357,10 @@
      COHESIVE AMH EXECUTIVE SURFACES, HEADER CONTROLS & SMOOTH MICRO-INTERACTIONS
      ============================================================================ */
   html.theme-dark-gold .amh-card {
-    background-color: #181A1E;
-    border-color: #343842;
+    background-color: #171C28;
+    border-color: rgba(255, 255, 255, 0.08);
     color: #F8F9FA;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 8px 24px -8px rgba(0, 0, 0, 0.45);
   }
   html.theme-classic .amh-card {
     background-color: #FFFFFF;
@@ -1355,9 +1370,10 @@
   }
 
   html.theme-dark-gold .amh-card-sub {
-    background-color: #202329;
-    border-color: #343842;
+    background-color: #12161F;
+    border-color: rgba(255, 255, 255, 0.075);
     color: #F8F9FA;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
   }
   html.theme-classic .amh-card-sub {
     background-color: #F6F7F9;
@@ -1380,19 +1396,19 @@
 
   /* Consistent theme-aware header shell & control buttons */
   html.theme-dark-gold .amh-top-header {
-    background-color: rgba(24, 26, 30, 0.96);
-    border-color: rgba(217, 178, 59, 0.28);
-    backdrop-filter: blur(8px);
+    background-color: rgba(18, 22, 31, 0.94);
+    border-color: rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(12px);
   }
   html.theme-classic .amh-top-header {
     background-color: rgba(255, 255, 255, 0.96);
     border-color: #D5D9E0;
-    backdrop-filter: blur(8px);
+    backdrop-filter: blur(12px);
   }
 
   html.theme-dark-gold .amh-shortcut-strip {
-    background-color: #14161A;
-    border-color: #2A2E37;
+    background-color: #0E1118;
+    border-color: rgba(255, 255, 255, 0.06);
   }
   html.theme-classic .amh-shortcut-strip {
     background-color: #F4F5F7;
@@ -1419,6 +1435,70 @@
     background-color: #EAECEF;
     border-color: #B88E1A;
     color: #8E670B;
+  }
+
+  /* Professional F1–F12 executive shortcut tab strip */
+  .amh-shortcut-tab {
+    position: relative;
+    border-width: 1px;
+    border-style: solid;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  }
+  html.theme-dark-gold .amh-shortcut-tab {
+    background-color: rgba(255, 255, 255, 0.025);
+    border-color: rgba(255, 255, 255, 0.065);
+    color: #C7CEDB;
+  }
+  html.theme-dark-gold .amh-shortcut-tab:hover {
+    background-color: rgba(212, 175, 55, 0.09);
+    border-color: rgba(212, 175, 55, 0.34);
+    color: #F4D87B;
+  }
+  html.theme-dark-gold .amh-shortcut-tab-active {
+    background: linear-gradient(180deg, rgba(212, 175, 55, 0.16) 0%, rgba(212, 175, 55, 0.06) 100%);
+    border-color: rgba(212, 175, 55, 0.48);
+    color: #F4D87B;
+    box-shadow: inset 0 -2px 0 #D4AF37, 0 2px 10px -4px rgba(212, 175, 55, 0.35);
+  }
+  html.theme-classic .amh-shortcut-tab {
+    background-color: #FFFFFF;
+    border-color: #DCE0E8;
+    color: #374151;
+  }
+  html.theme-classic .amh-shortcut-tab:hover {
+    background-color: #FEF9E7;
+    border-color: rgba(184, 142, 26, 0.45);
+    color: #7A5605;
+  }
+  html.theme-classic .amh-shortcut-tab-active {
+    background-color: #FEF5D4;
+    border-color: #C89B1E;
+    color: #6B4A04;
+    box-shadow: inset 0 -2px 0 #B88E1A;
+  }
+  .amh-shortcut-key {
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+  }
+  html.theme-dark-gold .amh-shortcut-key {
+    background-color: rgba(212, 175, 55, 0.12);
+    border: 1px solid rgba(212, 175, 55, 0.3);
+    color: #ECCB5F;
+  }
+  html.theme-classic .amh-shortcut-key {
+    background-color: #F3F4F6;
+    border: 1px solid #D1D5DB;
+    color: #7A5605;
+  }
+  html.theme-dark-gold .amh-shortcut-tab-active .amh-shortcut-key {
+    background-color: #D4AF37;
+    border-color: #E5C158;
+    color: #0B0D11;
+  }
+  html.theme-classic .amh-shortcut-tab-active .amh-shortcut-key {
+    background-color: #B88E1A;
+    border-color: #9A740F;
+    color: #FFFFFF;
   }
 
   /* Dual-Theme Safe Gold Ink, Version Badge, Dividers, WA Warn & Mobile Sync Bar */
@@ -1889,63 +1969,55 @@
   }
 
   /* ============================================================================
-     TOP-DOCKED HORIZONTAL SCROLL PROGRESS BAR (بروقراس عرضي أعلى الشاشة)
+     SLEEK AUTO-HIDING VERTICAL SCROLL PROGRESS BAR (بروقرس بار عمودي مخفي وأنيق)
      ============================================================================ */
-  html.theme-dark-gold .amh-top-edge-rail {
-    background-color: rgba(17, 18, 20, 0.85);
-    border-bottom: 1px solid rgba(217, 178, 59, 0.22);
-  }
-
-  html.theme-classic .amh-top-edge-rail {
-    background-color: rgba(243, 244, 246, 0.9);
-    border-bottom: 1px solid rgba(201, 162, 52, 0.35);
-  }
-
-  html.theme-dark-gold .amh-hscroll-dock {
-    background-color: rgba(24, 26, 30, 0.94);
-    border-color: rgba(217, 178, 59, 0.45);
+  html.theme-dark-gold .amh-vscroll-badge {
+    background-color: rgba(18, 22, 31, 0.94);
+    border-color: rgba(212, 175, 55, 0.42);
     color: #F4D87B;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
     backdrop-filter: blur(8px);
   }
 
-  html.theme-classic .amh-hscroll-dock {
+  html.theme-classic .amh-vscroll-badge {
     background-color: rgba(255, 255, 255, 0.95);
     border-color: #C9A234;
     color: #7D5508;
-    box-shadow: 0 6px 18px rgba(17, 18, 20, 0.14);
+    box-shadow: 0 6px 16px rgba(17, 18, 20, 0.14);
     backdrop-filter: blur(8px);
   }
 
   html.theme-dark-gold .amh-scroll-rail {
-    background-color: rgba(52, 56, 66, 0.72);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    background-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
   }
 
   html.theme-classic .amh-scroll-rail {
-    background-color: rgba(156, 163, 175, 0.4);
-    box-shadow: inset 0 0 0 1px rgba(17, 18, 20, 0.08);
+    background-color: rgba(156, 163, 175, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(17, 18, 20, 0.06);
   }
 
   html.theme-dark-gold .amh-scroll-fill,
-  html.theme-dark-gold .amh-scroll-fill-h {
-    background: linear-gradient(90deg, #B48A18 0%, #D9B23B 55%, #F6E08E 100%);
-    box-shadow: 0 0 8px rgba(217, 178, 59, 0.38);
+  html.theme-dark-gold .amh-scroll-fill-h,
+  html.theme-dark-gold .amh-scroll-fill-v {
+    background: linear-gradient(180deg, #B48A18 0%, #D9B23B 55%, #F6E08E 100%);
+    box-shadow: 0 0 10px rgba(217, 178, 59, 0.42);
   }
 
   html.theme-classic .amh-scroll-fill,
-  html.theme-classic .amh-scroll-fill-h {
-    background: linear-gradient(90deg, #2B2F37 0%, #A97E12 55%, #D9B23B 100%);
+  html.theme-classic .amh-scroll-fill-h,
+  html.theme-classic .amh-scroll-fill-v {
+    background: linear-gradient(180deg, #2B2F37 0%, #A97E12 55%, #D9B23B 100%);
   }
 
   html.theme-dark-gold .amh-scroll-thumb {
     background-color: #F6E08E;
-    box-shadow: 0 0 0 2px #181A1E, 0 0 8px rgba(217, 178, 59, 0.6);
+    box-shadow: 0 0 0 1.5px #0B0D11, 0 0 10px rgba(217, 178, 59, 0.7);
   }
 
   html.theme-classic .amh-scroll-thumb {
     background-color: #B48A18;
-    box-shadow: 0 0 0 2px #FFFFFF, 0 1px 4px rgba(17, 18, 20, 0.25);
+    box-shadow: 0 0 0 1.5px #FFFFFF, 0 1px 4px rgba(17, 18, 20, 0.25);
   }
 
   html.theme-dark-gold .amh-scroll-percent {
@@ -2130,6 +2202,57 @@ html.theme-classic ::-webkit-scrollbar-thumb:hover {
   animation: amhFlipFromRight 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes amhSkeletonPulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.amh-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(212, 175, 55, 0.09) 50%,
+    rgba(255, 255, 255, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: amhSkeletonPulse 1.4s ease-in-out infinite;
+}
+
+html.theme-classic .amh-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(15, 23, 42, 0.05) 25%,
+    rgba(212, 175, 55, 0.14) 50%,
+    rgba(15, 23, 42, 0.05) 75%
+  );
+  background-size: 200% 100%;
+}
+
+@keyframes amhToastSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes amhToastProgressShrink {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+.amh-toast-in {
+  animation: amhToastSlideIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.amh-toast-progress {
+  transform-origin: right center;
+  animation: amhToastProgressShrink 4200ms linear forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .amh-tab-reveal,
   .amh-popover-enter,
@@ -2138,7 +2261,10 @@ html.theme-classic ::-webkit-scrollbar-thumb:hover {
   .amh-sheet-up,
   .amh-backdrop-fade,
   .amh-flip-next,
-  .amh-flip-prev {
+  .amh-flip-prev,
+  .amh-toast-in,
+  .amh-skeleton,
+  .amh-toast-progress {
     animation: none !important;
     transform: none !important;
   }

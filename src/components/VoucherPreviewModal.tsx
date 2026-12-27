@@ -136,12 +136,20 @@ export function VoucherPreviewModal({
 
   useEffect(() => {
     document.body.classList.add('amh-modal-print');
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
     return () => {
+      window.removeEventListener('keydown', handleEsc);
       if (document.querySelectorAll('.amh-print-portal').length <= 1) {
         document.body.classList.remove('amh-modal-print');
       }
     };
-  }, []);
+  }, [onClose]);
 
   useEffect(() => {
     if (!autoPrint || autoPrintedRef.current) return;

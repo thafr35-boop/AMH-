@@ -58,13 +58,13 @@ function loadInitialStatusHint(): BackgroundWaStatus {
     if (parsed && parsed.hasSavedSession) {
       return {
         ...DEFAULT_STATUS,
-        status: parsed.connected ? 'connecting' : 'disconnected',
+        status: 'disconnected',
         connected: false,
         connectedPhone: typeof parsed.connectedPhone === 'string' ? parsed.connectedPhone : null,
         connectedName: typeof parsed.connectedName === 'string' ? parsed.connectedName : null,
         hasSavedSession: true,
         cloudBacked: Boolean(parsed.cloudBacked),
-        reconnecting: Boolean(parsed.connected || parsed.hasSavedSession),
+        reconnecting: false,
       };
     }
   } catch {
@@ -102,6 +102,30 @@ let authListenerInitialized = false;
 let keepaliveTimer: number | null = null;
 let lifecycleListenersBound = false;
 let lastRefreshAt = 0;
+let consecutiveStatusFailures = 0;
+let connectingStartedClientAt = 0;
+
+const WA_AUTH_GATE_ERROR =
+  'الخادم السحابي المربوط هو رابط معاينة محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز أو الأندرويد. يرجى نشر التطبيق أولاً (Publish) ثم تثبيت النسخة المحدثة أو ربط واتساب من الرابط المنشور العام.';
+
+function applyStatusFailure(errorMessage: string, forceStopSpinner = false): BackgroundWaStatus {
+  consecutiveStatusFailures += 1;
+  // Never drop an actively connected session on a single transient network blip
+  if (latestStatus.connected && !forceStopSpinner && consecutiveStatusFailures < 2) {
+    return latestStatus;
+  }
+  // Always preserve hasSavedSession, connectedPhone, connectedName, and cloudBacked (ZERO DATA LOSS)
+  return updateStatus(
+    {
+      ...latestStatus,
+      connected: latestStatus.connected && !forceStopSpinner && consecutiveStatusFailures < 2,
+      status: 'disconnected',
+      reconnecting: false,
+      lastError: errorMessage,
+    },
+    false
+  );
+}
 
 function isEmbeddedLocalDesktopServer(): boolean {
   if (typeof window === 'undefined') return false;
@@ -114,7 +138,13 @@ function isEmbeddedLocalDesktopServer(): boolean {
   return params.get('embedded') === '1' && (host === 'localhost' || host === '127.0.0.1');
 }
 
+let resolvedDesktopCloudOrigin: string | null = null;
+let desktopCloudOriginPromise: Promise<string> | null = null;
+
 function getRemoteCloudOrigin(): string {
+  if (resolvedDesktopCloudOrigin && /^https?:\/\//i.test(resolvedDesktopCloudOrigin)) {
+    return resolvedDesktopCloudOrigin;
+  }
   if (typeof window !== 'undefined') {
     const customOrigin = (window as unknown as { __AMH_CLOUD_ORIGIN__?: unknown }).__AMH_CLOUD_ORIGIN__;
     if (typeof customOrigin === 'string' && /^https?:\/\//i.test(customOrigin.trim())) {
@@ -122,6 +152,40 @@ function getRemoteCloudOrigin(): string {
     }
   }
   return FALLBACK_REMOTE_ORIGIN;
+}
+
+async function resolveLiveCloudOrigin(): Promise<string> {
+  if (!isEmbeddedLocalDesktopServer()) {
+    return getRemoteCloudOrigin();
+  }
+  if (resolvedDesktopCloudOrigin) {
+    return resolvedDesktopCloudOrigin;
+  }
+  if (desktopCloudOriginPromise) {
+    return desktopCloudOriginPromise;
+  }
+  desktopCloudOriginPromise = (async () => {
+    try {
+      const res = await fetchWithTimeout('/__amh_config', { method: 'GET', cache: 'no-store' }, 1500);
+      if (res.ok) {
+        const cfg = (await res.json()) as { cloudOrigin?: unknown };
+        const candidate = typeof cfg?.cloudOrigin === 'string' ? cfg.cloudOrigin.trim().replace(/\/+$/, '') : '';
+        if (/^https?:\/\//i.test(candidate)) {
+          resolvedDesktopCloudOrigin = candidate;
+          if (typeof window !== 'undefined') {
+            (window as unknown as { __AMH_CLOUD_ORIGIN__?: string }).__AMH_CLOUD_ORIGIN__ = candidate;
+          }
+          return candidate;
+        }
+      }
+    } catch {
+      // keep fallback
+    } finally {
+      desktopCloudOriginPromise = null;
+    }
+    return getRemoteCloudOrigin();
+  })();
+  return desktopCloudOriginPromise;
 }
 
 /**
@@ -296,6 +360,37 @@ async function waitForAuthReady(): Promise<void> {
 
 let lastForcedTokenRefreshAt = 0;
 const TOKEN_PROACTIVE_REFRESH_MS = 40 * 60 * 1000;
+const WA_REFRESH_TOKEN_MEM = new Map<string, string>();
+
+function resolvePersistedRefreshToken(uid: string, liveRefresh?: string | null): string {
+  const cleanLive = typeof liveRefresh === 'string' ? liveRefresh.trim() : '';
+  const key = `amh_wa_refresh_tok_v1_${uid}`;
+  if (cleanLive) {
+    WA_REFRESH_TOKEN_MEM.set(uid, cleanLive);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(key, cleanLive);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    return cleanLive;
+  }
+  const mem = WA_REFRESH_TOKEN_MEM.get(uid);
+  if (mem) return mem;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(key) || '';
+      if (stored.trim()) {
+        WA_REFRESH_TOKEN_MEM.set(uid, stored.trim());
+        return stored.trim();
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return '';
+}
 
 async function buildAuthHeaders(forceRefresh = false): Promise<Record<string, string> | null> {
   if (!auth.currentUser) {
@@ -317,8 +412,9 @@ async function buildAuthHeaders(forceRefresh = false): Promise<Record<string, st
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     };
-    if (typeof user.refreshToken === 'string' && user.refreshToken.trim()) {
-      headers['X-AMH-Refresh-Token'] = user.refreshToken.trim();
+    const persistedRefresh = resolvePersistedRefreshToken(user.uid, user.refreshToken);
+    if (persistedRefresh) {
+      headers['X-AMH-Refresh-Token'] = persistedRefresh;
     }
     return headers;
   } catch {
@@ -347,15 +443,53 @@ async function authedFetch(
 ): Promise<Response | null> {
   const headers = await buildAuthHeaders(false);
   if (!headers) return null;
-  const url = resolveWaApiUrl(endpoint);
-  let res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs);
-  if (res.status === 401) {
-    const refreshed = await buildAuthHeaders(true);
-    if (refreshed) {
-      res = await fetchWithTimeout(url, { ...init, headers: refreshed }, timeoutMs);
+
+  const isLocalProxy = isEmbeddedLocalDesktopServer();
+  const primaryUrl = resolveWaApiUrl(endpoint);
+  const liveOrigin = isLocalProxy ? await resolveLiveCloudOrigin() : getRemoteCloudOrigin();
+  const directCloudUrl = `${liveOrigin}${endpoint}`;
+  const canFallbackDirect = isLocalProxy && directCloudUrl !== primaryUrl;
+
+  const execute = async (url: string, reqHeaders: Record<string, string>): Promise<Response> => {
+    let res = await fetchWithTimeout(url, { ...init, headers: reqHeaders }, timeoutMs);
+    if (res.status === 401) {
+      const refreshed = await buildAuthHeaders(true);
+      if (refreshed) {
+        res = await fetchWithTimeout(url, { ...init, headers: refreshed }, timeoutMs);
+      }
     }
+    return res;
+  };
+
+  try {
+    const primaryRes = await execute(primaryUrl, headers);
+    if (
+      canFallbackDirect &&
+      (primaryRes.status === 502 || primaryRes.status === 503 || primaryRes.status === 504)
+    ) {
+      if (primaryRes.status === 502) {
+        try {
+          const parsed = (await primaryRes.clone().json()) as { authGate?: boolean } | null;
+          if (parsed?.authGate) {
+            return primaryRes;
+          }
+        } catch {
+          // continue to direct fallback
+        }
+      }
+      try {
+        return await execute(directCloudUrl, headers);
+      } catch {
+        return primaryRes;
+      }
+    }
+    return primaryRes;
+  } catch (primaryErr) {
+    if (canFallbackDirect) {
+      return await execute(directCloudUrl, headers);
+    }
+    throw primaryErr;
   }
-  return res;
 }
 
 export async function fetchBackgroundWaStatus(): Promise<BackgroundWaStatus> {
@@ -369,14 +503,87 @@ export async function fetchBackgroundWaStatus(): Promise<BackgroundWaStatus> {
       },
       15_000
     );
-    if (!res || !res.ok) return latestStatus;
-    const data = (await res.json()) as BackgroundWaStatus;
+    if (!res) {
+      connectingStartedClientAt = 0;
+      if (latestStatus.hasSavedSession || latestStatus.status === 'connecting' || latestStatus.reconnecting) {
+        return applyStatusFailure(
+          'يرجى تسجيل الدخول بحساب Google أولاً لاستعادة ربط واتساب المحفوظ بالخلفية.',
+          true
+        );
+      }
+      return latestStatus;
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    const looksLikeHtmlAuthGate =
+      res.redirected ||
+      contentType.includes('text/html') ||
+      /__cookie_check|applet-auth-bridge|<!doctype html|<html/i.test(rawText.slice(0, 512));
+
+    let data: (BackgroundWaStatus & { error?: string; authGate?: boolean }) | null = null;
+    try {
+      data = rawText
+        ? (JSON.parse(rawText) as BackgroundWaStatus & { error?: string; authGate?: boolean })
+        : null;
+    } catch {
+      connectingStartedClientAt = 0;
+      if (looksLikeHtmlAuthGate) {
+        return applyStatusFailure(WA_AUTH_GATE_ERROR, true);
+      }
+      return applyStatusFailure(
+        res.status >= 500
+          ? 'خادم واتساب السحابي مشغول أو قيد التشغيل حالياً — جلستك محفوظة، اضغط «تنشيط الاتصال الآن» للمحاولة مجدداً.'
+          : `استجابة غير متوقعة من خادم واتساب (HTTP ${res.status}).`,
+        !latestStatus.connected
+      );
+    }
+
+    if (!res.ok || !data) {
+      connectingStartedClientAt = 0;
+      if (data?.authGate) {
+        return applyStatusFailure(data.error || WA_AUTH_GATE_ERROR, true);
+      }
+      const errMsg =
+        data?.error ||
+        (res.status === 401
+          ? 'انتهت جلسة تسجيل الدخول — يرجى إعادة تسجيل الدخول بحساب Google لاستعادة ربط واتساب المحفوظ.'
+          : res.status >= 500
+            ? 'خادم واتساب السحابي غير متاح مؤقتاً — جلستك محفوظة، اضغط «تنشيط الاتصال الآن» للمحاولة مجدداً.'
+            : `تعذر التحقق من حالة واتساب بالخلفية (HTTP ${res.status}).`);
+      return applyStatusFailure(errMsg, Boolean(data?.authGate || res.status === 401 || !latestStatus.connected));
+    }
+
+    consecutiveStatusFailures = 0;
+    if (data.connected || data.status !== 'connecting') {
+      connectingStartedClientAt = 0;
+    } else if (data.hasSavedSession) {
+      if (connectingStartedClientAt === 0) {
+        connectingStartedClientAt = Date.now();
+      } else if (Date.now() - connectingStartedClientAt > 35_000 && !data.lastError) {
+        data = {
+          ...data,
+          status: 'disconnected',
+          reconnecting: false,
+          lastError:
+            'تأخرت استعادة جلسة واتساب المحفوظة من الخادم السحابي. جلستك محفوظة ولن تُمسح — اضغط «تنشيط الاتصال الآن» لإعادة المحاولة.',
+        };
+      }
+    }
+
     const confirmedUnlinked =
       !data.connected && !data.hasSavedSession && data.status === 'disconnected';
     return updateStatus(data, confirmedUnlinked);
-  } catch {
-    // Never flip an active/saved session to disconnected on a transient network blip
-    return latestStatus;
+  } catch (err) {
+    connectingStartedClientAt = 0;
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(err.message));
+    const msg = isOffline
+      ? 'لا يوجد اتصال بالإنترنت حالياً — جلستك محفوظة وسيُعاد التنشيط فور عودة الشبكة.'
+      : isAbort
+        ? 'انتهت مهلة التحقق من خادم واتساب السحابي — جلستك محفوظة، اضغط «تنشيط الاتصال الآن» لإعادة المحاولة.'
+        : 'تعذر الوصول إلى خادم واتساب السحابي حالياً — جلستك محفوظة، تحقق من الاتصال أو اضغط «تنشيط الاتصال الآن».';
+    return applyStatusFailure(msg, !latestStatus.connected);
   }
 }
 
@@ -386,6 +593,7 @@ export async function connectBackgroundWa(options?: {
   forceQr?: boolean;
 }): Promise<BackgroundWaStatus> {
   ensureAuthWatcher();
+  connectingStartedClientAt = Date.now();
   if (options?.reset || (!latestStatus.hasSavedSession && (options?.pairingPhone || options?.forceQr))) {
     updateStatus(
       {
@@ -397,6 +605,13 @@ export async function connectBackgroundWa(options?: {
       },
       Boolean(options?.reset)
     );
+  } else if (latestStatus.hasSavedSession && !latestStatus.connected) {
+    updateStatus({
+      ...latestStatus,
+      status: 'connecting',
+      reconnecting: true,
+      lastError: null,
+    });
   }
   try {
     const res = await authedFetch(
@@ -405,32 +620,142 @@ export async function connectBackgroundWa(options?: {
         method: 'POST',
         body: JSON.stringify(options || {}),
       },
-      25_000
+      45_000
     );
     if (!res) {
+      connectingStartedClientAt = 0;
       return updateStatus({
         ...latestStatus,
+        status: latestStatus.connected ? latestStatus.status : 'disconnected',
+        reconnecting: false,
         lastError: 'يرجى تسجيل الدخول بحساب Google أولاً لتفعيل إرسال واتساب التلقائي بالخلفية.',
       });
     }
-    const data = (await res.json()) as BackgroundWaStatus & { error?: string };
-    if (!res.ok) {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    const looksLikeHtmlAuthGate =
+      res.redirected ||
+      contentType.includes('text/html') ||
+      /__cookie_check|applet-auth-bridge|<!doctype html|<html/i.test(rawText.slice(0, 512));
+    let data: (BackgroundWaStatus & { error?: string; authGate?: boolean }) | null = null;
+    try {
+      data = rawText
+        ? (JSON.parse(rawText) as BackgroundWaStatus & { error?: string; authGate?: boolean })
+        : null;
+    } catch {
+      connectingStartedClientAt = 0;
+      if (looksLikeHtmlAuthGate) {
+        return updateStatus({
+          ...latestStatus,
+          status: latestStatus.connected ? latestStatus.status : 'disconnected',
+          reconnecting: false,
+          lastError: WA_AUTH_GATE_ERROR,
+        });
+      }
       return updateStatus({
         ...latestStatus,
-        lastError: data.error || 'تعذر بدء ربط واتساب بالخلفية.',
+        status: latestStatus.connected ? latestStatus.status : 'disconnected',
+        reconnecting: false,
+        lastError:
+          res.status >= 500
+            ? 'خادم واتساب السحابي مشغول أو قيد التشغيل حالياً — يرجى إعادة المحاولة بعد لحظات.'
+            : `استجابة غير متوقعة من خادم واتساب (HTTP ${res.status}).`,
       });
     }
+    if (!res.ok || !data) {
+      connectingStartedClientAt = 0;
+      return updateStatus({
+        ...latestStatus,
+        status: latestStatus.connected ? latestStatus.status : 'disconnected',
+        reconnecting: false,
+        lastError:
+          data?.error ||
+          (res.status >= 500
+            ? 'خادم واتساب السحابي غير متاح مؤقتاً — يرجى المحاولة بعد لحظات.'
+            : `تعذر بدء ربط واتساب بالخلفية (HTTP ${res.status}).`),
+      });
+    }
+    consecutiveStatusFailures = 0;
+    if (data.connected || data.status !== 'connecting') {
+      connectingStartedClientAt = 0;
+    }
     return updateStatus(data, Boolean(options?.reset));
-  } catch {
+  } catch (err) {
+    connectingStartedClientAt = 0;
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(err.message));
+    const lastError = isOffline
+      ? 'لا يوجد اتصال بالإنترنت حالياً — يرجى التحقق من الشبكة والمحاولة مرة أخرى.'
+      : isAbort
+        ? 'انتهت مهلة الاتصال بخادم واتساب السحابي — يرجى إعادة المحاولة بعد لحظات.'
+        : 'تعذر الوصول إلى خادم واتساب السحابي حالياً رغم توفر الإنترنت — قد يكون الخادم قيد التحديث أو التشغيل، حاول مجدداً بعد لحظات.';
     return updateStatus({
       ...latestStatus,
-      lastError: 'تعذر الاتصال بخادم الإرسال التلقائي — تأكد من اتصال الإنترنت.',
+      status: latestStatus.connected ? latestStatus.status : 'disconnected',
+      reconnecting: false,
+      lastError,
     });
   }
 }
 
-export async function disconnectBackgroundWa(): Promise<BackgroundWaStatus> {
+export function isEmbeddedDesktopWaClient(): boolean {
+  return isEmbeddedLocalDesktopServer();
+}
+
+export async function updateDesktopWaCloudOrigin(
+  rawUrl: string
+): Promise<{ ok: boolean; cloudOrigin?: string; error?: string }> {
+  if (!isEmbeddedLocalDesktopServer()) {
+    return { ok: false, error: 'هذه الخاصية متاحة داخل تطبيق الويندوز EXE فقط.' };
+  }
+  const clean = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^\s/]+/i.test(clean)) {
+    return { ok: false, error: 'يرجى إدخال رابط خادم صحيح يبدأ بـ https://' };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      '/__amh_update_cloud',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cloudOrigin: clean }),
+      },
+      4000
+    );
+    const data = (await res.json().catch(() => null)) as { ok?: boolean; cloudOrigin?: string; error?: string } | null;
+    if (!res.ok || !data?.ok || !data.cloudOrigin) {
+      return { ok: false, error: data?.error || 'تعذر حفظ رابط الخادم داخل تطبيق الويندوز.' };
+    }
+    resolvedDesktopCloudOrigin = data.cloudOrigin;
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __AMH_CLOUD_ORIGIN__?: string }).__AMH_CLOUD_ORIGIN__ = data.cloudOrigin;
+    }
+    consecutiveStatusFailures = 0;
+    return { ok: true, cloudOrigin: data.cloudOrigin };
+  } catch {
+    return { ok: false, error: 'تعذر التواصل مع الخادم المحلي لتطبيق الويندوز.' };
+  }
+}
+
+export async function disconnectBackgroundWa(options?: {
+  forceLocalClear?: boolean;
+}): Promise<{ status: BackgroundWaStatus; ok: boolean; clearedLocally?: boolean; error?: string }> {
   ensureAuthWatcher();
+  connectingStartedClientAt = 0;
+
+  if (options?.forceLocalClear) {
+    consecutiveStatusFailures = 0;
+    const cleared = updateStatus(
+      {
+        ...DEFAULT_STATUS,
+        lastError: null,
+      },
+      true
+    );
+    return { status: cleared, ok: true, clearedLocally: true };
+  }
+
   try {
     const res = await authedFetch(
       '/api/whatsapp/disconnect',
@@ -439,11 +764,90 @@ export async function disconnectBackgroundWa(): Promise<BackgroundWaStatus> {
       },
       18_000
     );
-    if (!res || !res.ok) return latestStatus;
-    const data = (await res.json()) as BackgroundWaStatus;
-    return updateStatus(data, true);
-  } catch {
-    return latestStatus;
+    if (!res) {
+      const error =
+        'يرجى تسجيل الدخول بحساب Google لفصل الربط من السحابة — أو استخدم «فصل محلياً وتوليد كود جديد».';
+      const st = updateStatus(
+        {
+          ...latestStatus,
+          status: latestStatus.connected ? latestStatus.status : 'disconnected',
+          reconnecting: false,
+          lastError: error,
+        },
+        false
+      );
+      return { status: st, ok: false, error };
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    const looksLikeHtmlAuthGate =
+      res.redirected ||
+      contentType.includes('text/html') ||
+      /__cookie_check|applet-auth-bridge|<!doctype html|<html/i.test(rawText.slice(0, 512));
+
+    let data: (BackgroundWaStatus & { error?: string; authGate?: boolean }) | null = null;
+    try {
+      data = rawText
+        ? (JSON.parse(rawText) as BackgroundWaStatus & { error?: string; authGate?: boolean })
+        : null;
+    } catch {
+      const error = looksLikeHtmlAuthGate
+        ? WA_AUTH_GATE_ERROR
+        : res.status >= 500
+          ? 'تعذر الوصول لخادم واتساب لفصل الجلسة السحابية حالياً — يمكنك استخدام «فصل محلياً وتوليد كود جديد».'
+          : `تعذر فصل ربط واتساب من الخادم (HTTP ${res.status}).`;
+      const st = updateStatus(
+        {
+          ...latestStatus,
+          status: latestStatus.connected ? latestStatus.status : 'disconnected',
+          reconnecting: false,
+          lastError: error,
+        },
+        false
+      );
+      return { status: st, ok: false, error };
+    }
+
+    if (!res.ok || !data) {
+      const error =
+        data?.error ||
+        (res.status === 401
+          ? 'انتهت جلسة تسجيل الدخول — أعد تسجيل الدخول أو اضغط «فصل محلياً وتوليد كود جديد».'
+          : res.status >= 500
+            ? 'خادم واتساب السحابي غير متاح حالياً — اضغط «فصل محلياً وتوليد كود جديد» للمتابعة.'
+            : `تعذر فصل ربط واتساب (HTTP ${res.status}).`);
+      const st = updateStatus(
+        {
+          ...latestStatus,
+          status: latestStatus.connected ? latestStatus.status : 'disconnected',
+          reconnecting: false,
+          lastError: error,
+        },
+        false
+      );
+      return { status: st, ok: false, error };
+    }
+
+    consecutiveStatusFailures = 0;
+    const next = updateStatus({ ...data, lastError: null }, true);
+    return { status: next, ok: true };
+  } catch (err) {
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const error = isOffline
+      ? 'لا يوجد اتصال بالإنترنت لفصل الجلسة السحابية — يمكنك استخدام «فصل محلياً وتوليد كود جديد».'
+      : err instanceof Error && /abort|timeout/i.test(err.message)
+        ? 'انتهت مهلة فصل الربط من الخادم السحابي — يمكنك استخدام «فصل محلياً وتوليد كود جديد».'
+        : 'تعذر الوصول للخادم السحابي لفصل الربط — يمكنك استخدام «فصل محلياً وتوليد كود جديد».';
+    const st = updateStatus(
+      {
+        ...latestStatus,
+        status: latestStatus.connected ? latestStatus.status : 'disconnected',
+        reconnecting: false,
+        lastError: error,
+      },
+      false
+    );
+    return { status: st, ok: false, error };
   }
 }
 
@@ -467,7 +871,7 @@ export async function sendBackgroundWaMessage(
   error?: string;
 }> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
-  if (!normalized || normalized.length < 9) {
+  if (!normalized || normalized.length < 8) {
     return {
       ok: false,
       phone: rawPhone || 'بدون رقم',
@@ -555,7 +959,16 @@ export async function sendBackgroundWaMessage(
           'تم إرسال رسالة تذكير اليوم لهذا العميل مسبقاً (الحد: رسالة واحدة يومياً).',
       };
     }
-    const isRecovering = Boolean(data.error && data.error.includes('استعادة'));
+    const errStr = String(data.error || '');
+    const isRecovering = Boolean(
+      (res.status >= 500 && res.status <= 504) ||
+        (errStr &&
+          (errStr.includes('استعادة') ||
+            errStr.includes('غير متاح') ||
+            errStr.includes('غير جاهز') ||
+            errStr.includes('إعادة المحاولة') ||
+            /connection closed|timed out|socket|stream errored|restart|502|503|504/i.test(errStr)))
+    );
     if (isRecovering) {
       updateStatus({
         ...latestStatus,
@@ -564,7 +977,7 @@ export async function sendBackgroundWaMessage(
         hasSavedSession: true,
         reconnecting: true,
       });
-    } else if (data.error && data.error.includes('غير مرتبط')) {
+    } else if (errStr.includes('غير مرتبط')) {
       updateStatus(
         {
           ...latestStatus,
@@ -579,7 +992,7 @@ export async function sendBackgroundWaMessage(
     return {
       ok: false,
       phone: data.phone || `+${normalized}`,
-      error: data.error || 'تعذر الإرسال التلقائي بالخلفية.',
+      error: errStr || 'تعذر الإرسال التلقائي بالخلفية.',
       transientRecovering: isRecovering,
     };
   };
@@ -595,15 +1008,25 @@ export async function sendBackgroundWaMessage(
         error: first.error,
       };
     }
-    // Seamless single automatic retry while saved session wakes up
-    await new Promise((r) => window.setTimeout(r, 2500));
-    const second = await doAttempt();
+    // Automatic staggered retries while saved session / Cloud Run finishes waking up
+    for (const waitMs of [2500, 4000]) {
+      await new Promise((r) => window.setTimeout(r, waitMs));
+      const retry = await doAttempt();
+      if (retry.ok || retry.alreadySentToday || !retry.transientRecovering) {
+        return {
+          ok: retry.ok,
+          phone: retry.phone,
+          messageId: retry.messageId,
+          alreadySentToday: retry.alreadySentToday,
+          error: retry.error,
+        };
+      }
+      first.error = retry.error;
+    }
     return {
-      ok: second.ok,
-      phone: second.phone,
-      messageId: second.messageId,
-      alreadySentToday: second.alreadySentToday,
-      error: second.error,
+      ok: false,
+      phone: first.phone,
+      error: first.error,
     };
   } catch {
     return {
@@ -764,7 +1187,7 @@ export async function sendBackgroundWaDocument(
   error?: string;
 }> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
-  if (!normalized || normalized.length < 9) {
+  if (!normalized || normalized.length < 8) {
     return {
       ok: false,
       phone: rawPhone || 'بدون رقم',
@@ -929,7 +1352,7 @@ export async function sendBackgroundWaImage(
   }
 ): Promise<{ ok: boolean; phone: string; messageId?: string; cancelledByUser?: boolean; error?: string }> {
   const normalized = normalizeWhatsAppPhone(rawPhone, countryCode);
-  if (!normalized || normalized.length < 9) {
+  if (!normalized || normalized.length < 8) {
     return {
       ok: false,
       phone: rawPhone || 'بدون رقم',
@@ -1031,11 +1454,13 @@ export async function sendBackgroundWaImage(
       }
       const errStr = String(data.error || '');
       const isRecovering = Boolean(
-        errStr &&
-          (errStr.includes('استعادة') ||
-            errStr.includes('غير متاح') ||
-            errStr.includes('غير جاهز') ||
-            /connection closed|timed out|socket|stream errored/i.test(errStr))
+        (res.status >= 500 && res.status <= 504) ||
+          (errStr &&
+            (errStr.includes('استعادة') ||
+              errStr.includes('غير متاح') ||
+              errStr.includes('غير جاهز') ||
+              errStr.includes('إعادة المحاولة') ||
+              /connection closed|timed out|socket|stream errored|restart|502|503|504/i.test(errStr)))
       );
       if (isRecovering) {
         updateStatus({
@@ -1063,13 +1488,23 @@ export async function sendBackgroundWaImage(
         error: first.error,
       };
     }
-    await new Promise((r) => window.setTimeout(r, 2500));
-    const second = await doAttempt();
+    for (const waitMs of [2500, 4000]) {
+      await new Promise((r) => window.setTimeout(r, waitMs));
+      const retry = await doAttempt();
+      if (retry.ok || !retry.transientRecovering) {
+        return {
+          ok: retry.ok,
+          phone: retry.phone,
+          messageId: retry.messageId,
+          error: retry.error,
+        };
+      }
+      first.error = retry.error;
+    }
     return {
-      ok: second.ok,
-      phone: second.phone,
-      messageId: second.messageId,
-      error: second.error,
+      ok: false,
+      phone: first.phone,
+      error: first.error,
     };
   } catch {
     return {

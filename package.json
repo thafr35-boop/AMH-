@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "2.46.5",
+  "version": "2.51.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -16,8 +16,8 @@
     "@whiskeysockets/baileys": "^7.0.0-rc14",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "fflate": "^0.8.4",
     "jszip": "^3.10.2",
-    "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
@@ -34,6 +34,7 @@
     "firebase": "^13.4.0",
     "html5-qrcode": "^2.3.8",
     "lucide-react": "^0.546.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.11.0",

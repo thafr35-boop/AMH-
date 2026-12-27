@@ -1267,6 +1267,268 @@ export function upsertMobileVoucherRelayOp(params: {
   };
 }
 
+/**
+ * Controlled Auto-Send & Reminder Preferences Sync Route (Mobile -> PC):
+ * Updates ONLY `settings.autoSchedule` and per-customer reminder fields
+ * (`debtReminderEnabled`, `debtReminderIncludeAmount`, `debtReminderFrequency`,
+ * `nextReminderDate`, `debtReminderNote`, `customReminders`) stamped with `updatedAtMs`.
+ * Never touches invoices, vouchers, balances, products, or accounts, and uses zero Firestore quota.
+ */
+export function upsertAutoSendSettingsRelayOp(params: {
+  uid: string;
+  sourceDeviceId: string;
+  sourcePlatform?: string;
+  sourceDeviceName?: string;
+  userAgent?: string;
+  autoSchedule?: Record<string, unknown>;
+  partyUpdates?: Array<{
+    id: string;
+    debtReminderEnabled?: boolean;
+    debtReminderIncludeAmount?: boolean;
+    debtReminderFrequency?: string;
+    debtReminderChannel?: string;
+    debtNotifyStaff?: boolean;
+    nextReminderDate?: string;
+    lastReminderSentAt?: string;
+    debtReminderNote?: string;
+    smsReminderEnabled?: boolean;
+    smsReminderFrequency?: string;
+    smsReminderSimSlot?: string;
+    nextSmsReminderDate?: string;
+    lastSmsSentAt?: string;
+    customReminders?: unknown[];
+    updatedAtMs?: number;
+  }>;
+  updatedAtMs?: number;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  message?: string;
+  updatedSettings: boolean;
+  updatedPartiesCount: number;
+  latestSeq: number;
+  rev: number;
+  serverRev: number;
+  peerSummary: RelayPeerSummary;
+} {
+  const state = ensureState(params.uid);
+  const now = Date.now();
+  const incomingMs =
+    Number.isFinite(Number(params.updatedAtMs)) && Number(params.updatedAtMs) > 0
+      ? Number(params.updatedAtMs)
+      : now;
+  const cleanDeviceId = String(params.sourceDeviceId || '').trim().slice(0, 128) || 'mobile-unknown';
+  const cleanPlatform =
+    String(params.sourcePlatform || 'apk')
+      .trim()
+      .toLowerCase()
+      .slice(0, 32) || 'apk';
+
+  let updatedSettings = false;
+  let updatedPartiesCount = 0;
+
+  if (params.autoSchedule && typeof params.autoSchedule === 'object' && !Array.isArray(params.autoSchedule)) {
+    if (!state.collections.settings) {
+      state.collections.settings = {};
+    }
+    const existingEntry = state.collections.settings[params.uid];
+    const existingData: Record<string, unknown> =
+      existingEntry && existingEntry.data && typeof existingEntry.data === 'object'
+        ? { ...existingEntry.data }
+        : { id: params.uid, ownerId: params.uid };
+    const prevAuto =
+      existingData.autoSchedule && typeof existingData.autoSchedule === 'object'
+        ? (existingData.autoSchedule as Record<string, unknown>)
+        : {};
+    const prevAutoMs = Number(prevAuto.updatedAtMs) || 0;
+    const incomingAuto = sanitizeJsonDoc(params.autoSchedule);
+    const incomingAutoMs = Number(incomingAuto.updatedAtMs) || incomingMs;
+    if (incomingAutoMs >= prevAutoMs) {
+      const mergedAuto = {
+        ...prevAuto,
+        ...incomingAuto,
+        updatedAtMs: incomingAutoMs,
+      };
+      const updatedIso = new Date(incomingAutoMs).toISOString();
+      state.latestSeq += 1;
+      state.rev = state.latestSeq;
+      const stampedSettings: Record<string, unknown> = {
+        ...existingData,
+        id: params.uid,
+        ownerId: params.uid,
+        autoSchedule: mergedAuto,
+        updatedAt: updatedIso,
+        rev: state.rev,
+      };
+      state.collections.settings[params.uid] = {
+        id: params.uid,
+        op: 'upsert',
+        isDeleted: false,
+        data: stampedSettings,
+        updatedAtMs: incomingAutoMs,
+        seq: state.latestSeq,
+        rev: state.rev,
+        sourceDeviceId: cleanDeviceId,
+        sourcePlatform: cleanPlatform,
+      };
+      const ev: SyncRelayDeltaEvent = {
+        seq: state.latestSeq,
+        rev: state.rev,
+        collection: 'settings',
+        docId: params.uid,
+        op: 'upsert',
+        data: stampedSettings,
+        isDeleted: false,
+        updatedAtMs: incomingAutoMs,
+        sourceDeviceId: cleanDeviceId,
+        sourcePlatform: cleanPlatform,
+        serverTs: now,
+      };
+      state.events.push(ev);
+      broadcastEventToSubscribers(params.uid, ev);
+      updatedSettings = true;
+    }
+  }
+
+  if (Array.isArray(params.partyUpdates) && params.partyUpdates.length > 0) {
+    if (!state.collections.parties) {
+      state.collections.parties = {};
+    }
+    const bucket = state.collections.parties;
+    for (const rawUpd of params.partyUpdates.slice(0, 500)) {
+      if (!rawUpd || typeof rawUpd !== 'object') continue;
+      const docId = String(rawUpd.id || '').trim().slice(0, 160);
+      if (!docId || !/^[A-Za-z0-9._:-]+$/.test(docId)) continue;
+      const existing = bucket[docId];
+      if (!existing || existing.isDeleted || !existing.data) continue;
+      const nextData = { ...existing.data };
+      let changed = false;
+      if (typeof rawUpd.debtReminderEnabled === 'boolean') {
+        nextData.debtReminderEnabled = rawUpd.debtReminderEnabled;
+        changed = true;
+      }
+      if (typeof rawUpd.debtReminderIncludeAmount === 'boolean') {
+        nextData.debtReminderIncludeAmount = rawUpd.debtReminderIncludeAmount;
+        changed = true;
+      }
+      if (typeof rawUpd.debtReminderFrequency === 'string') {
+        nextData.debtReminderFrequency = rawUpd.debtReminderFrequency.trim().slice(0, 32);
+        changed = true;
+      }
+      if (typeof rawUpd.debtReminderChannel === 'string') {
+        nextData.debtReminderChannel = rawUpd.debtReminderChannel.trim().slice(0, 32);
+        changed = true;
+      }
+      if (typeof rawUpd.debtNotifyStaff === 'boolean') {
+        nextData.debtNotifyStaff = rawUpd.debtNotifyStaff;
+        changed = true;
+      }
+      if (typeof rawUpd.nextReminderDate === 'string') {
+        nextData.nextReminderDate = rawUpd.nextReminderDate.trim().slice(0, 32);
+        changed = true;
+      }
+      if (typeof rawUpd.lastReminderSentAt === 'string') {
+        nextData.lastReminderSentAt = rawUpd.lastReminderSentAt.trim().slice(0, 40);
+        changed = true;
+      }
+      if (typeof rawUpd.debtReminderNote === 'string') {
+        nextData.debtReminderNote = rawUpd.debtReminderNote.trim().slice(0, 400);
+        changed = true;
+      }
+      if (typeof rawUpd.smsReminderEnabled === 'boolean') {
+        nextData.smsReminderEnabled = rawUpd.smsReminderEnabled;
+        changed = true;
+      }
+      if (typeof rawUpd.smsReminderFrequency === 'string') {
+        nextData.smsReminderFrequency = rawUpd.smsReminderFrequency.trim().slice(0, 32);
+        changed = true;
+      }
+      if (typeof rawUpd.smsReminderSimSlot === 'string') {
+        nextData.smsReminderSimSlot = rawUpd.smsReminderSimSlot.trim().slice(0, 16);
+        changed = true;
+      }
+      if (typeof rawUpd.nextSmsReminderDate === 'string') {
+        nextData.nextSmsReminderDate = rawUpd.nextSmsReminderDate.trim().slice(0, 32);
+        changed = true;
+      }
+      if (typeof rawUpd.lastSmsSentAt === 'string') {
+        nextData.lastSmsSentAt = rawUpd.lastSmsSentAt.trim().slice(0, 40);
+        changed = true;
+      }
+      if (Array.isArray(rawUpd.customReminders)) {
+        const sanitizedList = rawUpd.customReminders
+          .filter((r) => r && typeof r === 'object')
+          .slice(0, 50)
+          .map((r) => sanitizeJsonDoc(r as Record<string, unknown>));
+        nextData.customReminders = sanitizedList;
+        changed = true;
+      }
+      if (!changed) continue;
+      const pMs =
+        Number.isFinite(Number(rawUpd.updatedAtMs)) && Number(rawUpd.updatedAtMs) > 0
+          ? Number(rawUpd.updatedAtMs)
+          : incomingMs;
+      state.latestSeq += 1;
+      state.rev = state.latestSeq;
+      const updatedIso = new Date(pMs).toISOString();
+      nextData.updatedAt = updatedIso;
+      nextData.rev = state.rev;
+      bucket[docId] = {
+        ...existing,
+        data: nextData,
+        updatedAtMs: pMs,
+        seq: state.latestSeq,
+        rev: state.rev,
+        sourceDeviceId: cleanDeviceId,
+        sourcePlatform: cleanPlatform,
+      };
+      const ev: SyncRelayDeltaEvent = {
+        seq: state.latestSeq,
+        rev: state.rev,
+        collection: 'parties',
+        docId,
+        op: 'upsert',
+        data: nextData,
+        isDeleted: false,
+        updatedAtMs: pMs,
+        sourceDeviceId: cleanDeviceId,
+        sourcePlatform: cleanPlatform,
+        serverTs: now,
+      };
+      state.events.push(ev);
+      broadcastEventToSubscribers(params.uid, ev);
+      updatedPartiesCount += 1;
+    }
+  }
+
+  if (state.events.length > MAX_DELTA_EVENTS) {
+    state.events = state.events.slice(-MAX_DELTA_EVENTS);
+  }
+  state.updatedAt = now;
+  touchPeerPresence(state, {
+    deviceId: cleanDeviceId,
+    platform: cleanPlatform,
+    deviceName: params.sourceDeviceName,
+    lastSeqAcked: state.latestSeq,
+    deviceRole: cleanPlatform === 'apk' || cleanPlatform === 'mobile' ? 'mobile_secondary' : undefined,
+    userAgent: params.userAgent,
+  });
+  if (updatedSettings || updatedPartiesCount > 0) {
+    schedulePersist(params.uid);
+  }
+
+  return {
+    ok: true,
+    updatedSettings,
+    updatedPartiesCount,
+    latestSeq: state.latestSeq,
+    rev: state.rev || state.latestSeq,
+    serverRev: state.rev || state.latestSeq,
+    peerSummary: buildPeerSummary(params.uid),
+  };
+}
+
 export function pullSyncRelaySince(
   uid: string,
   sinceSeqRaw: number,
@@ -1320,88 +1582,186 @@ export function pullSyncRelaySince(
   const forceSnapshot = Boolean(peerMeta?.forceSnapshot);
   const allowDisasterRestore = Boolean(peerMeta?.allowDisasterRestore);
 
-  // STRICT ONE-WAY SYNC AUTHORITY — WITH v2.46.0 MOBILE VOUCHER EXCEPTION:
-  // PC (pc_primary) MUST NEVER pull routine updates from non-voucher collections or any deletes.
-  // However, PC MUST pull verified mobile-authored voucher upserts (`vouchers` only) so vouchers
-  // added/edited on Mobile sync immediately and accurately even after PC was offline or Firestore quota paused.
+  // STRICT ONE-WAY MOBILE AUTHORITY + BIDIRECTIONAL PC <-> WEB SYNC:
+  // - PC (pc_primary: Web & Windows EXE) accepts mobile-authored `vouchers` upserts AND
+  //   all upserts/deletes pushed by OTHER pc_primary peers (e.g. Web -> EXE, EXE -> Web).
+  // - Non-voucher collections and deletes originating from mobile_secondary remain strictly blocked.
   if (callerRole === 'pc_primary' && !allowDisasterRestore && state.latestSeq > 0) {
     const isMobilePlatform = (plat?: string) => {
       const p = String(plat || '').toLowerCase();
-      return p === 'apk' || p === 'ios' || p === 'mobile' || p === 'android';
+      return (
+        p === 'apk' ||
+        p === 'ios' ||
+        p === 'mobile' ||
+        p === 'android' ||
+        p === 'mobile_web' ||
+        p === 'pwa_mobile'
+      );
     };
     const isMobileVoucherData = (data?: Record<string, unknown>) =>
       Boolean(data && String(data.sourceDevice || '').toLowerCase() === 'mobile');
+    const isPcPrimarySource = (plat?: string, data?: Record<string, unknown>) =>
+      !isMobilePlatform(plat) && !isMobileVoucherData(data);
+    const isAllowedForPc = (
+      col: string,
+      op: string,
+      isDel: boolean | undefined,
+      plat?: string,
+      data?: Record<string, unknown>
+    ) => {
+      if (isPcPrimarySource(plat, data)) return true;
+      return (
+        col === 'vouchers' &&
+        op === 'upsert' &&
+        !isDel &&
+        data?.isDeleted !== true &&
+        (isMobilePlatform(plat) || isMobileVoucherData(data))
+      );
+    };
 
-    const mobileVoucherEventsByDoc = new Map<string, SyncRelayDeltaEvent>();
-    for (const ev of state.events) {
-      if (
-        ev.seq > sinceSeq &&
-        (!excludeDeviceId || ev.sourceDeviceId !== excludeDeviceId) &&
-        ev.collection === 'vouchers' &&
-        ev.op === 'upsert' &&
-        !ev.isDeleted &&
-        (isMobilePlatform(ev.sourcePlatform) || isMobileVoucherData(ev.data))
-      ) {
-        mobileVoucherEventsByDoc.set(ev.docId, {
-          ...ev,
-          rev: ev.rev || ev.seq,
-        });
+    const oldestEventSeq = state.events.length > 0 ? state.events[0].seq : state.latestSeq + 1;
+    const canServeDelta =
+      !forceSnapshot &&
+      sinceSeq > 0 &&
+      sinceSeq <= state.latestSeq &&
+      sinceSeq + 1 >= oldestEventSeq;
+
+    if (canServeDelta) {
+      if (sinceSeq === state.latestSeq) {
+        return {
+          ok: true,
+          mode: 'noop',
+          latestSeq: state.latestSeq,
+          rev: currentRev,
+          serverRev: currentRev,
+          events: [],
+          activeSubscribers,
+          peerSummary,
+        };
       }
-    }
 
-    // Fallback scan of materialized vouchers bucket in case ring buffer rotated while PC was offline
-    const voucherBucket = state.collections.vouchers;
-    if (voucherBucket) {
-      for (const [docId, entry] of Object.entries(voucherBucket)) {
+      const eventsByKey = new Map<string, SyncRelayDeltaEvent>();
+      for (const ev of state.events) {
         if (
-          entry &&
-          entry.op === 'upsert' &&
-          !entry.isDeleted &&
-          entry.seq > sinceSeq &&
-          (!excludeDeviceId || entry.sourceDeviceId !== excludeDeviceId) &&
-          (isMobilePlatform(entry.sourcePlatform) || isMobileVoucherData(entry.data)) &&
-          !mobileVoucherEventsByDoc.has(docId)
+          ev.seq > sinceSeq &&
+          (!excludeDeviceId || ev.sourceDeviceId !== excludeDeviceId) &&
+          isAllowedForPc(ev.collection, ev.op, ev.isDeleted, ev.sourcePlatform, ev.data)
         ) {
-          mobileVoucherEventsByDoc.set(docId, {
-            seq: entry.seq,
-            rev: entry.rev || entry.seq,
-            collection: 'vouchers',
-            op: 'upsert',
-            docId,
-            data: entry.data,
-            isDeleted: false,
-            updatedAtMs: entry.updatedAtMs,
-            sourceDeviceId: entry.sourceDeviceId,
-            sourcePlatform: entry.sourcePlatform,
-            serverTs: entry.updatedAtMs || Date.now(),
+          eventsByKey.set(`${ev.collection}/${ev.docId}`, {
+            ...ev,
+            rev: ev.rev || ev.seq,
           });
         }
       }
-    }
 
-    if (mobileVoucherEventsByDoc.size > 0) {
-      const mobileEvents = Array.from(mobileVoucherEventsByDoc.values()).sort(
-        (a, b) => a.seq - b.seq
-      );
+      // Fallback scan of materialized vouchers bucket in case ring buffer rotated while PC was offline
+      const voucherBucket = state.collections.vouchers;
+      if (voucherBucket) {
+        for (const [docId, entry] of Object.entries(voucherBucket)) {
+          if (
+            entry &&
+            entry.op === 'upsert' &&
+            !entry.isDeleted &&
+            entry.seq > sinceSeq &&
+            (!excludeDeviceId || entry.sourceDeviceId !== excludeDeviceId) &&
+            (isMobilePlatform(entry.sourcePlatform) || isMobileVoucherData(entry.data)) &&
+            !eventsByKey.has(`vouchers/${docId}`)
+          ) {
+            eventsByKey.set(`vouchers/${docId}`, {
+              seq: entry.seq,
+              rev: entry.rev || entry.seq,
+              collection: 'vouchers',
+              op: 'upsert',
+              docId,
+              data: entry.data,
+              isDeleted: false,
+              updatedAtMs: entry.updatedAtMs,
+              sourceDeviceId: entry.sourceDeviceId,
+              sourcePlatform: entry.sourcePlatform,
+              serverTs: entry.updatedAtMs || Date.now(),
+            });
+          }
+        }
+      }
+
+      if (eventsByKey.size > 0) {
+        const deltaEvents = Array.from(eventsByKey.values()).sort((a, b) => a.seq - b.seq);
+        return {
+          ok: true,
+          mode: 'delta',
+          latestSeq: state.latestSeq,
+          rev: currentRev,
+          serverRev: currentRev,
+          events: deltaEvents,
+          activeSubscribers,
+          peerSummary,
+        };
+      }
+
       return {
         ok: true,
-        mode: 'delta',
+        mode: 'noop',
         latestSeq: state.latestSeq,
         rev: currentRev,
         serverRev: currentRev,
-        events: mobileEvents,
+        events: [],
         activeSubscribers,
         peerSummary,
       };
     }
 
+    // Snapshot path for pc_primary when lagging beyond ring buffer, sinceSeq === 0, or forceSnapshot=true
+    const filteredCollections: Record<
+      string,
+      Array<{ id: string; data: Record<string, unknown>; op: 'upsert' | 'delete'; isDeleted?: boolean; deletedAt?: string; rev?: number; updatedAtMs: number }>
+    > = {};
+    for (const [col, bucket] of Object.entries(state.collections)) {
+      const rows: Array<{
+        id: string;
+        data: Record<string, unknown>;
+        op: 'upsert' | 'delete';
+        isDeleted?: boolean;
+        deletedAt?: string;
+        rev?: number;
+        updatedAtMs: number;
+      }> = [];
+      for (const [docId, rec] of Object.entries(bucket)) {
+        if (!rec) continue;
+        if (!isAllowedForPc(col, rec.op, rec.isDeleted, rec.sourcePlatform, rec.data)) continue;
+        if (rec.op === 'upsert' && !rec.isDeleted && rec.data) {
+          rows.push({
+            id: docId,
+            data: rec.data,
+            op: 'upsert',
+            isDeleted: false,
+            rev: rec.rev || rec.seq,
+            updatedAtMs: rec.updatedAtMs,
+          });
+        } else if (rec.op === 'delete' || rec.isDeleted) {
+          const deletedAt = rec.deletedAt || new Date(rec.updatedAtMs).toISOString();
+          rows.push({
+            id: docId,
+            data: { id: docId, isDeleted: true, deletedAt },
+            op: 'delete',
+            isDeleted: true,
+            deletedAt,
+            rev: rec.rev || rec.seq,
+            updatedAtMs: rec.updatedAtMs,
+          });
+        }
+      }
+      if (rows.length > 0) {
+        filteredCollections[col] = rows;
+      }
+    }
+
     return {
       ok: true,
-      mode: 'noop',
+      mode: 'snapshot',
       latestSeq: state.latestSeq,
       rev: currentRev,
       serverRev: currentRev,
-      events: [],
+      collections: filteredCollections,
       activeSubscribers,
       peerSummary,
     };

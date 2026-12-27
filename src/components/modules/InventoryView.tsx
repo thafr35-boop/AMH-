@@ -11,6 +11,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Edit3,
   FileUp,
@@ -334,6 +336,7 @@ export function InventoryView({
   }, [scannedInventoryAction?.nonce]);
 
   const openEditModal = (prod: Product) => {
+    setFormError(null);
     setEditing(prod);
     setSku(prod.sku);
     setBarcode(prod.barcode || '');
@@ -354,12 +357,68 @@ export function InventoryView({
     setModalOpen(true);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const editNavList = useMemo(() => {
+    if (!editing) return filtered;
+    if (filtered.some((p) => p.id === editing.id)) return filtered;
+    return products;
+  }, [editing, filtered, products]);
+
+  const editingIndex = useMemo(() => {
+    if (!editing) return -1;
+    return editNavList.findIndex((p) => p.id === editing.id);
+  }, [editing, editNavList]);
+
+  const prevProduct = editingIndex > 0 ? editNavList[editingIndex - 1] : null;
+  const nextProduct =
+    editingIndex >= 0 && editingIndex < editNavList.length - 1
+      ? editNavList[editingIndex + 1]
+      : null;
+
+  const hasUnsavedProductChanges = useMemo(() => {
+    if (!editing) return false;
+    return (
+      toUpperEnglishProductName(name.trim()) !== toUpperEnglishProductName(editing.name) ||
+      sku.trim() !== (editing.sku || '').trim() ||
+      barcode.trim() !== (editing.barcode || '').trim() ||
+      category !== editing.category ||
+      brand.trim() !== (editing.brand || '').trim() ||
+      warehouse !== normalizeWarehouseCode(editing.warehouse) ||
+      (unit.trim() || 'قطعة') !== (editing.unit || 'قطعة') ||
+      (supplierId || '') !== (editing.supplierId || '') ||
+      requiresImei !== editing.requiresImei ||
+      (Number(costPrice) || 0) !== (Number(editing.costPrice) || 0) ||
+      (Number(retailPrice) || 0) !== (Number(editing.retailPrice) || 0) ||
+      (Number(semiWholesalePrice) || 0) !== (Number(editing.semiWholesalePrice) || 0) ||
+      (Number(wholesalePrice) || 0) !== (Number(editing.wholesalePrice) || 0) ||
+      (Number(stockQty) || 0) !== (Number(editing.stockQty) || 0) ||
+      (Number(minStock) || 0) !== (Number(editing.minStock) || 0) ||
+      (Number(warrantyMonths) || 0) !== (Number(editing.warrantyMonths) || 0)
+    );
+  }, [
+    editing,
+    name,
+    sku,
+    barcode,
+    category,
+    brand,
+    warehouse,
+    unit,
+    supplierId,
+    requiresImei,
+    costPrice,
+    retailPrice,
+    semiWholesalePrice,
+    wholesalePrice,
+    stockQty,
+    minStock,
+    warrantyMonths,
+  ]);
+
+  const saveCurrentProduct = async (): Promise<boolean> => {
     const cleanName = name.trim();
     if (!cleanName) {
       setFormError('يرجى إدخال اسم الصنف / المنتج أولاً.');
-      return;
+      return false;
     }
     const numCost = Number(costPrice) || 0;
     const numRetail = Number(retailPrice) || 0;
@@ -376,7 +435,7 @@ export function InventoryView({
       numWarranty < 0
     ) {
       setFormError('الأسعار والحد الأدنى ومدة الضمان لا يمكن أن تكون قيماً سالبة.');
-      return;
+      return false;
     }
     const effectiveSku = sku.trim() || `AMH-${Date.now().toString().slice(-5)}`;
     const dupSku = products.find(
@@ -386,7 +445,7 @@ export function InventoryView({
     );
     if (dupSku) {
       setFormError(`رمز الصنف (SKU) «${effectiveSku}» مستخدم مسبقاً للصنف «${dupSku.name}».`);
-      return;
+      return false;
     }
     setSaving(true);
     setFormError(null);
@@ -415,14 +474,36 @@ export function InventoryView({
       if (editing) {
         await onUpdateProduct(editing.id, payload);
       } else {
-        await onCreateProduct(payload);
+        const created = await onCreateProduct(payload);
+        if (!created) {
+          setFormError('تعذر إضافة الصنف إلى قاعدة البيانات المحلية — تأكد من تسجيل الدخول وحاول مرة أخرى.');
+          return false;
+        }
       }
-      setModalOpen(false);
+      return true;
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'تعذر حفظ بيانات الصنف — يرجى المحاولة مرة أخرى.');
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await saveCurrentProduct();
+    if (ok) {
+      setModalOpen(false);
+    }
+  };
+
+  const handleNavigateProduct = async (target: Product | null) => {
+    if (!target || saving) return;
+    if (editing && hasUnsavedProductChanges) {
+      const ok = await saveCurrentProduct();
+      if (!ok) return;
+    }
+    openEditModal(target);
   };
 
   const handleExport = () => {
@@ -1065,10 +1146,17 @@ export function InventoryView({
             onSubmit={handleSave}
             className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden my-auto shadow-2xl"
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
-              <h3 className="font-display text-base font-bold text-slate-900">
-                {editing ? 'تحديث بطاقة المنتج والأسعار والمورد' : 'تسجيل منتج جديد في المخزون'}
-              </h3>
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="font-display text-base font-bold text-slate-900 truncate">
+                  {editing ? 'تحديث بطاقة المنتج والأسعار والمورد' : 'تسجيل منتج جديد في المخزون'}
+                </h3>
+                {editing && editingIndex >= 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700 tabular-nums shrink-0">
+                    {editingIndex + 1} / {editNavList.length}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -1222,7 +1310,7 @@ export function InventoryView({
                 <input
                   type="number"
                   min={0}
-                  step="0.01"
+                  step="any"
                   value={retailPrice}
                   onChange={(e) => setRetailPrice(Number(e.target.value) || 0)}
                   className="w-full px-3 py-2 font-mono-num border border-slate-300 rounded-lg"
@@ -1234,7 +1322,7 @@ export function InventoryView({
                 <input
                   type="number"
                   min={0}
-                  step="0.01"
+                  step="any"
                   value={semiWholesalePrice}
                   onChange={(e) => setSemiWholesalePrice(Number(e.target.value) || 0)}
                   className="w-full px-3 py-2 font-mono-num border border-slate-300 rounded-lg"
@@ -1246,7 +1334,7 @@ export function InventoryView({
                 <input
                   type="number"
                   min={0}
-                  step="0.01"
+                  step="any"
                   value={wholesalePrice}
                   onChange={(e) => setWholesalePrice(Number(e.target.value) || 0)}
                   className="w-full px-3 py-2 font-mono-num border border-slate-300 rounded-lg"
@@ -1301,21 +1389,49 @@ export function InventoryView({
               </div>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="px-4 py-2 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100"
-              >
-                إلغاء
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg hover:bg-sky-800 disabled:opacity-50"
-              >
-                {saving ? 'جارٍ الحفظ...' : editing ? 'حفظ التعديلات' : 'إضافة المنتج للمخزون'}
-              </button>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              {editing ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!prevProduct || saving}
+                    onClick={() => void handleNavigateProduct(prevProduct)}
+                    title={prevProduct ? `الانتقال إلى: ${prevProduct.name}` : 'لا يوجد منتج سابق'}
+                    className="px-3 py-2 text-xs font-semibold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                    المنتج السابق
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!nextProduct || saving}
+                    onClick={() => void handleNavigateProduct(nextProduct)}
+                    title={nextProduct ? `الانتقال إلى: ${nextProduct.name}` : 'لا يوجد منتج تالٍ'}
+                    className="px-3 py-2 text-xs font-semibold bg-amber-50 border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1"
+                  >
+                    تعديل المنتج التالي
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded-lg disabled:opacity-50"
+                >
+                  {saving ? 'جارٍ الحفظ...' : editing ? 'حفظ التعديلات' : 'إضافة المنتج للمخزون'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

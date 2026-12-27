@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   Copy,
@@ -24,9 +25,11 @@ import {
   fetchBackgroundWaStatus,
   getCachedBackgroundWaStatus,
   getStrictBackgroundWaOnly,
+  isEmbeddedDesktopWaClient,
   setStrictBackgroundWaOnly,
   subscribeBackgroundWaStatus,
   subscribeStrictBackgroundWaOnly,
+  updateDesktopWaCloudOrigin,
 } from '../lib/whatsappBackgroundClient';
 
 interface Props {
@@ -66,9 +69,13 @@ export function BackgroundWhatsAppPanel({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [highlightAttention, setHighlightAttention] = useState(false);
   const [pairingPhone, setPairingPhone] = useState(defaultPhone);
-  const [busyAction, setBusyAction] = useState<'pairing' | 'qr' | 'reconnect' | 'disconnect' | null>(null);
+  const [busyAction, setBusyAction] = useState<'pairing' | 'qr' | 'reconnect' | 'disconnect' | 'saveUrl' | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [disconnectFailed, setDisconnectFailed] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [customCloudUrl, setCustomCloudUrl] = useState('');
+  const [cloudUrlFeedback, setCloudUrlFeedback] = useState<string | null>(null);
+  const isExeClient = isEmbeddedDesktopWaClient();
 
   const toggleLinkLock = (locked: boolean) => {
     setLinkLocked(locked);
@@ -107,31 +114,38 @@ export function BackgroundWhatsAppPanel({
     return () => window.removeEventListener(OPEN_BG_WA_LINKER_EVENT, onRequestExpand);
   }, []);
 
-  // Poll status every 2s while actively linking, expanded, or restoring saved session
+  // Poll status every 2s while actively linking, restoring, or awaiting pairing/QR code
   useEffect(() => {
-    if (
-      status.connected ||
-      (!expanded &&
-        status.status !== 'connecting' &&
-        status.status !== 'qr' &&
-        status.status !== 'pairing' &&
-        !status.reconnecting)
-    ) {
+    const waitingForAuthCode =
+      (status.status === 'pairing' && !status.pairingCode) ||
+      (status.status === 'qr' && !status.qrDataUrl) ||
+      status.status === 'connecting' ||
+      Boolean(status.reconnecting);
+    if (status.connected || (!waitingForAuthCode && !(expanded && !status.lastError))) {
       return;
     }
     const timer = window.setInterval(() => {
       void fetchBackgroundWaStatus();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [expanded, status.connected, status.status, status.reconnecting]);
+  }, [
+    expanded,
+    status.connected,
+    status.status,
+    status.reconnecting,
+    status.pairingCode,
+    status.qrDataUrl,
+    status.lastError,
+  ]);
 
   const handleRequestPairingCode = async (forceReset = false) => {
     setBusyAction('pairing');
+    setDisconnectFailed(false);
     setExpanded(true);
     try {
       await connectBackgroundWa({
         pairingPhone: pairingPhone.trim() || defaultPhone,
-        reset: forceReset,
+        reset: forceReset || (status.hasSavedSession && !status.connected),
       });
     } finally {
       setBusyAction(null);
@@ -140,10 +154,11 @@ export function BackgroundWhatsAppPanel({
 
   const handleRequestQr = async (forceReset = false) => {
     setBusyAction('qr');
+    setDisconnectFailed(false);
     setExpanded(true);
     try {
       await connectBackgroundWa({
-        reset: forceReset,
+        reset: forceReset || (status.hasSavedSession && !status.connected),
         forceQr: true,
       });
     } finally {
@@ -153,19 +168,44 @@ export function BackgroundWhatsAppPanel({
 
   const handleResumeSavedSession = async () => {
     setBusyAction('reconnect');
+    setDisconnectFailed(false);
     try {
-      await connectBackgroundWa({ reset: false });
-      await fetchBackgroundWaStatus();
+      const next = await connectBackgroundWa({ reset: false });
+      if (!next.lastError && !next.connected) {
+        await fetchBackgroundWaStatus();
+      }
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleDisconnect = async () => {
+  const handleDisconnect = async (forceLocalClear = false) => {
     setBusyAction('disconnect');
     setConfirmDisconnect(false);
     try {
-      await disconnectBackgroundWa();
+      const result = await disconnectBackgroundWa({ forceLocalClear });
+      if (result.ok) {
+        setDisconnectFailed(false);
+        setExpanded(true);
+      } else {
+        setDisconnectFailed(true);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveCloudUrl = async () => {
+    setBusyAction('saveUrl');
+    setCloudUrlFeedback(null);
+    try {
+      const saved = await updateDesktopWaCloudOrigin(customCloudUrl);
+      if (!saved.ok) {
+        setCloudUrlFeedback(saved.error || 'تعذر حفظ رابط الخادم.');
+        return;
+      }
+      setCloudUrlFeedback('تم حفظ رابط الخادم المنشور ✓ جارٍ التحقق من الاتصال...');
+      await fetchBackgroundWaStatus();
     } finally {
       setBusyAction(null);
     }
@@ -181,11 +221,20 @@ export function BackgroundWhatsAppPanel({
     }
   };
 
-  const isRestoringSaved =
+  const isActivelyRestoring =
     !status.connected &&
     status.hasSavedSession &&
     status.status !== 'qr' &&
-    status.status !== 'pairing';
+    status.status !== 'pairing' &&
+    (busyAction === 'reconnect' ||
+      ((status.status === 'connecting' || Boolean(status.reconnecting)) && !status.lastError));
+
+  const isSavedPaused =
+    !status.connected &&
+    status.hasSavedSession &&
+    status.status !== 'qr' &&
+    status.status !== 'pairing' &&
+    !isActivelyRestoring;
 
   return (
     <div
@@ -195,8 +244,10 @@ export function BackgroundWhatsAppPanel({
       } ${
         status.connected
           ? 'bg-emerald-50/90 border-emerald-400'
-          : isRestoringSaved
+          : isActivelyRestoring
           ? 'bg-teal-50/90 border-teal-400'
+          : isSavedPaused
+          ? 'bg-amber-50/90 border-amber-400'
           : highlightAttention
           ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-200'
           : 'bg-sky-50/90 border-sky-300'
@@ -208,15 +259,19 @@ export function BackgroundWhatsAppPanel({
             className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
               status.connected
                 ? 'bg-emerald-600 text-white'
-                : isRestoringSaved
+                : isActivelyRestoring
                 ? 'bg-teal-600 text-white'
+                : isSavedPaused
+                ? 'bg-amber-500 text-slate-950'
                 : 'bg-sky-700 text-white'
             }`}
           >
             {status.connected ? (
               <CheckCircle2 className="w-5 h-5" />
-            ) : isRestoringSaved ? (
+            ) : isActivelyRestoring ? (
               <Loader2 className="w-5 h-5 animate-spin" />
+            ) : isSavedPaused ? (
+              <AlertTriangle className="w-5 h-5" />
             ) : (
               <Zap className="w-5 h-5" />
             )}
@@ -230,8 +285,10 @@ export function BackgroundWhatsAppPanel({
                 className={`text-[11px] font-bold px-2 py-0.5 rounded-md inline-flex items-center gap-1 ${
                   status.connected
                     ? 'bg-emerald-600 text-white'
-                    : isRestoringSaved
+                    : isActivelyRestoring
                     ? 'bg-teal-600 text-white'
+                    : isSavedPaused
+                    ? 'bg-amber-500 text-slate-950'
                     : status.status === 'connecting' ||
                       status.status === 'qr' ||
                       status.status === 'pairing'
@@ -247,8 +304,10 @@ export function BackgroundWhatsAppPanel({
                       {status.cloudBacked ? ' • محفوظ سحابياً ✓' : ''}
                     </span>
                   </>
-                ) : isRestoringSaved ? (
+                ) : isActivelyRestoring ? (
                   <span>جارٍ استعادة الربط الدائم تلقائياً...</span>
+                ) : isSavedPaused ? (
+                  <span>الربط محفوظ ({status.connectedPhone || 'مرتبطة'}) • غير متصل حالياً</span>
                 ) : status.status === 'pairing' ? (
                   <span>بانتظار إدخال رمز الربط في واتساب</span>
                 ) : status.status === 'qr' ? (
@@ -263,8 +322,10 @@ export function BackgroundWhatsAppPanel({
             <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5 leading-relaxed">
               {status.connected
                 ? `الربط محفوظ سحابياً ومقفل ضد الخروج ويعمل على الكمبيوتر والهاتف بدون فصل (أُرسل ${status.sentTotal} رسالة في هذه الجلسة).`
-                : isRestoringSaved
+                : isActivelyRestoring
                 ? `جلستك المحفوظة (${status.connectedPhone || 'مرتبطة'}) قيد التنشيط التلقائي في الخلفية بدون الحاجة لإعادة المسح.`
+                : isSavedPaused
+                ? `جلستك المحفوظة (${status.connectedPhone || 'مرتبطة'}) آمنة ولن تُمسح — تعذر الاتصال بالخادم حالياً. راجع السبب أدناه أو اضغط «تنشيط الاتصال الآن».`
                 : 'اربط رقم واتسابك مرة واحدة فقط (برمز 8 أرقام على نفس الهاتف أو رمز QR)، وسيُحفظ الربط سحابياً ليبقى ثابتاً في الكمبيوتر والهاتف دائماً.'}
             </p>
           </div>
@@ -342,6 +403,17 @@ export function BackgroundWhatsAppPanel({
                 <span>{status.connected ? 'تحديث الاتصال' : 'تنشيط الاتصال الآن'}</span>
               </button>
 
+              {!status.connected && status.hasSavedSession && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded((v) => !v)}
+                  className="px-3 py-2 text-xs font-bold bg-sky-700 hover:bg-sky-800 text-white rounded-xl inline-flex items-center gap-1.5 shadow-xs whitespace-nowrap"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>{expanded ? 'إخفاء توليد الكود' : 'توليد كود جديد (QR / رمز)'}</span>
+                </button>
+              )}
+
               {linkLocked ? (
                 <button
                   type="button"
@@ -353,15 +425,16 @@ export function BackgroundWhatsAppPanel({
                   <span>الربط مقفل (ثابت دائماً)</span>
                 </button>
               ) : confirmDisconnect ? (
-                <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl px-2 py-1">
+                <div className="inline-flex flex-wrap items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl px-2 py-1">
                   <span className="text-[11px] font-bold text-red-800">تأكيد فصل الربط نهائياً؟</span>
                   <button
                     type="button"
                     disabled={busyAction !== null}
-                    onClick={() => void handleDisconnect()}
-                    className="px-2.5 py-1 text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white rounded-lg"
+                    onClick={() => void handleDisconnect(false)}
+                    className="px-2.5 py-1 text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white rounded-lg inline-flex items-center gap-1"
                   >
-                    نعم، فصل
+                    {busyAction === 'disconnect' && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>نعم، فصل</span>
                   </button>
                   <button
                     type="button"
@@ -390,7 +463,11 @@ export function BackgroundWhatsAppPanel({
                     onClick={() => setConfirmDisconnect(true)}
                     className="px-3 py-2 text-xs font-semibold bg-white hover:bg-red-50 text-red-700 border border-red-200 rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
-                    <Unlink className="w-3.5 h-3.5" />
+                    {busyAction === 'disconnect' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Unlink className="w-3.5 h-3.5" />
+                    )}
                     <span>فصل الربط يدوياً</span>
                   </button>
                 </div>
@@ -426,18 +503,63 @@ export function BackgroundWhatsAppPanel({
       )}
 
       {status.lastError && (
-        <div className="mt-2.5 p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium">
-          {status.lastError}
+        <div className="mt-2.5 p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium space-y-2">
+          <div>{status.lastError}</div>
+          {(disconnectFailed || (!status.connected && status.hasSavedSession && !linkLocked)) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleDisconnect(true)}
+                className="px-3 py-1.5 text-[11px] font-bold bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg inline-flex items-center gap-1.5"
+              >
+                <Unlink className="w-3.5 h-3.5" />
+                <span>فصل محلياً وتوليد كود جديد</span>
+              </button>
+              <span className="text-[11px] text-red-700">
+                (يمسح الربط المحلي من هذا الجهاز فقط لتتمكن من توليد رمز ربط جديد فوراً)
+              </span>
+            </div>
+          )}
+          {isExeClient && /Publish|معاينة|AI Studio/i.test(status.lastError) && (
+            <div className="pt-2 border-t border-red-200 space-y-1.5">
+              <div className="text-[11px] font-bold text-slate-800">
+                رابط الخادم العام المنشور (اختياري — لحفظه مباشرة داخل تطبيق الويندوز بدون إعادة تثبيت):
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={customCloudUrl}
+                  onChange={(e) => setCustomCloudUrl(e.target.value)}
+                  placeholder="https://your-published-app.run.app"
+                  className="flex-1 min-w-[200px] px-2.5 py-1.5 text-[11px] bg-white border border-slate-300 rounded-lg text-slate-900"
+                />
+                <button
+                  type="button"
+                  disabled={busyAction !== null || !customCloudUrl.trim()}
+                  onClick={() => void handleSaveCloudUrl()}
+                  className="px-3 py-1.5 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg whitespace-nowrap"
+                >
+                  {busyAction === 'saveUrl' ? 'جارٍ الحفظ...' : 'حفظ وتحديث الاتصال'}
+                </button>
+              </div>
+              {cloudUrlFeedback && (
+                <div className="text-[11px] font-semibold text-emerald-800">{cloudUrlFeedback}</div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {!status.connected &&
-        !status.hasSavedSession &&
         (expanded ||
           Boolean(status.pairingCode) ||
           Boolean(status.qrDataUrl) ||
           busyAction === 'pairing' ||
-          busyAction === 'qr') && (
+          busyAction === 'qr' ||
+          status.status === 'pairing' ||
+          status.status === 'qr') && (
         <div className="mt-3 pt-3 border-t border-sky-200 grid grid-cols-1 lg:grid-cols-2 gap-3">
           {/* Option 1: 8-Digit Pairing Code (Best on same phone) */}
           <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-2.5">
@@ -472,7 +594,8 @@ export function BackgroundWhatsAppPanel({
               </button>
             </div>
 
-            {busyAction === 'pairing' && !status.pairingCode && (
+            {(busyAction === 'pairing' || (status.status === 'pairing' && !status.lastError)) &&
+              !status.pairingCode && (
               <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-300 flex items-center gap-2 text-xs font-bold text-emerald-900">
                 <Loader2 className="w-4 h-4 animate-spin text-emerald-700 shrink-0" />
                 <span>جارٍ توليد رمز الربط المكون من 8 أرقام من خادم واتساب (خلال ثوانٍ)...</span>
@@ -542,7 +665,9 @@ export function BackgroundWhatsAppPanel({
                   يتحدث تلقائياً فور المسح — لا تغلق هذه الصفحة أثناء المسح
                 </span>
               </div>
-            ) : busyAction === 'qr' || busyAction === 'reconnect' ? (
+            ) : busyAction === 'qr' ||
+              busyAction === 'reconnect' ||
+              (status.status === 'qr' && !status.lastError) ? (
               <div className="py-6 flex flex-col items-center justify-center gap-2 text-xs font-bold text-sky-900 bg-sky-50/60 border border-sky-200 rounded-xl">
                 <Loader2 className="w-5 h-5 animate-spin text-sky-700" />
                 <span>جارٍ توليد رمز QR الفوري...</span>

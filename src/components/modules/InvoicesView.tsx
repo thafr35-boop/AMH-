@@ -42,18 +42,33 @@ import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
 import {
   detectBelowCostItems,
   detectFutureDateWarning,
+  roundMoney,
+  safeMul,
+  safeSum,
 } from '../../lib/accountingMath';
 import { setUnsavedDraft } from '../../lib/unsavedDraftGuard';
 import { focusAndSelectField, focusErpSelector } from '../../lib/enterKeyNavigation';
 import { computeWeightedAverageCost } from '../../lib/weightedAverageCost';
 import {
+  buildProductSearchIndex,
   matchesProductWordTokens,
+  normalizeProductSearchText,
+  scoreIndexedProductMatch,
   toUpperEnglishProductName,
 } from '../../lib/productSearch';
 import {
   resolveLatestSellingPriceBase,
   resolveLatestSellingPriceInCurrency,
 } from '../../lib/pricing';
+
+const MAX_INVOICE_ITEMS = 150;
+
+function sanitizeLineQty(raw: unknown, imei?: string | null): number {
+  if (imei && String(imei).trim()) return 1;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.min(999999, Math.max(0.001, Number(n.toFixed(4))));
+}
 import {
   detectConnectedBixolonPrinter,
   downloadWindowsSilentPrintBridge,
@@ -530,6 +545,8 @@ export function InvoicesView({
     });
   }, [settings.whatsappAutoSendInvoices]);
   const [items, setItems] = useState<InvoiceItem[]>([]);
+  const itemsRef = useRef<InvoiceItem[]>(items);
+  itemsRef.current = items;
   const [showAdvancedHeader, setShowAdvancedHeader] = useState(false);
   const [pdfImportOpen, setPdfImportOpen] = useState(false);
   const [expandedItemIdx, setExpandedItemIdx] = useState<number | null>(null);
@@ -555,6 +572,12 @@ export function InvoicesView({
   const [selectedProductId, setSelectedProductId] = useState('');
   const [itemQty, setItemQty] = useState(1);
   const [itemPrice, setItemPrice] = useState(0);
+  const itemPriceEditedRef = useRef(false);
+  const barcodeBurstRef = useRef<{ lastTs: number; rapidCount: number; lastLen: number }>({
+    lastTs: 0,
+    rapidCount: 0,
+    lastLen: 0,
+  });
   const [itemNote, setItemNote] = useState('');
   const [itemImei, setItemImei] = useState('');
 
@@ -695,6 +718,44 @@ export function InvoicesView({
     }, 20);
   };
 
+  const isHardwareScanBurst = (nextVal: string): boolean => {
+    const trimmedLen = nextVal.trim().length;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const prev = barcodeBurstRef.current;
+    const deltaMs = now - prev.lastTs;
+    const lenDiff = nextVal.length - prev.lastLen;
+    if (trimmedLen === 0) {
+      barcodeBurstRef.current = { lastTs: now, rapidCount: 0, lastLen: 0 };
+      return false;
+    }
+    const nextRapidCount =
+      lenDiff >= 4 && prev.lastLen === 0
+        ? trimmedLen
+        : lenDiff > 0 && deltaMs > 0 && deltaMs <= 70
+        ? prev.rapidCount + lenDiff
+        : 1;
+    barcodeBurstRef.current = {
+      lastTs: now,
+      rapidCount: nextRapidCount,
+      lastLen: nextVal.length,
+    };
+    return trimmedLen >= 4 && nextRapidCount >= 4;
+  };
+
+  const resetDraftEntry = () => {
+    setSelectedProductId('');
+    setItemQty(1);
+    setItemPrice(0);
+    itemPriceEditedRef.current = false;
+    barcodeBurstRef.current = { lastTs: 0, rapidCount: 0, lastLen: 0 };
+    setItemImei('');
+    setItemNote('');
+    setBarcodeScanInput('');
+    setNewRowBarcodeInput('');
+    setInlineItemMenuOpen(false);
+    setHighlightedProdIdx(0);
+  };
+
   const focusProductEntry = () => {
     window.setTimeout(() => {
       const input = barcodeInputRef.current;
@@ -768,9 +829,18 @@ export function InvoicesView({
     setSelectedProductId('');
     setItemQty(1);
     setItemPrice(0);
+    itemPriceEditedRef.current = false;
+    barcodeBurstRef.current = { lastTs: 0, rapidCount: 0, lastLen: 0 };
     setItemImei('');
+    setItemNote('');
     setBarcodeScanInput('');
     setNewRowBarcodeInput('');
+    setInlineItemMenuOpen(false);
+    setExpandedItemIdx(null);
+    setOpenNoteItemIdx(null);
+    setItemOptionDiscount({});
+    setRevealedCostRowKey(null);
+    setEditingCostRowIdx(null);
     setEditingRowIdx(null);
     setEditingBarcodeRowIdx(null);
     setScanFeedback(null);
@@ -890,16 +960,23 @@ export function InvoicesView({
   ]);
 
   const buildCurrentPayload = (): InvoiceMutationInput => {
-    const cleanedPhone = cleanPhoneForSave(partyPhone, settings.whatsappCountryCode);
-    const curSubtotal = Number(items.reduce((s, it) => s + it.total, 0).toFixed(2));
+    const resolvedPartyId = resolveEffectivePartyId(partyId, partyName);
+    const matchedPartyForPhone = parties.find(
+      (p) =>
+        p.id === resolvedPartyId ||
+        normalizeProductSearchText(p.name) === normalizeProductSearchText(partyName)
+    );
+    const cleanedPhone =
+      cleanPhoneForSave(partyPhone, settings.whatsappCountryCode) ||
+      cleanPhoneForSave(matchedPartyForPhone?.phone, settings.whatsappCountryCode);
+    const curSubtotal = safeSum(items.map((it) => it.total), 2);
     const curDiscount =
       discountMode === 'percent'
-        ? Number(((curSubtotal * Math.min(100, Math.max(0, discountPercent))) / 100).toFixed(2))
+        ? roundMoney((curSubtotal * Math.min(100, Math.max(0, discountPercent))) / 100, 2)
         : Math.min(curSubtotal, Math.max(0, Number(discount) || 0));
-    const curTaxable = Math.max(0, curSubtotal - curDiscount);
-    const curTax = Number(((curTaxable * (Number(taxRate) || 0)) / 100).toFixed(2));
-    const curGrand = Number((curTaxable + curTax).toFixed(2));
-    const resolvedPartyId = resolveEffectivePartyId(partyId, partyName);
+    const curTaxable = Math.max(0, roundMoney(curSubtotal - curDiscount, 2));
+    const curTax = roundMoney((curTaxable * (Number(taxRate) || 0)) / 100, 2);
+    const curGrand = roundMoney(curTaxable + curTax, 2);
     const isCashCustomer = isCashWalkInCustomer(resolvedPartyId, partyName);
     const effectivePaymentMethod: PaymentMethod = isCashCustomer
       ? paymentMethod === 'card'
@@ -1110,7 +1187,7 @@ export function InvoicesView({
     setTemplateStyle(inv.templateStyle || settings.invoiceTemplate || 'crystal');
     setNotes(inv.notes || '');
     setItems(inv.items.map((it) => ({ ...it })));
-    setBarcodeScanInput('');
+    resetDraftEntry();
     setScanFeedback(null);
     setAutoSendWhatsapp(false);
     setHasUnsavedChanges(false);
@@ -1165,7 +1242,7 @@ export function InvoicesView({
         };
       })
     );
-    setBarcodeScanInput('');
+    resetDraftEntry();
     setScanFeedback(null);
     setAutoSendWhatsapp(
       canRunInvoicesVouchersAutoSendOnThisDevice() && (settings.whatsappAutoSendInvoices ?? true)
@@ -1220,7 +1297,7 @@ export function InvoicesView({
         };
       })
     );
-    setBarcodeScanInput('');
+    resetDraftEntry();
     setScanFeedback(null);
     setAutoSendWhatsapp(
       canRunInvoicesVouchersAutoSendOnThisDevice() && (settings.whatsappAutoSendInvoices ?? true)
@@ -1508,10 +1585,18 @@ export function InvoicesView({
 
   const availableImeisForSelected = useMemo(() => {
     if (!selectedProduct) return [];
-    return imeis.filter(
-      (r) => r.productId === selectedProduct.id && r.status === 'in_stock'
+    const usedImeis = new Set(
+      items.map((it) => String(it?.imei || '').trim().toLowerCase()).filter(Boolean)
     );
-  }, [imeis, selectedProduct]);
+    const expectedStatus = invoiceType === 'sale_return' ? 'sold' : 'in_stock';
+    return imeis.filter((r) => {
+      if ((r as { isDeleted?: boolean }).isDeleted === true) return false;
+      if (r.productId !== selectedProduct.id) return false;
+      if (r.status !== expectedStatus) return false;
+      const normImei = String(r.imei || '').trim().toLowerCase();
+      return Boolean(normImei) && !usedImeis.has(normImei);
+    });
+  }, [imeis, selectedProduct, invoiceType, items]);
 
   const { rates: effectiveRates, effectiveDate: rateEffectiveDate } = useMemo(
     () => getEffectiveRatesForDate(settings, date),
@@ -1571,8 +1656,13 @@ export function InvoicesView({
   }, [parties, invoiceType]);
 
   const sellableProducts = useMemo(
-    () => products.filter((p) => p.warehouse !== 'mohsen'),
+    () => products.filter((p) => p.warehouse !== 'mohsen' && (p as { isDeleted?: boolean }).isDeleted !== true),
     [products]
+  );
+
+  const sellableProductIndex = useMemo(
+    () => buildProductSearchIndex(sellableProducts),
+    [sellableProducts]
   );
 
   const productOptions = useMemo(
@@ -1612,33 +1702,46 @@ export function InvoicesView({
             settings.baseCurrency
           );
     const ratio = nextRate > 0 ? prevRate / nextRate : 1;
+    const pricePrecision =
+      invoiceType === 'purchase' || invoiceType === 'purchase_return' ? 4 : 2;
 
     setInvoiceCurrency(nextCurrency);
     setExchangeRate(nextRate);
     setExchangeRateDraft(String(nextRate));
-    // Scale existing line items cleanly into the newly chosen currency
+    // Scale existing line items, discount amount & paid amount cleanly into the newly chosen currency
     if (items.length > 0 && Number.isFinite(ratio) && ratio > 0) {
       setItems((prev) =>
         prev.map((it) => {
-          const newPrice = Number((it.unitPrice * ratio).toFixed(2));
+          const newPrice = roundExact(it.unitPrice * ratio, pricePrecision);
           return {
             ...it,
             unitPrice: newPrice,
-            total: Number((it.qty * newPrice).toFixed(2)),
+            total: safeMul(it.qty, newPrice, 2),
           };
         })
       );
     }
     if (itemPrice > 0 && Number.isFinite(ratio) && ratio > 0) {
-      setItemPrice(Number((itemPrice * ratio).toFixed(2)));
+      setItemPrice(roundExact(itemPrice * ratio, pricePrecision));
+    }
+    if (discountMode === 'amount' && discount > 0 && Number.isFinite(ratio) && ratio > 0) {
+      setDiscount(roundMoney(discount * ratio, 2));
+    }
+    if (paidAmount.trim() !== '' && Number.isFinite(ratio) && ratio > 0) {
+      const numPaid = Number(paidAmount);
+      if (Number.isFinite(numPaid) && numPaid > 0) {
+        setPaidAmount(String(roundMoney(numPaid * ratio, 2)));
+      }
     }
   };
 
   const computeUnitPriceForProduct = (
     prod: Product,
-    overrideTier?: 'auto' | 'retail' | 'semi_wholesale' | 'wholesale' | 'cost'
+    overrideTier?: 'auto' | 'retail' | 'semi_wholesale' | 'wholesale' | 'cost',
+    overrideType?: InvoiceType
   ): number => {
     const activeTier = overrideTier ?? priceTierOverride;
+    const activeType = overrideType ?? invoiceType;
     let baseUnitPrice = resolveLatestSellingPriceBase(prod, invoices, settings, 'retail');
     if (activeTier === 'cost') {
       baseUnitPrice = prod.costPrice;
@@ -1648,7 +1751,7 @@ export function InvoicesView({
       baseUnitPrice = resolveLatestSellingPriceBase(prod, invoices, settings, 'semi_wholesale');
     } else if (activeTier === 'retail') {
       baseUnitPrice = resolveLatestSellingPriceBase(prod, invoices, settings, 'retail');
-    } else if (invoiceType === 'purchase' || invoiceType === 'purchase_return') {
+    } else if (activeType === 'purchase' || activeType === 'purchase_return') {
       baseUnitPrice = prod.costPrice;
     } else if (selectedParty?.priceTier === 'wholesale') {
       baseUnitPrice = resolveLatestSellingPriceBase(prod, invoices, settings, 'wholesale');
@@ -1656,12 +1759,12 @@ export function InvoicesView({
       baseUnitPrice = resolveLatestSellingPriceBase(prod, invoices, settings, 'semi_wholesale');
     }
     if (invoiceCurrency === settings.baseCurrency) {
-      return activeTier === 'cost' || invoiceType === 'purchase' || invoiceType === 'purchase_return'
+      return activeTier === 'cost' || activeType === 'purchase' || activeType === 'purchase_return'
         ? roundExact(baseUnitPrice, 6)
         : Number(baseUnitPrice.toFixed(2));
     }
     const rate = normalizeExchangeRateValue(exchangeRate, invoiceCurrency, settings.baseCurrency);
-    return activeTier === 'cost' || invoiceType === 'purchase' || invoiceType === 'purchase_return'
+    return activeTier === 'cost' || activeType === 'purchase' || activeType === 'purchase_return'
       ? convertBaseToForeignExact(baseUnitPrice, rate, 6)
       : convertBaseToForeign(baseUnitPrice, rate);
   };
@@ -1672,6 +1775,7 @@ export function InvoicesView({
     setPriceTierOverride(nextTier);
     if (selectedProduct) {
       setItemPrice(computeUnitPriceForProduct(selectedProduct, nextTier));
+      itemPriceEditedRef.current = false;
     }
     if (items.length > 0) {
       setItems((prev) =>
@@ -1682,7 +1786,7 @@ export function InvoicesView({
           return {
             ...it,
             unitPrice: nextPrice,
-            total: Number((it.qty * nextPrice).toFixed(2)),
+            total: safeMul(it.qty, nextPrice, 2),
           };
         })
       );
@@ -1693,8 +1797,10 @@ export function InvoicesView({
   const handleSelectProduct = (prodId: string) => {
     setSelectedProductId(prodId);
     setItemImei('');
+    itemPriceEditedRef.current = false;
     const prod = products.find((p) => p.id === prodId);
     if (!prod) return;
+    if (prod.requiresImei) setItemQty(1);
     setItemPrice(computeUnitPriceForProduct(prod));
   };
 
@@ -1706,15 +1812,30 @@ export function InvoicesView({
     if (!trimmed) return { matched: false, status: 'warning', message: '' };
     const q = trimmed.toLowerCase();
 
-    // 1. Check exact IMEI / Serial match first
+    // 1. Check exact IMEI / Serial match first (ignoring soft-deleted IMEIs)
     const matchedImei = imeis.find(
       (r) =>
-        String(r?.imei || '').trim().toLowerCase() === q ||
-        String(r?.imei2 || '').trim().toLowerCase() === q
+        (r as { isDeleted?: boolean }).isDeleted !== true &&
+        (String(r?.imei || '').trim().toLowerCase() === q ||
+          String(r?.imei2 || '').trim().toLowerCase() === q)
     );
     if (matchedImei) {
       const prod = sellableProducts.find((p) => p.id === matchedImei.productId);
       if (prod) {
+        if ((invoiceType === 'sale' || invoiceType === 'purchase_return') && matchedImei.status === 'sold') {
+          const msg = `الرقم التسلسلي ${matchedImei.imei} مباع مسبقاً${matchedImei.saleInvoiceNo ? ` في الفاتورة ${matchedImei.saleInvoiceNo}` : ''} ولا يمكن إدراجه.`;
+          setScanFeedback({ kind: 'error', message: msg });
+          setBarcodeScanInput('');
+          barcodeInputRef.current?.focus();
+          return { matched: true, status: 'error', message: msg };
+        }
+        if (invoiceType === 'purchase' && matchedImei.status === 'in_stock') {
+          const msg = `الرقم التسلسلي ${matchedImei.imei} مسجل مسبقاً في المخزون ولا يمكن تكراره.`;
+          setScanFeedback({ kind: 'error', message: msg });
+          setBarcodeScanInput('');
+          barcodeInputRef.current?.focus();
+          return { matched: true, status: 'error', message: msg };
+        }
         const alreadyInInvoice = items.some(
           (it) =>
             String(it?.imei || '').trim().toLowerCase() ===
@@ -1727,6 +1848,11 @@ export function InvoicesView({
           barcodeInputRef.current?.focus();
           return { matched: true, status: 'error', message: msg };
         }
+        if (items.length >= MAX_INVOICE_ITEMS) {
+          const msg = `تم الوصول للحد الأقصى للأصناف في الفاتورة الواحدة (${MAX_INVOICE_ITEMS} صنفاً).`;
+          setScanFeedback({ kind: 'error', message: msg });
+          return { matched: true, status: 'error', message: msg };
+        }
         const unitPrice = computeUnitPriceForProduct(prod);
         const newItem: InvoiceItem = {
           productId: prod.id,
@@ -1737,13 +1863,21 @@ export function InvoicesView({
           costPrice: prod.costPrice,
           imei: matchedImei.imei,
           imeiId: matchedImei.id,
-          total: unitPrice,
+          total: roundMoney(unitPrice, 2),
         };
-        setItems((prev) => [...prev, newItem]);
+        setItems((prev) => {
+          const dup = prev.some(
+            (it) =>
+              String(it?.imei || '').trim().toLowerCase() ===
+              String(matchedImei.imei || '').trim().toLowerCase()
+          );
+          if (dup || prev.length >= MAX_INVOICE_ITEMS) return prev;
+          return [...prev, newItem];
+        });
         setHasUnsavedChanges(true);
         const msg = `تمت إضافة الجهاز تلقائياً بالـ IMEI: ${prod.name} (${matchedImei.imei})`;
         setScanFeedback({ kind: 'success', message: msg });
-        setBarcodeScanInput('');
+        resetDraftEntry();
         barcodeInputRef.current?.focus();
         return { matched: true, status: 'success', message: msg };
       }
@@ -1784,43 +1918,74 @@ export function InvoicesView({
     }
     if (matchedProd) {
       const unitPrice = computeUnitPriceForProduct(matchedProd);
-      const existingIdx = !matchedProd.requiresImei
-        ? items.findIndex((it) => it.productId === matchedProd.id && !it.imei)
+      const canMerge = !matchedProd.requiresImei;
+      const currentItems = itemsRef.current;
+      const existingMatchIdx = canMerge
+        ? currentItems.findIndex(
+            (it) =>
+              it.productId === matchedProd.id &&
+              !it.imei &&
+              Math.abs((Number(it.unitPrice) || 0) - unitPrice) < 0.0001 &&
+              !(it.note || '').trim()
+          )
         : -1;
-
-      let msg = '';
-      if (existingIdx >= 0) {
-        setItems((prev) =>
-          prev.map((it, i) => {
-            if (i !== existingIdx) return it;
-            const nextQty = it.qty + 1;
-            return {
-              ...it,
-              qty: nextQty,
-              total: Number((nextQty * it.unitPrice).toFixed(2)),
-            };
-          })
-        );
-        setHasUnsavedChanges(true);
-        msg = `تمت زيادة كمية الصنف تلقائياً: ${matchedProd.name} (+1)`;
-        setScanFeedback({ kind: 'success', message: msg });
-      } else {
-        const newItem: InvoiceItem = {
-          productId: matchedProd.id,
-          name: matchedProd.name,
-          sku: matchedProd.sku,
-          qty: 1,
-          unitPrice,
-          costPrice: matchedProd.costPrice,
-          imei: '',
-          total: unitPrice,
-        };
-        setItems((prev) => [...prev, newItem]);
-        setHasUnsavedChanges(true);
-        msg = `تمت إضافة الصنف تلقائياً بالباركود: ${matchedProd.name}`;
-        setScanFeedback({ kind: 'success', message: msg });
+      if (existingMatchIdx < 0 && currentItems.length >= MAX_INVOICE_ITEMS) {
+        const msg = `تم الوصول للحد الأقصى للأصناف في الفاتورة الواحدة (${MAX_INVOICE_ITEMS} صنفاً).`;
+        setScanFeedback({ kind: 'error', message: msg });
+        return { matched: true, status: 'error', message: msg };
       }
-      setBarcodeScanInput('');
+
+      let nextItems: InvoiceItem[];
+      let resolvedTargetIdx = existingMatchIdx;
+      if (existingMatchIdx >= 0) {
+        nextItems = currentItems.map((it, i) => {
+          if (i !== existingMatchIdx) return it;
+          const nextQty = sanitizeLineQty(it.qty + 1);
+          return {
+            ...it,
+            qty: nextQty,
+            total: safeMul(nextQty, it.unitPrice, 2),
+          };
+        });
+      } else {
+        resolvedTargetIdx = currentItems.length;
+        nextItems = [
+          ...currentItems,
+          {
+            productId: matchedProd.id,
+            name: matchedProd.name,
+            sku: matchedProd.sku,
+            qty: 1,
+            unitPrice,
+            costPrice: matchedProd.costPrice,
+            imei: '',
+            total: roundMoney(unitPrice, 2),
+          },
+        ];
+      }
+      itemsRef.current = nextItems;
+      setItems(nextItems);
+      setHasUnsavedChanges(true);
+
+      const totalProductQty = nextItems
+        .filter((it) => it.productId === matchedProd.id)
+        .reduce((s, it) => s + Number(it.qty || 0), 0);
+      const projected = Number(matchedProd.stockQty || 0) - totalProductQty;
+      if (invoiceType === 'sale' && (Number(matchedProd.stockQty || 0) <= 0 || projected < 0)) {
+        setNegStockPrompt({
+          product: matchedProd,
+          qtyNeeded: Math.max(1, Math.ceil(Math.abs(projected))),
+          saleUnitPrice: unitPrice,
+          insertTargetRowIdx: resolvedTargetIdx,
+        });
+      }
+
+      const msg =
+        existingMatchIdx >= 0
+          ? `تمت زيادة كمية الصنف تلقائياً: ${matchedProd.name} (+1)`
+          : `تمت إضافة الصنف تلقائياً بالباركود: ${matchedProd.name}`;
+      setScanFeedback({ kind: 'success', message: msg });
+      resetDraftEntry();
       barcodeInputRef.current?.focus();
       return { matched: true, status: 'success', message: msg };
     }
@@ -1872,7 +2037,17 @@ export function InvoicesView({
 
   // Direct USB / Bluetooth HID Hardware Barcode Scanner support inside Invoices
   useHardwareBarcodeScanner({
-    enabled: !quickPartyOpen && !pdfImportOpen && !cameraScannerTarget && !autoSavePrompt,
+    enabled:
+      !quickPartyOpen &&
+      !pdfImportOpen &&
+      !cameraScannerTarget &&
+      !autoSavePrompt &&
+      !onyxPickerModal &&
+      !editProdModal &&
+      !linkBarcodeModal &&
+      !saveDateConfirmOpen &&
+      !negStockPrompt &&
+      !quickImportModal,
     onScan: (rawCode) => {
       const cleaned = normalizeScannedBarcode(rawCode);
       if (!cleaned) return;
@@ -1978,81 +2153,159 @@ export function InvoicesView({
     }
   };
 
-  const handleAddItem = () => {
-    if (!selectedProduct || itemQty <= 0) return;
-    const matchedImei = availableImeisForSelected.find((r) => r.imei === itemImei.trim());
-    const unitPrice = Number(itemPrice) || 0;
-    const cleanImei = itemImei.trim();
+  const validateDraftOrLineImei = (
+    prod: Product,
+    cleanImei: string,
+    excludeRowIdx?: number
+  ): { ok: true; matchedImei?: ImeiRecord } | { ok: false; message: string } => {
+    if (!cleanImei) return { ok: true };
+    const norm = cleanImei.toLowerCase();
+    const dupInInvoice = items.some(
+      (it, idx) =>
+        idx !== excludeRowIdx &&
+        String(it?.imei || '').trim().toLowerCase() === norm
+    );
+    if (dupInInvoice) {
+      return { ok: false, message: `الرقم التسلسلي ${cleanImei} مضاف مسبقاً في هذه الفاتورة.` };
+    }
+    const matched = imeis.find(
+      (r) =>
+        (r as { isDeleted?: boolean }).isDeleted !== true &&
+        (String(r?.imei || '').trim().toLowerCase() === norm ||
+          String(r?.imei2 || '').trim().toLowerCase() === norm)
+    );
+    if (matched) {
+      if ((invoiceType === 'sale' || invoiceType === 'purchase_return') && matched.status === 'sold') {
+        return {
+          ok: false,
+          message: `الرقم التسلسلي ${matched.imei} مباع مسبقاً${matched.saleInvoiceNo ? ` في الفاتورة ${matched.saleInvoiceNo}` : ''} ولا يمكن استخدامه.`,
+        };
+      }
+      if (invoiceType === 'purchase' && matched.status === 'in_stock') {
+        return {
+          ok: false,
+          message: `الرقم التسلسلي ${matched.imei} مسجل مسبقاً في المخزون ولا يمكن تكراره.`,
+        };
+      }
+      if (matched.productId !== prod.id) {
+        return {
+          ok: false,
+          message: `الرقم التسلسلي ${matched.imei} مرتبط بصنف آخر في السجل.`,
+        };
+      }
+    }
+    return { ok: true, matchedImei: matched };
+  };
 
+  const handleAddItem = () => {
+    if (!selectedProduct) return;
+    const cleanImei = itemImei.trim();
+    const safeQty = sanitizeLineQty(
+      itemQty,
+      cleanImei || (selectedProduct.requiresImei ? '1' : '')
+    );
+    if (safeQty <= 0) return;
+
+    const imeiCheck = validateDraftOrLineImei(selectedProduct, cleanImei);
+    if (!imeiCheck.ok) {
+      setScanFeedback({ kind: 'error', message: imeiCheck.message });
+      return;
+    }
+
+    const unitPrice = Math.max(0, Number(itemPrice) || 0);
     const cleanNote = itemNote.trim();
+    const currentItems = itemsRef.current;
 
     if (!cleanImei && !selectedProduct.requiresImei && !cleanNote) {
-      const existingIdx = items.findIndex(
+      const existingIdx = currentItems.findIndex(
         (it) =>
           it.productId === selectedProduct.id &&
           !it.imei &&
-          it.unitPrice === unitPrice &&
+          Math.abs((Number(it.unitPrice) || 0) - unitPrice) < 0.0001 &&
           !(it.note || '').trim()
       );
       if (existingIdx >= 0) {
-        setItems((prev) =>
-          prev.map((it, i) => {
-            if (i !== existingIdx) return it;
-            const nextQty = it.qty + itemQty;
-            return {
-              ...it,
-              qty: nextQty,
-              total: Number((nextQty * it.unitPrice).toFixed(2)),
-            };
-          })
-        );
+        const nextItems = currentItems.map((it, i) => {
+          if (i !== existingIdx) return it;
+          const nextQty = sanitizeLineQty(it.qty + safeQty);
+          return {
+            ...it,
+            qty: nextQty,
+            total: safeMul(nextQty, it.unitPrice, 2),
+          };
+        });
+        itemsRef.current = nextItems;
+        setItems(nextItems);
         setHasUnsavedChanges(true);
-        setSelectedProductId('');
-        setItemQty(1);
-        setItemPrice(0);
-        setItemImei('');
-        setItemNote('');
+        if (invoiceType === 'sale') {
+          const totalProductQty = nextItems
+            .filter((it) => it.productId === selectedProduct.id)
+            .reduce((s, it) => s + Number(it.qty || 0), 0);
+          const projected = Number(selectedProduct.stockQty || 0) - totalProductQty;
+          if (Number(selectedProduct.stockQty || 0) <= 0 || projected < 0) {
+            setNegStockPrompt({
+              product: selectedProduct,
+              qtyNeeded: Math.max(1, Math.ceil(Math.abs(projected))),
+              saleUnitPrice: unitPrice,
+              insertTargetRowIdx: existingIdx,
+            });
+          }
+        }
+        setScanFeedback({
+          kind: 'success',
+          message: `تمت زيادة كمية الصنف في الفاتورة: ${selectedProduct.name} (+${safeQty})`,
+        });
+        resetDraftEntry();
+        setTimeout(() => focusAndSelectField(barcodeInputRef.current), 40);
         return;
       }
+    }
+
+    if (currentItems.length >= MAX_INVOICE_ITEMS) {
+      setScanFeedback({
+        kind: 'error',
+        message: `تم الوصول للحد الأقصى للأصناف في الفاتورة الواحدة (${MAX_INVOICE_ITEMS} صنفاً).`,
+      });
+      return;
     }
 
     const newItem: InvoiceItem = {
       productId: selectedProduct.id,
       name: selectedProduct.name,
       sku: selectedProduct.sku,
-      qty: itemQty,
+      qty: safeQty,
       unitPrice,
       costPrice: selectedProduct.costPrice,
       imei: cleanImei,
-      imeiId: matchedImei?.id,
+      imeiId: imeiCheck.matchedImei?.id,
       ...(cleanNote ? { note: cleanNote } : {}),
-      total: Number((itemQty * unitPrice).toFixed(2)),
+      total: safeMul(safeQty, unitPrice, 2),
     };
-    setItems((prev) => [...prev, newItem]);
+    const nextRowIdx = currentItems.length;
+    const nextItems = [...currentItems, newItem];
+    itemsRef.current = nextItems;
+    setItems(nextItems);
     setHasUnsavedChanges(true);
-    setSelectedProductId('');
-    setItemQty(1);
-    setItemPrice(0);
-    setItemImei('');
-    setItemNote('');
-    setBarcodeScanInput('');
-    setNewRowBarcodeInput('');
-    setInlineItemMenuOpen(false);
+    setScanFeedback({
+      kind: 'success',
+      message: `تم إدراج الصنف في الفاتورة: ${selectedProduct.name}`,
+    });
+    resetDraftEntry();
     // Check if sale causes negative stock and prompt quick product import
     if (invoiceType === 'sale') {
-      const alreadyQty = items
+      const totalProductQty = nextItems
         .filter((it) => it.productId === selectedProduct.id)
         .reduce((s, it) => s + Number(it.qty || 0), 0);
-      const projected = Number(selectedProduct.stockQty || 0) - (alreadyQty + itemQty);
+      const projected = Number(selectedProduct.stockQty || 0) - totalProductQty;
       if (Number(selectedProduct.stockQty || 0) <= 0 || projected < 0) {
         setNegStockPrompt({
           product: selectedProduct,
           qtyNeeded: Math.max(1, Math.ceil(Math.abs(projected))),
           saleUnitPrice: unitPrice,
           imei: cleanImei,
-          imeiId: matchedImei?.id,
+          imeiId: imeiCheck.matchedImei?.id,
           note: cleanNote,
-          insertTargetRowIdx: items.length,
+          insertTargetRowIdx: nextRowIdx,
         });
       }
     }
@@ -2194,54 +2447,75 @@ export function InvoicesView({
   };
 
   const inlineFilteredProducts = useMemo(() => {
-    if (!barcodeScanInput.trim()) return sellableProducts.slice(0, 30);
-    return sellableProducts
-      .filter((p) =>
-        matchesProductWordTokens(
-          barcodeScanInput,
-          p.name,
-          p.sku,
-          p.barcode,
-          p.brand,
-          p.supplierName
-        )
-      )
-      .slice(0, 30);
-  }, [sellableProducts, barcodeScanInput]);
+    const cleanQ = normalizeProductSearchText(barcodeScanInput);
+    if (!cleanQ) return sellableProducts.slice(0, 30);
+    const tokens = cleanQ.split(' ').filter(Boolean);
+    const scored: { item: Product; score: number }[] = [];
+    for (let i = 0; i < sellableProductIndex.length; i++) {
+      const score = scoreIndexedProductMatch(sellableProductIndex[i], cleanQ, tokens);
+      if (score > 0) scored.push({ item: sellableProductIndex[i].item, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 30).map((s) => s.item);
+  }, [sellableProducts, sellableProductIndex, barcodeScanInput]);
 
   const rowFilteredProducts = useMemo(() => {
-    if (!rowSearchQuery.trim()) return sellableProducts.slice(0, 25);
-    return sellableProducts
-      .filter((p) =>
-        matchesProductWordTokens(
-          rowSearchQuery,
-          p.name,
-          p.sku,
-          p.barcode,
-          p.brand,
-          p.supplierName
-        )
-      )
-      .slice(0, 25);
-  }, [sellableProducts, rowSearchQuery]);
+    const cleanQ = normalizeProductSearchText(rowSearchQuery);
+    if (!cleanQ) return sellableProducts.slice(0, 25);
+    const tokens = cleanQ.split(' ').filter(Boolean);
+    const scored: { item: Product; score: number }[] = [];
+    for (let i = 0; i < sellableProductIndex.length; i++) {
+      const score = scoreIndexedProductMatch(sellableProductIndex[i], cleanQ, tokens);
+      if (score > 0) scored.push({ item: sellableProductIndex[i].item, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 25).map((s) => s.item);
+  }, [sellableProducts, sellableProductIndex, rowSearchQuery]);
 
   const handleReplaceRowProduct = (idx: number, prod: Product) => {
+    const currentItems = itemsRef.current;
+    const targetRow = currentItems[idx];
+    if (targetRow && targetRow.productId === prod.id && targetRow.imei) {
+      const rowImeiCheck = validateDraftOrLineImei(prod, targetRow.imei, idx);
+      if (!rowImeiCheck.ok) {
+        setScanFeedback({ kind: 'error', message: rowImeiCheck.message });
+        return;
+      }
+    }
     const unitPrice = computeUnitPriceForProduct(prod);
-    setItems((prev) =>
-      prev.map((row, i) => {
-        if (i !== idx) return row;
-        const safeQty = Math.max(1, row.qty || 1);
-        return {
-          ...row,
-          productId: prod.id,
-          name: prod.name,
-          sku: prod.sku,
-          unitPrice,
-          costPrice: prod.costPrice,
-          total: Number((safeQty * unitPrice).toFixed(2)),
-        };
-      })
-    );
+    const nextItems = currentItems.map((row, i) => {
+      if (i !== idx) return row;
+      const changingProd = row.productId !== prod.id;
+      const nextImei = changingProd ? '' : row.imei;
+      const safeQty = sanitizeLineQty(row.qty, nextImei || (prod.requiresImei ? '1' : ''));
+      return {
+        ...row,
+        productId: prod.id,
+        name: prod.name,
+        sku: prod.sku,
+        qty: safeQty,
+        unitPrice,
+        costPrice: prod.costPrice,
+        ...(changingProd ? { imei: '', imeiId: undefined } : {}),
+        total: safeMul(safeQty, unitPrice, 2),
+      };
+    });
+    itemsRef.current = nextItems;
+    setItems(nextItems);
+    if (invoiceType === 'sale') {
+      const totalProductQty = nextItems
+        .filter((it) => it.productId === prod.id)
+        .reduce((s, it) => s + Number(it.qty || 0), 0);
+      const projected = Number(prod.stockQty || 0) - totalProductQty;
+      if (Number(prod.stockQty || 0) <= 0 || projected < 0) {
+        setNegStockPrompt({
+          product: prod,
+          qtyNeeded: Math.max(1, Math.ceil(Math.abs(projected))),
+          saleUnitPrice: unitPrice,
+          insertTargetRowIdx: idx,
+        });
+      }
+    }
     setHasUnsavedChanges(true);
     setEditingRowIdx(null);
     setRowSearchQuery('');
@@ -2256,47 +2530,78 @@ export function InvoicesView({
   };
 
   const handleQuickInsertProductFromColumn = (prod: Product) => {
-    const unitPrice = itemPrice > 0 && selectedProductId === prod.id
-      ? itemPrice
-      : computeUnitPriceForProduct(prod);
-    const qtyToInsert = Math.max(1, Number(itemQty) || 1);
-    const cleanImei = itemImei.trim();
+    const unitPrice =
+      (itemPriceEditedRef.current || itemPrice > 0) && selectedProductId === prod.id
+        ? Math.max(0, Number(itemPrice) || 0)
+        : computeUnitPriceForProduct(prod);
+    const cleanImei = selectedProductId === prod.id ? itemImei.trim() : '';
+    const qtyToInsert = sanitizeLineQty(
+      itemQty,
+      cleanImei || (prod.requiresImei ? '1' : '')
+    );
+    const cleanNote = itemNote.trim();
 
-    if (!cleanImei && !prod.requiresImei) {
-      const existingIdx = items.findIndex(
-        (it) => it.productId === prod.id && !it.imei && it.unitPrice === unitPrice
+    const quickImeiCheck = cleanImei ? validateDraftOrLineImei(prod, cleanImei) : null;
+    if (quickImeiCheck && !quickImeiCheck.ok) {
+      setScanFeedback({ kind: 'error', message: quickImeiCheck.message });
+      return;
+    }
+
+    const currentItems = itemsRef.current;
+    if (!cleanImei && !prod.requiresImei && !cleanNote) {
+      const existingIdx = currentItems.findIndex(
+        (it) =>
+          it.productId === prod.id &&
+          !it.imei &&
+          Math.abs((Number(it.unitPrice) || 0) - unitPrice) < 0.0001 &&
+          !(it.note || '').trim()
       );
       if (existingIdx >= 0) {
-        setItems((prev) =>
-          prev.map((it, i) => {
-            if (i !== existingIdx) return it;
-            const nextQty = it.qty + qtyToInsert;
-            return {
-              ...it,
-              qty: nextQty,
-              total: Number((nextQty * it.unitPrice).toFixed(2)),
-            };
-          })
-        );
+        const nextItems = currentItems.map((it, i) => {
+          if (i !== existingIdx) return it;
+          const nextQty = sanitizeLineQty(it.qty + qtyToInsert);
+          return {
+            ...it,
+            qty: nextQty,
+            total: safeMul(nextQty, it.unitPrice, 2),
+          };
+        });
+        itemsRef.current = nextItems;
+        setItems(nextItems);
         setHasUnsavedChanges(true);
+        if (invoiceType === 'sale') {
+          const totalProductQty = nextItems
+            .filter((it) => it.productId === prod.id)
+            .reduce((s, it) => s + Number(it.qty || 0), 0);
+          const projected = Number(prod.stockQty || 0) - totalProductQty;
+          if (Number(prod.stockQty || 0) <= 0 || projected < 0) {
+            setNegStockPrompt({
+              product: prod,
+              qtyNeeded: Math.max(1, Math.ceil(Math.abs(projected))),
+              saleUnitPrice: unitPrice,
+              insertTargetRowIdx: existingIdx,
+            });
+          }
+        }
         setScanFeedback({
           kind: 'success',
           message: `تمت زيادة كمية الصنف في الفاتورة: ${prod.name} (+${qtyToInsert})`,
         });
-        setBarcodeScanInput('');
-        setSelectedProductId('');
-        setItemQty(1);
-        setItemPrice(0);
-        setItemImei('');
-        setInlineItemMenuOpen(false);
+        resetDraftEntry();
         focusErpSelector(`[data-inv-row="${existingIdx}"][data-inv-col="qty"]`);
         return;
       }
     }
 
-    const matchedImei = imeis.find(
-      (r) => r.productId === prod.id && r.imei === cleanImei
-    );
+    if (currentItems.length >= MAX_INVOICE_ITEMS) {
+      setScanFeedback({
+        kind: 'error',
+        message: `تم الوصول للحد الأقصى للأصناف في الفاتورة الواحدة (${MAX_INVOICE_ITEMS} صنفاً).`,
+      });
+      return;
+    }
+
+    const matchedImei = quickImeiCheck?.matchedImei;
 
     const newItem: InvoiceItem = {
       productId: prod.id,
@@ -2307,20 +2612,23 @@ export function InvoicesView({
       costPrice: prod.costPrice,
       imei: cleanImei,
       imeiId: matchedImei?.id,
-      total: Number((qtyToInsert * unitPrice).toFixed(2)),
+      ...(cleanNote ? { note: cleanNote } : {}),
+      total: safeMul(qtyToInsert, unitPrice, 2),
     };
-    const nextRowIdx = items.length;
-    setItems((prev) => [...prev, newItem]);
+    const nextRowIdx = currentItems.length;
+    const nextItems = [...currentItems, newItem];
+    itemsRef.current = nextItems;
+    setItems(nextItems);
     setHasUnsavedChanges(true);
     setScanFeedback({
       kind: 'success',
       message: `تم إدراج الصنف في الفاتورة: ${prod.name}`,
     });
     if (invoiceType === 'sale') {
-      const alreadyQty = items
+      const totalProductQty = nextItems
         .filter((it) => it.productId === prod.id)
         .reduce((s, it) => s + Number(it.qty || 0), 0);
-      const projected = Number(prod.stockQty || 0) - (alreadyQty + qtyToInsert);
+      const projected = Number(prod.stockQty || 0) - totalProductQty;
       if (Number(prod.stockQty || 0) <= 0 || projected < 0) {
         setNegStockPrompt({
           product: prod,
@@ -2328,17 +2636,12 @@ export function InvoicesView({
           saleUnitPrice: unitPrice,
           imei: cleanImei,
           imeiId: matchedImei?.id,
+          note: cleanNote,
           insertTargetRowIdx: nextRowIdx,
         });
       }
     }
-    setBarcodeScanInput('');
-    setNewRowBarcodeInput('');
-    setSelectedProductId('');
-    setItemQty(1);
-    setItemPrice(0);
-    setItemImei('');
-    setInlineItemMenuOpen(false);
+    resetDraftEntry();
     // Smooth ERP Enter flow: Item Name -> Quantity -> Price -> Next Item Name
     focusErpSelector(
       cleanImei
@@ -2423,25 +2726,52 @@ export function InvoicesView({
       return;
     }
 
-    // 2. Open the dedicated large Onyx Pro Product Search & Selection Modal Window pre-filled with the query
+    // 2. If inline autocomplete list has a highlighted match, insert/select it smoothly!
+    if (inlineItemMenuOpen && inlineFilteredProducts.length > 0) {
+      const targetProd =
+        inlineFilteredProducts[
+          Math.min(highlightedProdIdx, Math.max(0, inlineFilteredProducts.length - 1))
+        ];
+      if (targetProd) {
+        if (targetProd.requiresImei) {
+          handleSelectProduct(targetProd.id);
+          setBarcodeScanInput(targetProd.name);
+          setNewRowBarcodeInput(targetProd.barcode || targetProd.sku);
+          setInlineItemMenuOpen(false);
+          setTimeout(() => focusAndSelectField(newRowQtyRef.current), 40);
+        } else {
+          handleQuickInsertProductFromColumn(targetProd);
+          playBarcodeBeep('success');
+        }
+        return;
+      }
+    }
+
+    // 3. Otherwise open the dedicated large Onyx Pro Product Search & Selection Modal pre-filled with the query
     openOnyxPickerModal('new', raw);
   };
 
   const onyxModalFilteredProducts = useMemo(() => {
-    return sellableProducts.filter((p) => {
-      if (onyxModalCategory !== 'all' && p.category !== onyxModalCategory) return false;
-      if (onyxModalInStockOnly && p.stockQty <= 0) return false;
-      if (!onyxModalQuery.trim()) return true;
-      return matchesProductWordTokens(
-        onyxModalQuery,
-        p.name,
-        p.sku,
-        p.barcode,
-        p.brand,
-        p.supplierName
-      );
-    });
-  }, [sellableProducts, onyxModalQuery, onyxModalCategory, onyxModalInStockOnly]);
+    const cleanQ = normalizeProductSearchText(onyxModalQuery);
+    if (!cleanQ) {
+      return sellableProducts.filter((p) => {
+        if (onyxModalCategory !== 'all' && p.category !== onyxModalCategory) return false;
+        if (onyxModalInStockOnly && p.stockQty <= 0) return false;
+        return true;
+      });
+    }
+    const tokens = cleanQ.split(' ').filter(Boolean);
+    const scored: { item: Product; score: number }[] = [];
+    for (let i = 0; i < sellableProductIndex.length; i++) {
+      const entry = sellableProductIndex[i];
+      if (onyxModalCategory !== 'all' && entry.item.category !== onyxModalCategory) continue;
+      if (onyxModalInStockOnly && entry.item.stockQty <= 0) continue;
+      const score = scoreIndexedProductMatch(entry, cleanQ, tokens);
+      if (score > 0) scored.push({ item: entry.item, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.item);
+  }, [sellableProducts, sellableProductIndex, onyxModalQuery, onyxModalCategory, onyxModalInStockOnly]);
 
   const handlePickProductFromOnyxModal = (prod: Product) => {
     if (!onyxPickerModal) return;
@@ -2523,9 +2853,10 @@ export function InvoicesView({
 
   const openQuickProductModal = (prefillBarcode = '') => {
     const cleanCode = prefillBarcode.trim();
-    setQprName('');
-    setQprSku(cleanCode || `SKU-${Date.now().toString().slice(-5)}`);
-    setQprBarcode(cleanCode);
+    const looksLikeProductName = /[\u0600-\u06FF\s]/.test(cleanCode);
+    setQprName(looksLikeProductName ? toUpperEnglishProductName(cleanCode) : '');
+    setQprSku(!looksLikeProductName && cleanCode ? cleanCode : `SKU-${Date.now().toString().slice(-5)}`);
+    setQprBarcode(looksLikeProductName ? '' : cleanCode);
     setQprCategory('smartphone');
     setQprBrand('');
     setQprUnit('قطعة');
@@ -2556,12 +2887,29 @@ export function InvoicesView({
       setQprError('لا يمكن إدخال أسعار أو كميات مخزون سالبة.');
       return;
     }
+    const cleanSku = (qprSku.trim() || `SKU-${Date.now().toString().slice(-5)}`).toLowerCase();
+    const cleanBarcode = qprBarcode.trim().toLowerCase();
+    const dupProd = products.find(
+      (p) =>
+        (p as { isDeleted?: boolean }).isDeleted !== true &&
+        ((cleanBarcode && String(p.barcode || '').trim().toLowerCase() === cleanBarcode) ||
+          String(p.sku || '').trim().toLowerCase() === cleanSku)
+    );
+    if (dupProd) {
+      setQprError(
+        `الباركود أو الرمز مستخدم مسبقاً للصنف «${dupProd.name}». يرجى تغييره أو البحث عنه وإدراجه مباشرة.`
+      );
+      return;
+    }
     setQprError(null);
     setQprSaving(true);
     try {
       const retail = Math.max(0, Number(qprRetailPrice) || 0);
       const cost = Math.max(0, Number(qprCostPrice) || 0);
       const wholesale = Math.max(0, Number(qprWholesalePrice) || 0) || retail;
+      // In purchase invoices when auto-inserting, initial stock must be 0 so saving the purchase invoice doesn't double-count stock!
+      const safeInitialStock =
+        invoiceType === 'purchase' && qprAutoInsert ? 0 : Math.max(0, Number(qprStockQty) || 0);
       const created = await onQuickCreateProduct({
         name: toUpperEnglishProductName(qprName.trim()),
         sku: qprSku.trim() || `SKU-${Date.now().toString().slice(-5)}`,
@@ -2577,15 +2925,16 @@ export function InvoicesView({
         retailPrice: retail,
         semiWholesalePrice: retail,
         wholesalePrice: wholesale,
-        stockQty: Math.max(0, Number(qprStockQty) || 0),
+        stockQty: safeInitialStock,
         minStock: 1,
         warrantyMonths: 0,
       });
 
       if (created) {
         const unitPrice = computeUnitPriceForProduct(created);
-        if (qprAutoInsert) {
-          const insertQty = Math.max(1, Math.floor(Number(qprInsertQty) || 1));
+        const insertQty = sanitizeLineQty(qprInsertQty, qprRequiresImei ? '1' : '');
+        const currentItems = itemsRef.current;
+        if (qprAutoInsert && currentItems.length < MAX_INVOICE_ITEMS) {
           const newItem: InvoiceItem = {
             productId: created.id,
             name: created.name,
@@ -2594,9 +2943,11 @@ export function InvoicesView({
             unitPrice,
             costPrice: created.costPrice,
             imei: '',
-            total: Number((insertQty * unitPrice).toFixed(2)),
+            total: safeMul(insertQty, unitPrice, 2),
           };
-          setItems((prev) => [...prev, newItem]);
+          const nextItems = [...currentItems, newItem];
+          itemsRef.current = nextItems;
+          setItems(nextItems);
           setHasUnsavedChanges(true);
           setScanFeedback({
             kind: 'success',
@@ -2605,15 +2956,21 @@ export function InvoicesView({
         } else {
           setSelectedProductId(created.id);
           setItemPrice(unitPrice);
-          setItemQty(Math.max(1, Math.floor(Number(qprInsertQty) || 1)));
+          itemPriceEditedRef.current = false;
+          setItemQty(insertQty);
           setItemImei('');
           setScanFeedback({
-            kind: 'success',
-            message: `تم حفظ الصنف الجديد "${created.name}" واختياره في قائمة الإدراج.`,
+            kind: qprAutoInsert && currentItems.length >= MAX_INVOICE_ITEMS ? 'error' : 'success',
+            message:
+              qprAutoInsert && currentItems.length >= MAX_INVOICE_ITEMS
+                ? `تم حفظ الصنف "${created.name}" بالمخزون (وصلت الفاتورة للحد الأقصى ${MAX_INVOICE_ITEMS}).`
+                : `تم حفظ الصنف الجديد "${created.name}" واختياره في قائمة الإدراج.`,
           });
         }
         setBarcodeScanInput('');
         setQuickProductOpen(false);
+      } else {
+        setQprError('تعذر حفظ الصنف في قاعدة البيانات المحلية — تأكد من تسجيل الدخول وحاول مرة أخرى.');
       }
     } finally {
       setQprSaving(false);
@@ -2621,13 +2978,12 @@ export function InvoicesView({
   };
 
   const handleUpdateLineQty = (idx: number, nextQty: number) => {
-    const safeQty = Math.max(1, Math.floor(nextQty) || 1);
     setItems((prev) =>
-      prev.map((it, i) =>
-        i === idx
-          ? { ...it, qty: safeQty, total: Number((safeQty * it.unitPrice).toFixed(2)) }
-          : it
-      )
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const safeQty = sanitizeLineQty(nextQty, it.imei);
+        return { ...it, qty: safeQty, total: safeMul(safeQty, it.unitPrice, 2) };
+      })
     );
     setHasUnsavedChanges(true);
   };
@@ -2637,7 +2993,7 @@ export function InvoicesView({
     setItems((prev) =>
       prev.map((it, i) =>
         i === idx
-          ? { ...it, unitPrice: safePrice, total: Number((it.qty * safePrice).toFixed(2)) }
+          ? { ...it, unitPrice: safePrice, total: safeMul(it.qty, safePrice, 2) }
           : it
       )
     );
@@ -2651,17 +3007,36 @@ export function InvoicesView({
     setHasUnsavedChanges(true);
   };
 
-  const subtotal = useMemo(
-    () => Number(items.reduce((s, it) => s + it.total, 0).toFixed(2)),
-    [items]
-  );
+  const handleRemoveLineItem = (idx: number) => {
+    setItems((prev) => prev.filter((_, i) => i !== idx));
+    setExpandedItemIdx((prev) => (prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev));
+    setOpenNoteItemIdx((prev) => (prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev));
+    setEditingRowIdx((prev) => (prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev));
+    setEditingBarcodeRowIdx((prev) => (prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev));
+    setEditingCostRowIdx((prev) => (prev === null ? null : prev === idx ? null : prev > idx ? prev - 1 : prev));
+    setRevealedCostRowKey((prev) =>
+      typeof prev === 'number' ? (prev === idx ? null : prev > idx ? prev - 1 : prev) : prev
+    );
+    setItemOptionDiscount((prev) => {
+      const next: Record<number, number> = {};
+      for (const [kStr, v] of Object.entries(prev)) {
+        const k = Number(kStr);
+        if (k < idx) next[k] = v;
+        else if (k > idx) next[k - 1] = v;
+      }
+      return next;
+    });
+    setHasUnsavedChanges(true);
+  };
+
+  const subtotal = useMemo(() => safeSum(items.map((it) => it.total), 2), [items]);
   const effectiveDiscount =
     discountMode === 'percent'
-      ? Number(((subtotal * Math.min(100, Math.max(0, discountPercent))) / 100).toFixed(2))
+      ? roundMoney((subtotal * Math.min(100, Math.max(0, discountPercent))) / 100, 2)
       : Math.min(subtotal, Math.max(0, Number(discount) || 0));
-  const taxable = Math.max(0, subtotal - effectiveDiscount);
-  const tax = Number(((taxable * (Number(taxRate) || 0)) / 100).toFixed(2));
-  const grandTotal = Number((taxable + tax).toFixed(2));
+  const taxable = Math.max(0, roundMoney(subtotal - effectiveDiscount, 2));
+  const tax = roundMoney((taxable * (Number(taxRate) || 0)) / 100, 2);
+  const grandTotal = roundMoney(taxable + tax, 2);
 
   // Pre-save anomaly warnings (below-cost sale items & future invoice date)
   const invoicePreSaveWarnings = useMemo(() => {
@@ -2977,10 +3352,10 @@ export function InvoicesView({
               if (i !== rIdx) return it;
               if (colAttr === 'price') {
                 const safePrice = Math.max(0, liveNum);
-                return { ...it, unitPrice: safePrice, total: Number((it.qty * safePrice).toFixed(2)) };
+                return { ...it, unitPrice: safePrice, total: safeMul(it.qty, safePrice, 2) };
               }
-              const safeQty = Math.max(1, Math.floor(liveNum) || 1);
-              return { ...it, qty: safeQty, total: Number((safeQty * it.unitPrice).toFixed(2)) };
+              const safeQty = sanitizeLineQty(liveNum, it.imei);
+              return { ...it, qty: safeQty, total: safeMul(safeQty, it.unitPrice, 2) };
             })
           );
         }
@@ -3023,10 +3398,10 @@ export function InvoicesView({
             if (i !== rIdx) return it;
             if (colAttr === 'price') {
               const safePrice = Math.max(0, liveNum);
-              return { ...it, unitPrice: safePrice, total: Number((it.qty * safePrice).toFixed(2)) };
+              return { ...it, unitPrice: safePrice, total: safeMul(it.qty, safePrice, 2) };
             }
-            const safeQty = Math.max(1, Math.floor(liveNum) || 1);
-            return { ...it, qty: safeQty, total: Number((safeQty * it.unitPrice).toFixed(2)) };
+            const safeQty = sanitizeLineQty(liveNum, it.imei);
+            return { ...it, qty: safeQty, total: safeMul(safeQty, it.unitPrice, 2) };
           });
         }
       }
@@ -3045,14 +3420,14 @@ export function InvoicesView({
       return;
     }
 
-    const finalSubtotal = Number(finalItems.reduce((s, it) => s + it.total, 0).toFixed(2));
+    const finalSubtotal = safeSum(finalItems.map((it) => it.total), 2);
     const finalDiscount =
       discountMode === 'percent'
-        ? Number(((finalSubtotal * Math.min(100, Math.max(0, discountPercent))) / 100).toFixed(2))
+        ? roundMoney((finalSubtotal * Math.min(100, Math.max(0, discountPercent))) / 100, 2)
         : Math.min(finalSubtotal, Math.max(0, Number(discount) || 0));
-    const finalTaxable = Math.max(0, finalSubtotal - finalDiscount);
-    const finalTax = Number(((finalTaxable * (Number(taxRate) || 0)) / 100).toFixed(2));
-    const finalGrandTotal = Number((finalTaxable + finalTax).toFixed(2));
+    const finalTaxable = Math.max(0, roundMoney(finalSubtotal - finalDiscount, 2));
+    const finalTax = roundMoney((finalTaxable * (Number(taxRate) || 0)) / 100, 2);
+    const finalGrandTotal = roundMoney(finalTaxable + finalTax, 2);
     const resolvedPartyId = resolveEffectivePartyId(partyId, partyName);
     const isCashCustomer = isCashWalkInCustomer(resolvedPartyId, partyName);
     const effectivePaymentMethod: PaymentMethod = isCashCustomer
@@ -3154,7 +3529,14 @@ export function InvoicesView({
     setSaving(true);
     setSaveError(null);
     try {
-      const cleanedPhone = cleanPhoneForSave(partyPhone, settings.whatsappCountryCode);
+      const matchedPartyForPhone = parties.find(
+        (p) =>
+          p.id === resolvedPartyId ||
+          normalizeProductSearchText(p.name) === normalizeProductSearchText(partyName)
+      );
+      const cleanedPhone =
+        cleanPhoneForSave(partyPhone, settings.whatsappCountryCode) ||
+        cleanPhoneForSave(matchedPartyForPhone?.phone, settings.whatsappCountryCode);
       const payload: InvoiceMutationInput = {
         invoiceType,
         paymentMethod: effectivePaymentMethod,
@@ -3613,7 +3995,30 @@ export function InvoicesView({
                   key={typeKey}
                   type="button"
                   onClick={() => {
+                    const prevWasPurchase =
+                      invoiceType === 'purchase' || invoiceType === 'purchase_return';
+                    const nextIsPurchase =
+                      typeKey === 'purchase' || typeKey === 'purchase_return';
                     setInvoiceType(typeKey);
+                    if (prevWasPurchase !== nextIsPurchase && priceTierOverride === 'auto') {
+                      if (selectedProduct && !itemPriceEditedRef.current) {
+                        setItemPrice(computeUnitPriceForProduct(selectedProduct, undefined, typeKey));
+                      }
+                      if (items.length > 0 && !editingInvoice) {
+                        setItems((prev) =>
+                          prev.map((it) => {
+                            const prod = products.find((p) => p.id === it.productId);
+                            if (!prod) return it;
+                            const nextPrice = computeUnitPriceForProduct(prod, undefined, typeKey);
+                            return {
+                              ...it,
+                              unitPrice: nextPrice,
+                              total: safeMul(it.qty, nextPrice, 2),
+                            };
+                          })
+                        );
+                      }
+                    }
                     const isNextReturn = typeKey === 'sale_return' || typeKey === 'purchase_return';
                     if (!partyId) {
                       setPartyName(
@@ -4686,9 +5091,351 @@ export function InvoicesView({
                 </div>
               </div>
             )}
+            {/* MOBILE ITEM ENTRY & CARDS (< md) */}
+            <div className="md:hidden space-y-2.5">
+              {/* Mobile Quick Search / Barcode + IMEI Entry Card */}
+              <div className="bg-[#11151E] border border-[#D4AF37]/40 rounded-xl p-2.5 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-[#F0CF65] font-bold">
+                  <span>إدراج صنف ({items.length}/{MAX_INVOICE_ITEMS})</span>
+                  <span className="font-mono-num text-[10px] text-[#8B95A8]">
+                    {selectedProduct ? `متوفر: ${selectedProduct.stockQty}` : 'ابحث بالاسم أو الباركود'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-4 h-4 text-[#D4AF37] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={barcodeScanInput}
+                      onFocus={() => {
+                        if (barcodeScanInput.trim()) setInlineItemMenuOpen(true);
+                      }}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setBarcodeScanInput(val);
+                        setInlineItemMenuOpen(val.trim() !== '');
+                        setHighlightedProdIdx(0);
+                        if (autoAddOnBarcodeMatch && isHardwareScanBurst(val)) {
+                          const added = addProductByBarcodeOrImei(val, true);
+                          if (added) {
+                            setNewRowBarcodeInput('');
+                            setInlineItemMenuOpen(false);
+                          }
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleColumnItemEnterKey();
+                        }
+                      }}
+                      placeholder="ابحث باسم الصنف أو الباركود..."
+                      className="w-full h-11 pr-8 pl-2.5 text-sm font-bold rounded-lg bg-[#0D1119] border border-[#252E40]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openOnyxPickerModal('new', barcodeScanInput)}
+                    className="h-11 px-3 text-xs font-bold bg-[#161C28] text-[#F0CF65] border border-[#D4AF37]/50 rounded-lg shrink-0"
+                  >
+                    القائمة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCameraScannerTarget('invoice_pos')}
+                    title="مسح بالكاميرا"
+                    className="h-11 w-11 flex items-center justify-center bg-[#161C28] text-[#F0CF65] border border-[#D4AF37]/45 rounded-lg shrink-0"
+                  >
+                    <Camera className="w-4 h-4" />
+                  </button>
+                  {onQuickCreateProduct && (
+                    <button
+                      type="button"
+                      onClick={() => openQuickProductModal(barcodeScanInput)}
+                      title="صنف جديد"
+                      className="h-11 w-11 flex items-center justify-center bg-[#161C28] text-[#F0CF65] border border-[#252E40] rounded-lg shrink-0"
+                    >
+                      <PackagePlus className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {inlineItemMenuOpen && barcodeScanInput.trim() !== '' && (
+                  <div className="bg-[#0D1119] border border-[#D4AF37]/60 rounded-lg max-h-56 overflow-y-auto divide-y divide-[#252E40]">
+                    {inlineFilteredProducts.length === 0 ? (
+                      <div className="p-3 text-center text-xs text-[#C2C9D6] space-y-2">
+                        <div>لا يوجد صنف مطابق لـ «{barcodeScanInput}»</div>
+                        {onQuickCreateProduct && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInlineItemMenuOpen(false);
+                              openQuickProductModal(barcodeScanInput);
+                            }}
+                            className="btn-gold px-3 py-2 text-xs rounded-lg inline-flex items-center gap-1"
+                          >
+                            <PackagePlus className="w-3.5 h-3.5" />
+                            <span>+ تعريف كصنف جديد وإدراجه</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      inlineFilteredProducts.slice(0, 12).map((prod) => (
+                        <button
+                          key={`mob-ac-${prod.id}`}
+                          type="button"
+                          onClick={() => {
+                            if (prod.requiresImei) {
+                              handleSelectProduct(prod.id);
+                              setBarcodeScanInput(prod.name);
+                              setInlineItemMenuOpen(false);
+                            } else {
+                              handleQuickInsertProductFromColumn(prod);
+                            }
+                          }}
+                          className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-right active:bg-[#D4AF37]/20"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-xs text-[#F3EFE6] truncate">{prod.name}</div>
+                            <div className="text-[10px] text-[#8B95A8]">
+                              المتوفر:{' '}
+                              <span className={prod.stockQty > 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                                {prod.stockQty} {prod.unit || 'حبه'}
+                              </span>
+                            </div>
+                          </div>
+                          <span className="font-mono-num text-xs font-extrabold text-[#F0CF65] shrink-0" dir="ltr">
+                            {formatMoney(computeUnitPriceForProduct(prod), invoiceCurrency)}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {selectedProduct && (
+                  <div className="p-2.5 bg-[#161C28] border border-[#D4AF37]/40 rounded-lg space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#F0CF65] truncate">{selectedProduct.name}</span>
+                      <button
+                        type="button"
+                        onClick={resetDraftEntry}
+                        className="p-1 text-[#8B95A8] hover:text-rose-400"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-[#8B95A8] mb-0.5">الكمية</label>
+                        <input
+                          type="number"
+                          min={0.001}
+                          step="any"
+                          disabled={Boolean(itemImei.trim() || selectedProduct.requiresImei)}
+                          value={itemQty}
+                          onChange={(e) => setItemQty(Math.max(0.001, Number(e.target.value) || 1))}
+                          className="w-full h-10 px-2 text-center font-mono-num font-bold rounded bg-[#0D1119] border border-[#252E40]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-[#8B95A8] mb-0.5">السعر ({invoiceCurrency})</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          dir="ltr"
+                          value={itemPrice}
+                          onChange={(e) => {
+                            itemPriceEditedRef.current = true;
+                            setItemPrice(Math.max(0, Number(e.target.value) || 0));
+                          }}
+                          className="w-full h-10 px-2 text-center font-mono-num font-bold rounded bg-[#0D1119] border border-[#252E40]"
+                        />
+                      </div>
+                    </div>
+                    {(selectedProduct.requiresImei || itemImei) && (
+                      <div className="flex items-center gap-1.5">
+                        {invoiceType === 'sale' && availableImeisForSelected.length > 0 ? (
+                          <div className="w-full">
+                            <SearchableSelect
+                              options={imeiOptions}
+                              value={itemImei}
+                              onChange={setItemImei}
+                              emptyOptionLabel="اختر رقم IMEI المتاح..."
+                              searchPlaceholder="ابحث برقم IMEI..."
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={itemImei}
+                              onChange={(e) => setItemImei(e.target.value)}
+                              placeholder="رقم IMEI / السيريال..."
+                              className="flex-1 h-10 px-2 text-xs font-mono-num rounded bg-[#0D1119] border border-[#252E40]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setCameraScannerTarget('item_imei')}
+                              className="h-10 px-2.5 bg-[#0D1119] text-[#F0CF65] border border-[#D4AF37]/45 rounded"
+                            >
+                              <Camera className="w-4 h-4" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleAddItem}
+                      className="btn-gold w-full h-10 text-xs font-bold rounded-lg"
+                    >
+                      + إدراج الصنف في الفاتورة
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Item Cards List */}
+              {items.length === 0 ? (
+                <div className="p-6 text-center text-xs text-[#8B95A8] border border-dashed border-[#252E40] rounded-xl bg-[#0D1119]">
+                  لا توجد أصناف مضافة بعد — ابحث بالأعلى أو امسح الباركود للإضافة.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[54dvh] overflow-y-auto pr-0.5">
+                  {items.map((it, idx) => {
+                    const prodRef = products.find((p) => p.id === it.productId);
+                    return (
+                      <div
+                        key={`mob-card-${it.productId}-${idx}`}
+                        className="bg-[#11151E] border border-[#252E40] rounded-xl p-2.5 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 text-[10px] font-mono-num font-bold bg-[#1C2333] text-[#F0CF65] rounded">
+                                #{idx + 1}
+                              </span>
+                              <span className="text-xs font-bold text-[#F3EFE6] truncate">
+                                {it.name}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[#8B95A8]">
+                              {it.imei && (
+                                <span className="px-1.5 py-0.5 bg-[#1C2333] border border-[#D4AF37]/35 text-[#F0CF65] font-mono-num rounded" dir="ltr">
+                                  IMEI: {it.imei}
+                                </span>
+                              )}
+                              <span>
+                                المتوفر:{' '}
+                                <strong className={(prodRef?.stockQty ?? 0) > 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                                  {prodRef ? prodRef.stockQty : '—'}
+                                </strong>
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openOnyxPickerModal(idx, '')}
+                              title="تبديل الصنف"
+                              className="w-9 h-9 flex items-center justify-center bg-[#161C28] text-[#F0CF65] border border-[#252E40] rounded-lg"
+                            >
+                              <Search className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveLineItem(idx)}
+                              aria-label="حذف الصنف"
+                              className="w-9 h-9 flex items-center justify-center bg-rose-500/10 text-rose-400 border border-rose-500/35 rounded-lg"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-12 gap-2 items-center">
+                          <div className="col-span-5 flex items-center">
+                            <button
+                              type="button"
+                              disabled={Boolean(it.imei) || it.qty <= 0.001}
+                              onClick={() =>
+                                handleUpdateLineQty(idx, Math.max(0.001, Number((it.qty - 1).toFixed(4))))
+                              }
+                              className="w-9 h-10 bg-[#1C2333] border border-[#252E40] text-[#F3EFE6] font-bold rounded-r-lg disabled:opacity-40 shrink-0"
+                            >
+                              -
+                            </button>
+                            <input
+                              type="number"
+                              min={0.001}
+                              step="any"
+                              disabled={Boolean(it.imei)}
+                              value={it.qty}
+                              onChange={(e) => handleUpdateLineQty(idx, Number(e.target.value))}
+                              className="w-full min-w-0 h-10 text-center text-sm font-mono-num font-extrabold bg-[#0D1119] border-y border-[#252E40]"
+                            />
+                            <button
+                              type="button"
+                              disabled={Boolean(it.imei)}
+                              onClick={() => handleUpdateLineQty(idx, Number((it.qty + 1).toFixed(4)))}
+                              className="w-9 h-10 bg-[#1C2333] border border-[#252E40] text-[#F3EFE6] font-bold rounded-l-lg disabled:opacity-40 shrink-0"
+                            >
+                              +
+                            </button>
+                          </div>
+                          <div className="col-span-4" dir="ltr">
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={it.unitPrice}
+                              onChange={(e) => handleUpdateLinePrice(idx, Number(e.target.value))}
+                              className="w-full h-10 px-2 text-center text-sm font-mono-num font-extrabold bg-[#0D1119] border border-[#252E40] rounded-lg"
+                            />
+                          </div>
+                          <div className="col-span-3 text-left font-mono-num text-xs font-extrabold text-[#F0CF65]" dir="ltr">
+                            {formatMoney(it.total, invoiceCurrency)}
+                          </div>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={it.note || ''}
+                          maxLength={250}
+                          onChange={(e) => handleUpdateLineNote(idx, e.target.value)}
+                          placeholder="ملاحظة خاصة بهذا الصنف..."
+                          className="w-full h-9 px-2.5 text-xs text-amber-100 bg-[#0D1119] border border-[#252E40] rounded-lg placeholder:text-[#8B95A8]"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Mobile Compact Subtotal Bar */}
+              <div className="sticky bottom-1 z-20 flex items-center justify-between px-3 py-2 bg-[#141925]/95 backdrop-blur-xs border border-[#D4AF37]/45 rounded-xl text-xs shadow-lg">
+                <div className="text-[#C2C9D6]">
+                  الأصناف: <strong className="font-mono-num text-[#F0CF65]">{items.length}</strong> · الكمية:{' '}
+                  <strong className="font-mono-num text-[#F0CF65]">
+                    {Number(items.reduce((s, it) => s + it.qty, 0).toFixed(4))}
+                  </strong>
+                </div>
+                <div className="font-mono-num font-extrabold text-sm text-[#F0CF65]" dir="ltr">
+                  {formatMoney(subtotal, invoiceCurrency)}
+                </div>
+              </div>
+            </div>
+
             <div
               ref={invoiceGridScrollRef}
-              className="overflow-x-auto scroll-smooth min-h-[340px] lg:min-h-[400px] border border-[#252E40] rounded bg-[#0D1119]"
+              className={`hidden md:block overflow-x-auto scroll-smooth min-h-[340px] lg:min-h-[400px] border border-[#252E40] rounded bg-[#0D1119] ${
+                (inlineItemMenuOpen && barcodeScanInput.trim() !== '') || editingRowIdx !== null
+                  ? 'pb-64'
+                  : ''
+              }`}
             >
               <table className="w-full text-xs border-collapse">
                 <thead>
@@ -4835,6 +5582,16 @@ export function InvoicesView({
                                       const itemNameTrimmed = String(it?.name || '').trim();
                                       const isUnchanged =
                                         !isRowSearching || queryText === '' || queryText === itemNameTrimmed;
+                                      if (!isUnchanged && rowFilteredProducts.length > 0) {
+                                        const picked =
+                                          rowFilteredProducts[
+                                            Math.min(rowHighlightIdx, Math.max(0, rowFilteredProducts.length - 1))
+                                          ];
+                                        if (picked) {
+                                          handleReplaceRowProduct(idx, picked);
+                                          return;
+                                        }
+                                      }
                                       openOnyxPickerModal(idx, isUnchanged ? '' : queryText);
                                     }
                                   }}
@@ -5199,8 +5956,10 @@ export function InvoicesView({
                                 type="button"
                                 tabIndex={-1}
                                 data-enter-skip="true"
-                                onClick={() => handleUpdateLineQty(idx, it.qty - 1)}
-                                disabled={Boolean(it.imei) || it.qty <= 1}
+                                onClick={() =>
+                                  handleUpdateLineQty(idx, Math.max(0.001, Number((it.qty - 1).toFixed(4))))
+                                }
+                                disabled={Boolean(it.imei) || it.qty <= 0.001}
                                 className="w-7 h-9 border border-[#252E40] bg-[#1C2333] text-[#F3EFE6] hover:border-[#D4AF37] disabled:opacity-40 font-mono-num font-bold text-sm rounded-r shrink-0"
                               >
                                 -
@@ -5209,7 +5968,8 @@ export function InvoicesView({
                                 type="number"
                                 data-inv-row={idx}
                                 data-inv-col="qty"
-                                min={1}
+                                min={0.001}
+                                step="any"
                                 disabled={Boolean(it.imei)}
                                 value={it.qty}
                                 onChange={(e) =>
@@ -5229,7 +5989,9 @@ export function InvoicesView({
                                 type="button"
                                 tabIndex={-1}
                                 data-enter-skip="true"
-                                onClick={() => handleUpdateLineQty(idx, it.qty + 1)}
+                                onClick={() =>
+                                  handleUpdateLineQty(idx, Number((it.qty + 1).toFixed(4)))
+                                }
                                 disabled={Boolean(it.imei)}
                                 className="w-7 h-9 border border-[#252E40] bg-[#1C2333] text-[#F3EFE6] hover:border-[#D4AF37] disabled:opacity-40 font-mono-num font-bold text-sm rounded-l shrink-0"
                               >
@@ -5478,12 +6240,7 @@ export function InvoicesView({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setItems((prev) => prev.filter((_, i) => i !== idx));
-                                  if (expandedItemIdx === idx) setExpandedItemIdx(null);
-                                  if (openNoteItemIdx === idx) setOpenNoteItemIdx(null);
-                                  if (editingRowIdx === idx) setEditingRowIdx(null);
-                                }}
+                                onClick={() => handleRemoveLineItem(idx)}
                                 className="p-1 text-rose-400 hover:bg-rose-500/15 border border-rose-500/35 rounded"
                                 aria-label="حذف السطر"
                               >
@@ -5542,6 +6299,17 @@ export function InvoicesView({
                                     value={it.imei || ''}
                                     onChange={(e) => {
                                       const val = e.target.value.trim();
+                                      if (val) {
+                                        const check = validateDraftOrLineImei(
+                                          prodRef || ({ id: it.productId } as Product),
+                                          val,
+                                          idx
+                                        );
+                                        if (!check.ok) {
+                                          setScanFeedback({ kind: 'error', message: check.message });
+                                          return;
+                                        }
+                                      }
                                       setItems((prev) =>
                                         prev.map((row, i) =>
                                           i === idx
@@ -5549,8 +6317,10 @@ export function InvoicesView({
                                                 ...row,
                                                 imei: val || undefined,
                                                 qty: val ? 1 : row.qty,
-                                                total: Number(
-                                                  (((val ? 1 : Number(row.qty) || 0) * (Number(row.unitPrice) || 0))).toFixed(2)
+                                                total: safeMul(
+                                                  val ? 1 : Number(row.qty) || 0,
+                                                  Number(row.unitPrice) || 0,
+                                                  2
                                                 ),
                                               }
                                             : row
@@ -5887,11 +6657,22 @@ export function InvoicesView({
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      setItems((prev) => [
-                                        ...prev.slice(0, idx + 1),
-                                        { ...it, imei: undefined, imeiId: undefined },
-                                        ...prev.slice(idx + 1),
-                                      ]);
+                                      if (items.length >= MAX_INVOICE_ITEMS) {
+                                        setScanFeedback({
+                                          kind: 'error',
+                                          message: `تم الوصول للحد الأقصى للأصناف في الفاتورة الواحدة (${MAX_INVOICE_ITEMS} صنفاً).`,
+                                        });
+                                        return;
+                                      }
+                                      setItems((prev) =>
+                                        prev.length >= MAX_INVOICE_ITEMS
+                                          ? prev
+                                          : [
+                                              ...prev.slice(0, idx + 1),
+                                              { ...it, imei: undefined, imeiId: undefined },
+                                              ...prev.slice(idx + 1),
+                                            ]
+                                      );
                                       setHasUnsavedChanges(true);
                                     }}
                                     className="px-2.5 py-1 font-bold bg-[#11151E] border border-[#252E40] text-[#F3EFE6] hover:border-[#D4AF37] rounded inline-flex items-center gap-1 whitespace-nowrap"
@@ -5963,7 +6744,7 @@ export function InvoicesView({
                                 setBarcodeScanInput(val);
                                 setInlineItemMenuOpen(val.trim() !== '');
                                 setHighlightedProdIdx(0);
-                                if (autoAddOnBarcodeMatch && val.trim().length >= 4) {
+                                if (autoAddOnBarcodeMatch && isHardwareScanBurst(val)) {
                                   const added = addProductByBarcodeOrImei(val, true);
                                   if (added) {
                                     setNewRowBarcodeInput('');
@@ -6048,11 +6829,7 @@ export function InvoicesView({
                                 <span>{selectedProduct.name}</span>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setSelectedProductId('');
-                                    setItemPrice(0);
-                                    setItemImei('');
-                                  }}
+                                  onClick={resetDraftEntry}
                                   className="text-[#F0CF65] hover:text-rose-400"
                                 >
                                   <X className="w-3 h-3" />
@@ -6339,7 +7116,7 @@ export function InvoicesView({
                           onChange={(e) => {
                             const val = e.target.value;
                             setNewRowBarcodeInput(val);
-                            if (autoAddOnBarcodeMatch && val.trim().length >= 4) {
+                            if (autoAddOnBarcodeMatch && isHardwareScanBurst(val)) {
                               const added = addProductByBarcodeOrImei(val, true);
                               if (added) {
                                 setNewRowBarcodeInput('');
@@ -6381,9 +7158,22 @@ export function InvoicesView({
                       <input
                         ref={newRowQtyRef}
                         type="number"
-                        min={1}
+                        min={0.001}
+                        step="any"
+                        disabled={Boolean(itemImei.trim() || selectedProduct?.requiresImei)}
                         value={itemQty}
-                        onChange={(e) => setItemQty(Math.max(1, Number(e.target.value) || 1))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v >= 0) setItemQty(v);
+                        }}
+                        onBlur={() =>
+                          setItemQty((prev) =>
+                            sanitizeLineQty(
+                              prev,
+                              itemImei.trim() || (selectedProduct?.requiresImei ? '1' : '')
+                            )
+                          )
+                        }
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.shiftKey) {
                             e.preventDefault();
@@ -6402,9 +7192,12 @@ export function InvoicesView({
                         ref={newRowPriceRef}
                         type="number"
                         min={0}
-                        step="0.01"
+                        step="any"
                         value={itemPrice}
-                        onChange={(e) => setItemPrice(Number(e.target.value) || 0)}
+                        onChange={(e) => {
+                          itemPriceEditedRef.current = true;
+                          setItemPrice(Math.max(0, Number(e.target.value) || 0));
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.shiftKey) {
                             e.preventDefault();
@@ -8266,7 +9059,7 @@ export function InvoicesView({
                   <input
                     type="number"
                     min={0}
-                    step="0.01"
+                    step="any"
                     required
                     value={qprRetailPrice}
                     onChange={(e) => setQprRetailPrice(Math.max(0, Number(e.target.value) || 0))}
@@ -8280,7 +9073,7 @@ export function InvoicesView({
                   <input
                     type="number"
                     min={0}
-                    step="0.01"
+                    step="any"
                     value={qprWholesalePrice}
                     onChange={(e) => setQprWholesalePrice(Math.max(0, Number(e.target.value) || 0))}
                     placeholder="اختياري"
@@ -8304,9 +9097,12 @@ export function InvoicesView({
                     <label className="text-[11px] font-medium text-emerald-900">الكمية بالفاتورة:</label>
                     <input
                       type="number"
-                      min={1}
+                      min={0.001}
+                      step="any"
                       value={qprInsertQty}
-                      onChange={(e) => setQprInsertQty(Math.max(1, Number(e.target.value) || 1))}
+                      onChange={(e) =>
+                        setQprInsertQty(Math.max(0.001, Number(e.target.value) || 1))
+                      }
                       className="w-16 px-2 py-1 text-center font-mono-num bg-white border border-emerald-300 rounded-md"
                     />
                   </div>
@@ -8434,24 +9230,34 @@ export function InvoicesView({
               }
             }
 
-            const newLines: InvoiceItem[] = imported.map((imp) => ({
-              productId: imp.productId,
-              name: imp.notes ? `${imp.name} (${imp.notes})` : imp.name,
-              sku: imp.sku,
-              qty: imp.qty,
-              unitPrice: imp.unitPrice,
-              costPrice: imp.costPrice,
-              ...(imp.imei ? { imei: imp.imei } : {}),
-              total: Number((imp.qty * imp.unitPrice).toFixed(2)),
-            }));
+            const newLines: InvoiceItem[] = imported.map((imp) => {
+              const safeQty = sanitizeLineQty(imp.qty, imp.imei);
+              return {
+                productId: imp.productId,
+                name: imp.notes ? `${imp.name} (${imp.notes})` : imp.name,
+                sku: imp.sku,
+                qty: safeQty,
+                unitPrice: imp.unitPrice,
+                costPrice: imp.costPrice,
+                ...(imp.imei ? { imei: imp.imei } : {}),
+                total: safeMul(safeQty, imp.unitPrice, 2),
+              };
+            });
             setMode('create');
-            setItems((prev) => [...prev, ...newLines]);
-            setHasUnsavedChanges(true);
+            const remainingCap = Math.max(0, MAX_INVOICE_ITEMS - items.length);
+            const acceptedLines = newLines.slice(0, remainingCap);
+            if (acceptedLines.length > 0) {
+              setItems((prev) => [...prev, ...acceptedLines].slice(0, MAX_INVOICE_ITEMS));
+              setHasUnsavedChanges(true);
+            }
             setScanFeedback({
-              kind: 'success',
-              message: `تم استيراد وإدراج (${newLines.length}) صنف بنجاح في الفاتورة${
-                detectedHeader?.partyName ? ` (${detectedHeader.partyName})` : ''
-              }.`,
+              kind: newLines.length > remainingCap ? 'error' : 'success',
+              message:
+                newLines.length > remainingCap
+                  ? `تم استيراد (${acceptedLines.length}) صنف فقط لأن الحد الأقصى للفاتورة هو ${MAX_INVOICE_ITEMS} صنفاً.`
+                  : `تم استيراد وإدراج (${acceptedLines.length}) صنف بنجاح في الفاتورة${
+                      detectedHeader?.partyName ? ` (${detectedHeader.partyName})` : ''
+                    }.`,
             });
           }}
           onClose={() => setPdfImportOpen(false)}
@@ -8550,11 +9356,13 @@ export function InvoicesView({
                     setOnyxModalHighlightIdx(0);
                   }}
                   onKeyDown={(e) => {
+                    const maxVisibleIdx = Math.max(
+                      0,
+                      Math.min(200, onyxModalFilteredProducts.length) - 1
+                    );
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
-                      setOnyxModalHighlightIdx((prev) =>
-                        Math.min(prev + 1, Math.max(0, onyxModalFilteredProducts.length - 1))
-                      );
+                      setOnyxModalHighlightIdx((prev) => Math.min(prev + 1, maxVisibleIdx));
                     } else if (e.key === 'ArrowUp') {
                       e.preventDefault();
                       setOnyxModalHighlightIdx((prev) => Math.max(0, prev - 1));
@@ -8573,10 +9381,7 @@ export function InvoicesView({
                       e.preventDefault();
                       const picked =
                         onyxModalFilteredProducts[
-                          Math.min(
-                            onyxModalHighlightIdx,
-                            Math.max(0, onyxModalFilteredProducts.length - 1)
-                          )
+                          Math.min(onyxModalHighlightIdx, maxVisibleIdx)
                         ];
                       if (picked) {
                         handlePickProductFromOnyxModal(picked);

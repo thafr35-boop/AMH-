@@ -39,7 +39,7 @@ jobs:
       - name: Read app version
         id: meta
         run: |
-          VER=$(node -e "const fs=require('fs'); const v=JSON.parse(fs.readFileSync('version-meta.json','utf8')).version || '2.46.5'; console.log(v.trim());")
+          VER=$(node -e "const fs=require('fs'); const v=JSON.parse(fs.readFileSync('version-meta.json','utf8')).version || '2.50.0'; console.log(v.trim());")
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
 
@@ -68,15 +68,24 @@ jobs:
       - name: Build production Web UI
         env:
           AMH_SKIP_AUTO_BUMP: '1'
-        run: npm run build
+        run: bun run build
 
       - name: Compile fresh Android APKs
-        run: node scripts/build-android-apk.mjs --force
+        env:
+          AMH_ANDROID_KEYSTORE_BASE64: ${{ secrets.AMH_ANDROID_KEYSTORE_BASE64 }}
+          AMH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.AMH_ANDROID_KEYSTORE_PASSWORD }}
+          AMH_ANDROID_KEY_ALIAS: ${{ secrets.AMH_ANDROID_KEY_ALIAS }}
+          AMH_ANDROID_KEY_PASSWORD: ${{ secrets.AMH_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "${AMH_ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${AMH_ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${AMH_ANDROID_KEY_ALIAS:-}" ]; then
+            echo "::warning::Android Release Keystore secrets (AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS / AMH_ANDROID_KEY_PASSWORD) are not configured. Falling back to debug signing — updates may require uninstalling the old APK and wiping app data."
+          fi
+          node scripts/build-android-apk.mjs --force
 
       - name: Build self-contained Windows Desktop EXEs
         env:
           AMH_SKIP_AUTO_BUMP: '1'
-        run: npx tsx scripts/build-windows-exe.ts
+        run: bun x tsx scripts/build-windows-exe.ts
 
       - name: Verify all 4 release binaries exist
         run: |

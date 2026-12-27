@@ -18,6 +18,7 @@ import {
   Globe,
 } from 'lucide-react';
 import type { DailyBackupController } from '../hooks/useDailyBackup';
+import { BackupUploadProgressCard } from './BackupUploadProgressCard';
 import {
   AMH_DRIVE_FOLDER_NAME,
   type DriveBackupFileEntry,
@@ -220,6 +221,14 @@ export function DailyBackupPanel({ backup }: Props) {
         )}
       </div>
 
+      {/* Live Upload Stages Progress Tracker */}
+      {backup.backupUploadProgress && (
+        <BackupUploadProgressCard
+          progress={backup.backupUploadProgress}
+          onDismiss={backup.dismissBackupUploadProgress}
+        />
+      )}
+
       {/* Status / Error Banner */}
       {backup.statusMessage && (
         <div className="px-3.5 py-2.5 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg flex items-center gap-2 font-medium">
@@ -371,7 +380,7 @@ export function DailyBackupPanel({ backup }: Props) {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".json,.amh-backup.json,.gz,.json.gz,application/json,application/gzip"
+            accept=".json,.amh-backup.json,.gz,.json.gz,application/json,application/gzip,application/x-gzip,*/*"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -392,7 +401,7 @@ export function DailyBackupPanel({ backup }: Props) {
             className="px-3 py-1.5 font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>استعادة من ملف خارجي</span>
+            <span>استعادة من ملف (بلوتوث / ملفات)</span>
           </button>
         </div>
       </div>
@@ -411,7 +420,7 @@ export function DailyBackupPanel({ backup }: Props) {
                 {confirmRestore.records !== undefined ? ` (${confirmRestore.records} سجل)` : ''}. اختر طريقة الاستعادة:
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setRestoreMode('smart_merge')}
@@ -451,6 +460,26 @@ export function DailyBackupPanel({ backup }: Props) {
                     يمسح البيانات الحالية على هذا الجهاز ويستبدلها تماماً بمحتويات هذه النسخة فقط (مع تنظيف المكرر).
                   </div>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRestoreMode('replace_verbatim')}
+                  className={`p-2.5 rounded-lg border text-right transition-colors ${
+                    restoreMode === 'replace_verbatim'
+                      ? 'bg-sky-100 border-sky-600 text-sky-950'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="font-bold text-xs flex items-center justify-between gap-2">
+                    <span>استعادة كاملة كما هي (بدون حذف التكرار)</span>
+                    {restoreMode === 'replace_verbatim' && (
+                      <CheckCircle2 className="w-4 h-4 text-sky-700 shrink-0" />
+                    )}
+                  </div>
+                  <div className="text-[11px] opacity-85 mt-1 leading-relaxed">
+                    يستبدل البيانات الحالية بمحتويات هذه النسخة حرفياً 100% كما هي مع الاحتفاظ بكل السجلات بدون حذف أي تكرار.
+                  </div>
+                </button>
               </div>
             </div>
           </div>
@@ -474,6 +503,8 @@ export function DailyBackupPanel({ backup }: Props) {
                   ? 'جارٍ الاستعادة...'
                   : restoreMode === 'smart_merge'
                   ? 'تأكيد الاستعادة والدمج بدون تكرار'
+                  : restoreMode === 'replace_verbatim'
+                  ? 'تأكيد الاستعادة الكاملة كما هي'
                   : 'تأكيد الاستبدال الكامل'}
               </span>
             </button>

@@ -237,6 +237,9 @@ interface UserWaSession {
   credsSaveQueue: Promise<void>;
   lastIdToken: string | null;
   lastIdTokenAt: number;
+  lastIdTokenExpiresAt: number;
+  lastRefreshToken: string | null;
+  tokenRefreshInFlight: Promise<string | null> | null;
   cloudBacked: boolean;
   cloudRevision: number;
   lastCloudHash: string | null;
@@ -482,6 +485,9 @@ function getOrCreateSessionRecord(uid: string, idToken?: string): UserWaSession 
       credsSaveQueue: Promise.resolve(),
       lastIdToken: null,
       lastIdTokenAt: 0,
+      lastIdTokenExpiresAt: 0,
+      lastRefreshToken: null,
+      tokenRefreshInFlight: null,
       cloudBacked: false,
       cloudRevision: 0,
       lastCloudHash: null,
@@ -505,8 +511,130 @@ function getOrCreateSessionRecord(uid: string, idToken?: string): UserWaSession 
   if (idToken) {
     rec.lastIdToken = idToken;
     rec.lastIdTokenAt = Date.now();
+    rec.lastIdTokenExpiresAt = Date.now() + 55 * 60 * 1000;
   }
   return rec;
+}
+
+/**
+ * Exchanges a Firebase refresh token for a fresh ID token using Firebase Secure Token API.
+ * Used both by `/api/whatsapp/*` auth fallback and proactively before the 1-hour expiry in the watchdog.
+ */
+export async function refreshFirebaseIdToken(
+  refreshToken: string
+): Promise<{ idToken: string; refreshToken: string; expiresInSec: number } | null> {
+  const clean = (refreshToken || '').trim();
+  if (!clean || clean.length < 20 || clean.length > 4096) return null;
+  const { apiKey } = getFirebaseServerConfig();
+  if (!apiKey) return null;
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: clean,
+    }).toString();
+    const res = await fetchWithTimeout(
+      `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      },
+      8000
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      id_token?: string;
+      refresh_token?: string;
+      expires_in?: string | number;
+    };
+    if (!data.id_token || typeof data.id_token !== 'string') return null;
+    const expSec = Math.max(300, Math.min(86_400, Number(data.expires_in) || 3600));
+    return {
+      idToken: data.id_token,
+      refreshToken:
+        typeof data.refresh_token === 'string' && data.refresh_token.trim()
+          ? data.refresh_token.trim()
+          : clean,
+      expiresInSec: expSec,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function updateSessionAuthTokens(
+  uid: string,
+  idToken?: string | null,
+  refreshToken?: string | null,
+  expiresInSec?: number
+): void {
+  if (!uid) return;
+  const rec = getOrCreateSessionRecord(uid, idToken || undefined);
+  if (idToken) {
+    const safeExpSec = Math.max(300, Math.min(86_400, Number(expiresInSec) || 3600));
+    rec.lastIdToken = idToken;
+    rec.lastIdTokenAt = Date.now();
+    rec.lastIdTokenExpiresAt = Date.now() + safeExpSec * 1000;
+  }
+  if (typeof refreshToken === 'string' && refreshToken.trim().length >= 20) {
+    rec.lastRefreshToken = refreshToken.trim();
+  }
+}
+
+async function ensureFreshSessionIdToken(rec: UserWaSession): Promise<string | null> {
+  const now = Date.now();
+  const hasValidToken =
+    Boolean(rec.lastIdToken) &&
+    (rec.lastIdTokenExpiresAt === 0 || now < rec.lastIdTokenExpiresAt - 5 * 60 * 1000);
+  if (hasValidToken) {
+    return rec.lastIdToken;
+  }
+  if (!rec.lastRefreshToken) {
+    return rec.lastIdToken;
+  }
+  if (rec.tokenRefreshInFlight) {
+    return rec.tokenRefreshInFlight;
+  }
+  rec.tokenRefreshInFlight = (async () => {
+    try {
+      const refreshed = await refreshFirebaseIdToken(rec.lastRefreshToken!);
+      if (!refreshed) return rec.lastIdToken;
+      rec.lastIdToken = refreshed.idToken;
+      rec.lastRefreshToken = refreshed.refreshToken;
+      rec.lastIdTokenAt = Date.now();
+      rec.lastIdTokenExpiresAt = Date.now() + refreshed.expiresInSec * 1000;
+      // Clear any previous auth-induced cloud sync pause immediately
+      if (rec.cloudSyncBlockedUntilMs > Date.now() && rec.cloudSyncBlockedUntilMs < Date.now() + 6 * 60 * 1000) {
+        rec.cloudSyncBlockedUntilMs = 0;
+      }
+      pushLifecycleEvent(rec, 'auth: proactively refreshed Firebase ID token');
+      return rec.lastIdToken;
+    } finally {
+      rec.tokenRefreshInFlight = null;
+    }
+  })();
+  return rec.tokenRefreshInFlight;
+}
+
+/**
+ * Best-effort flush of all registered local WhatsApp sessions to Firestore before Cloud Run shutdown.
+ * Respects quota blocks and bounds total wait time so container termination stays clean.
+ */
+export async function flushAllWhatsAppSessionsToCloud(maxWaitMs = 3500): Promise<void> {
+  const tasks: Array<Promise<void>> = [];
+  for (const rec of userSessions.values()) {
+    if (rec.manualDisconnect || isWaCloudSyncBlocked(rec)) continue;
+    if (!hasValidRegisteredCreds(rec.sessionDir)) continue;
+    if (!rec.lastIdToken && !rec.lastRefreshToken) continue;
+    if (rec.cloudSyncTimer) {
+      clearTimeout(rec.cloudSyncTimer);
+      rec.cloudSyncTimer = null;
+      rec.cloudSyncDueAtMs = 0;
+    }
+    tasks.push(persistSessionToCloud(rec, true).catch(() => {}));
+  }
+  if (tasks.length === 0) return;
+  await withTimeout(Promise.allSettled(tasks), maxWaitMs, undefined);
 }
 
 function pushLifecycleEvent(rec: UserWaSession, msg: string): void {
@@ -841,7 +969,9 @@ async function restoreSessionFromCloud(
     rec.cloudRestoreChecked = true;
     return true;
   }
-  if (!rec.lastIdToken || isWaCloudSyncBlocked(rec)) return false;
+  if (isWaCloudSyncBlocked(rec)) return false;
+  const activeToken = await ensureFreshSessionIdToken(rec);
+  if (!activeToken) return false;
   const baseUrl = getFirestoreDocumentsBaseUrl();
   const safeUid = sanitizeUid(rec.uid);
   if (!baseUrl || !safeUid) return false;
@@ -852,7 +982,7 @@ async function restoreSessionFromCloud(
       {
         method: 'GET',
         headers: {
-          Authorization: `Bearer ${rec.lastIdToken}`,
+          Authorization: `Bearer ${activeToken}`,
           Accept: 'application/json',
         },
       },
@@ -904,16 +1034,22 @@ async function restoreSessionFromCloud(
   }
 }
 
-async function persistSessionToCloud(rec: UserWaSession): Promise<void> {
+async function persistSessionToCloud(
+  rec: UserWaSession,
+  forceBypassInterval = false
+): Promise<void> {
   const now = Date.now();
-  if (!rec.lastIdToken || rec.manualDisconnect || isWaCloudSyncBlocked(rec, now)) return;
+  if (rec.manualDisconnect || isWaCloudSyncBlocked(rec, now)) return;
   if (
+    !forceBypassInterval &&
     rec.cloudBacked &&
     rec.lastCloudSyncAt > 0 &&
     now - rec.lastCloudSyncAt < ROUTINE_CLOUD_SYNC_MIN_INTERVAL_MS
   ) {
     return;
   }
+  const activeToken = await ensureFreshSessionIdToken(rec);
+  if (!activeToken) return;
   const baseUrl = getFirestoreDocumentsBaseUrl();
   const docName = getWaSessionDocName(rec.uid);
   if (!baseUrl || !docName) return;
@@ -960,7 +1096,7 @@ async function persistSessionToCloud(rec: UserWaSession): Promise<void> {
       {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${rec.lastIdToken}`,
+          Authorization: `Bearer ${activeToken}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -1066,7 +1202,9 @@ async function deleteSessionFromCloud(rec: UserWaSession): Promise<void> {
   rec.lastCloudHash = null;
   rec.cloudRevision = 0;
 
-  if (!rec.lastIdToken || isWaCloudSyncBlocked(rec)) return;
+  if (isWaCloudSyncBlocked(rec)) return;
+  const activeToken = await ensureFreshSessionIdToken(rec);
+  if (!activeToken) return;
   const baseUrl = getFirestoreDocumentsBaseUrl();
   const safeUid = sanitizeUid(rec.uid);
   if (!baseUrl || !safeUid) return;
@@ -1077,7 +1215,7 @@ async function deleteSessionFromCloud(rec: UserWaSession): Promise<void> {
       {
         method: 'DELETE',
         headers: {
-          Authorization: `Bearer ${rec.lastIdToken}`,
+          Authorization: `Bearer ${activeToken}`,
         },
       },
       8000
@@ -1097,7 +1235,7 @@ async function getBaileysVersionCached(): Promise<[number, number, number]> {
     return cachedWaVersion.version;
   }
   try {
-    const waWeb = await withTimeout(fetchLatestWaWebVersion(), 5500, null);
+    const waWeb = await withTimeout(fetchLatestWaWebVersion(), 3500, null);
     if (waWeb && waWeb.isLatest !== false && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
       cachedWaVersion = { version: waWeb.version, fetchedAt: now };
       return waWeb.version;
@@ -1106,7 +1244,7 @@ async function getBaileysVersionCached(): Promise<[number, number, number]> {
     // try fallback source below
   }
   try {
-    const latest = await withTimeout(fetchLatestBaileysVersion(), 5500, null);
+    const latest = await withTimeout(fetchLatestBaileysVersion(), 3500, null);
     if (latest && latest.isLatest === true && Array.isArray(latest.version) && latest.version.length === 3) {
       cachedWaVersion = { version: latest.version, fetchedAt: now };
       return latest.version;
@@ -1232,7 +1370,14 @@ export function isValidWhatsAppDigits(digits: string): boolean {
   return /^\d{8,15}$/.test(digits);
 }
 
-async function resolveWhatsAppTargetJid(sock: WASocket, digits: string): Promise<string> {
+const resolvedJidCache = new Map<string, { jid: string; cachedAt: number }>();
+const JID_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function resolveWhatsAppTargetJid(
+  sock: WASocket,
+  digits: string,
+  forceFresh = false
+): Promise<string> {
   const candidates = new Set<string>([digits]);
   for (const prefix of SERVER_KNOWN_COUNTRY_CODES) {
     if (digits.startsWith(`${prefix}0`) && digits.length > prefix.length + 7) {
@@ -1240,19 +1385,32 @@ async function resolveWhatsAppTargetJid(sock: WASocket, digits: string): Promise
     }
   }
   const primaryDigits = Array.from(candidates)[0];
-  let fallbackJid = `${primaryDigits}@s.whatsapp.net`;
+  const fallbackJid = `${primaryDigits}@s.whatsapp.net`;
+
+  if (!forceFresh) {
+    const cached = resolvedJidCache.get(primaryDigits);
+    if (cached && Date.now() - cached.cachedAt < JID_CACHE_TTL_MS) {
+      return cached.jid;
+    }
+  }
 
   try {
     const jidQueries = Array.from(candidates).map((d) => `${d}@s.whatsapp.net`);
-    const lookup = await withTimeout(sock.onWhatsApp(...jidQueries), 7000, undefined);
+    const lookup = await withTimeout(sock.onWhatsApp(...jidQueries), 3500, undefined);
     if (Array.isArray(lookup)) {
       const hit = lookup.find((entry) => entry && entry.exists && entry.jid);
-      if (hit?.jid) return hit.jid;
+      if (hit?.jid) {
+        resolvedJidCache.set(primaryDigits, { jid: hit.jid, cachedAt: Date.now() });
+        return hit.jid;
+      }
     }
-    const bareLookup = await withTimeout(sock.onWhatsApp(...Array.from(candidates)), 5000, undefined);
+    const bareLookup = await withTimeout(sock.onWhatsApp(...Array.from(candidates)), 3000, undefined);
     if (Array.isArray(bareLookup)) {
       const bareHit = bareLookup.find((entry) => entry && entry.exists && entry.jid);
-      if (bareHit?.jid) return bareHit.jid;
+      if (bareHit?.jid) {
+        resolvedJidCache.set(primaryDigits, { jid: bareHit.jid, cachedAt: Date.now() });
+        return bareHit.jid;
+      }
     }
   } catch {
     // Do not block sending on transient onWhatsApp query errors or false negatives
@@ -1344,8 +1502,16 @@ function ensureSessionWatchdog(): void {
           scheduleAutoReconnect(rec, 1500);
           continue;
         }
+        // Proactively renew Firebase ID token ~10 minutes before the 1-hour expiry
         if (
-          rec.lastIdToken &&
+          rec.lastRefreshToken &&
+          rec.lastIdTokenExpiresAt > 0 &&
+          now >= rec.lastIdTokenExpiresAt - 10 * 60 * 1000
+        ) {
+          void ensureFreshSessionIdToken(rec);
+        }
+        if (
+          (rec.lastIdToken || rec.lastRefreshToken) &&
           !isWaCloudSyncBlocked(rec, now) &&
           (!rec.cloudBacked || now - rec.lastCloudSyncAt >= ROUTINE_CLOUD_SYNC_MIN_INTERVAL_MS)
         ) {
@@ -1546,6 +1712,13 @@ export async function connectBackgroundWhatsApp(
 
   // If already healthy & connected and user didn't explicitly ask to reset, return immediately
   if (!shouldWipeForFreshLink && rec.status === 'connected' && rec.sock && isSocketHealthy(rec.sock)) {
+    return formatStatus(rec);
+  }
+
+  // Do NOT silently swallow a pairing/QR request when saved credentials still exist without reset
+  if (!shouldWipeForFreshLink && hasSavedLocal && (pairingDigits || options.forceQr)) {
+    rec.lastError =
+      'توجد جلسة واتساب محفوظة حالياً على الخادم. لتوليد رمز ربط جديد اضغط «فصل الربط يدوياً» أو «بدء ربط جديد وتوليد رمز».';
     return formatStatus(rec);
   }
 
@@ -2111,15 +2284,24 @@ export async function connectBackgroundWhatsApp(
           if (activePairingDigits && !hasValidRegisteredCreds(rec.sessionDir) && !pairingRequested) {
             pairingRequested = true;
             try {
-              await new Promise((r) => setTimeout(r, 350));
+              await new Promise((r) => setTimeout(r, 400));
               if (rec.socketGen !== myGen || rec.sock !== sock) return;
-              let rawCode: string;
-              try {
-                rawCode = await sock.requestPairingCode(activePairingDigits);
-              } catch {
-                await new Promise((r) => setTimeout(r, 650));
-                if (rec.socketGen !== myGen || rec.sock !== sock) return;
-                rawCode = await sock.requestPairingCode(activePairingDigits);
+              let rawCode = '';
+              let lastPairErr: unknown = null;
+              for (const waitMs of [0, 700, 1200]) {
+                if (waitMs > 0) {
+                  await new Promise((r) => setTimeout(r, waitMs));
+                  if (rec.socketGen !== myGen || rec.sock !== sock) return;
+                }
+                try {
+                  rawCode = await sock.requestPairingCode(activePairingDigits);
+                  if (rawCode && String(rawCode).trim()) break;
+                } catch (e) {
+                  lastPairErr = e;
+                }
+              }
+              if (!rawCode || !String(rawCode).trim()) {
+                throw lastPairErr || new Error('Empty pairing code');
               }
               if (rec.socketGen !== myGen || rec.sock !== sock) return;
               const cleanCode = String(rawCode || '')
@@ -2132,8 +2314,10 @@ export async function connectBackgroundWhatsApp(
               rec.status = 'pairing';
               rec.lastError = null;
               pushLifecycleEvent(rec, `pairingCode issued gen=${myGen}`);
-            } catch {
+            } catch (pairErr) {
               if (rec.socketGen !== myGen || rec.sock !== sock) return;
+              const reason = pairErr instanceof Error ? pairErr.message : '';
+              pushLifecycleEvent(rec, `pairingCode failed gen=${myGen}: ${reason.slice(0, 80)}`);
               rec.status = rec.qrDataUrl ? 'qr' : 'disconnected';
               rec.lastError =
                 'تعذر إصدار رمز الـ 8 أرقام لهذا الرقم حالياً — يمكنك مسح رمز QR الظاهر أمامك فوراً أو إعادة طلب الرمز.';
@@ -2362,7 +2546,7 @@ export async function connectBackgroundWhatsApp(
 
       await waitForSessionState(
         rec,
-        shouldWipeForFreshLink ? 12_000 : 7500,
+        shouldWipeForFreshLink ? 22_000 : 8500,
         true,
         Boolean(activePairingDigits)
       );
@@ -2474,18 +2658,21 @@ async function ensureConnectedForSend(
   rec.yieldedToPeer = false;
 
   if (rec.status === 'connecting' || rec.connectingLock || rec.reconnectTimer) {
-    await waitForSessionState(rec, 12_000, false);
+    await waitForSessionState(rec, 15_000, false);
     if (rec.status === 'connected' && rec.sock && isSocketHealthy(rec.sock)) return true;
   }
 
   if (hasValidRegisteredCreds(rec.sessionDir) && !rec.manualDisconnect) {
-    // Force a clean reconnect if still not connected
-    if (rec.status !== 'connected' || !isSocketHealthy(rec.sock)) {
+    // Only force-reset if not actively mid-handshake from a fresh reconnect timer or <16s connect
+    const activelyConnecting =
+      Boolean(rec.reconnectTimer) ||
+      (rec.connectingLock && rec.connectingStartedAt > 0 && Date.now() - rec.connectingStartedAt < 16_000);
+    if ((rec.status !== 'connected' || !isSocketHealthy(rec.sock)) && !activelyConnecting) {
       forceResetHungConnect(rec);
     }
     await connectBackgroundWhatsApp(uid, {}, rec.lastIdToken || undefined);
     if (rec.status !== 'connected') {
-      await waitForSessionState(rec, 12_000, false);
+      await waitForSessionState(rec, 15_000, false);
     }
     return rec.status === 'connected' && Boolean(rec.sock) && isSocketHealthy(rec.sock);
   }
@@ -2729,12 +2916,26 @@ async function sendBackgroundWhatsAppMessageInternal(
     };
   }
 
-  let sendDispatchedToSocket = false;
-  const attemptSend = async () => {
-    if (!rec.sock) throw new Error('اتصال واتساب بالخلفية غير متاح.');
-    const targetJid = await resolveWhatsAppTargetJid(rec.sock, digits);
-    sendDispatchedToSocket = true;
-    const sent = await rec.sock.sendMessage(targetJid, { text });
+  let messageAckReceived = false;
+  let lastAttemptedJid = `${digits}@s.whatsapp.net`;
+  const attemptSend = async (isRetry = false) => {
+    if (!rec.sock || !isSocketHealthy(rec.sock)) {
+      throw new Error('اتصال واتساب بالخلفية غير متاح.');
+    }
+    const targetJid = isRetry
+      ? `${digits}@s.whatsapp.net`
+      : await resolveWhatsAppTargetJid(rec.sock, digits, false);
+    lastAttemptedJid = targetJid;
+    const sent = await withTimeout(
+      rec.sock.sendMessage(targetJid, { text }),
+      25_000,
+      undefined
+    );
+    if (!sent) {
+      resolvedJidCache.delete(digits);
+      throw new Error('انتهت مهلة الإرسال عبر واتساب — جارٍ إعادة المحاولة.');
+    }
+    messageAckReceived = true;
     rec.sentTotal += 1;
     scheduleCloudSessionSync(rec, 2500);
     return {
@@ -2745,33 +2946,45 @@ async function sendBackgroundWhatsAppMessageInternal(
   };
 
   try {
-    const firstTry = await attemptSend();
+    const firstTry = await attemptSend(false);
     return {
       ok: firstTry.ok,
       phone: firstTry.phone,
       messageId: firstTry.messageId,
     };
   } catch (err) {
-    if (!sendDispatchedToSocket && hasValidRegisteredCreds(rec.sessionDir) && !rec.manualDisconnect) {
-      forceResetHungConnect(rec);
-      const reconnected = await ensureConnectedForSend(uid, rec, idToken);
+    resolvedJidCache.delete(digits);
+    const canRetryWithStandardJid =
+      lastAttemptedJid !== `${digits}@s.whatsapp.net` &&
+      Boolean(rec.sock) &&
+      isSocketHealthy(rec.sock);
+    if (
+      !messageAckReceived &&
+      (hasValidRegisteredCreds(rec.sessionDir) || rec.cloudBacked) &&
+      !rec.manualDisconnect
+    ) {
+      let reconnected = canRetryWithStandardJid;
+      if (!canRetryWithStandardJid) {
+        forceResetHungConnect(rec);
+        reconnected = await ensureConnectedForSend(uid, rec, idToken);
+      }
       if (reconnected) {
         try {
-          const retryRes = await attemptSend();
+          const retryRes = await attemptSend(canRetryWithStandardJid);
           return {
             ok: retryRes.ok,
             phone: retryRes.phone,
             messageId: retryRes.messageId,
           };
         } catch (retryErr) {
-          if (!sendDispatchedToSocket) releaseIfNotDispatched();
+          if (!messageAckReceived) releaseIfNotDispatched();
           const retryMsg =
             retryErr instanceof Error ? retryErr.message : 'فشل الإرسال عبر واتساب بالخلفية.';
           return { ok: false, phone: `+${digits}`, error: retryMsg };
         }
       }
     }
-    if (!sendDispatchedToSocket) releaseIfNotDispatched();
+    if (!messageAckReceived) releaseIfNotDispatched();
     const msg = err instanceof Error ? err.message : 'فشل الإرسال عبر واتساب بالخلفية.';
     return {
       ok: false,
@@ -2883,6 +3096,7 @@ export async function sendBackgroundWhatsAppDocument(
   try {
     return await attemptSendDoc();
   } catch (err) {
+    resolvedJidCache.delete(digits);
     if ((hasValidRegisteredCreds(rec.sessionDir) || rec.cloudBacked) && !rec.manualDisconnect) {
       forceResetHungConnect(rec);
       const reconnected = await ensureConnectedForSend(uid, rec, idToken);
@@ -3030,6 +3244,7 @@ async function sendBackgroundWhatsAppImageInternal(
   try {
     return await attemptSendImage();
   } catch (err) {
+    resolvedJidCache.delete(digits);
     if ((hasValidRegisteredCreds(rec.sessionDir) || rec.cloudBacked) && !rec.manualDisconnect) {
       forceResetHungConnect(rec);
       const reconnected = await ensureConnectedForSend(uid, rec, idToken);

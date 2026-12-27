@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Check, CheckCircle2, Copy, ShieldCheck, Smartphone } from 'lucide-react';
+import { ArrowRight, Check, CheckCircle2, Copy, RefreshCw, ShieldCheck, Smartphone } from 'lucide-react';
 import {
   consumeGoogleRedirectTokens,
+  formatGoogleAuthErrorArabic,
   signInWithGoogleAndExtractTokens,
 } from '../lib/firebase';
 import { encodeDesktopPairingCode } from '../lib/desktopPairing';
@@ -36,11 +37,12 @@ export function DesktopAuthBridge() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [returnTargetUrl, setReturnTargetUrl] = useState('');
 
-  const { returnOrigin, isMobileBridge, forcePicker, sessionSid, isValidReturn } = useMemo(() => {
+  const { returnOrigin, isMobileBridge, isLocalBridge, forcePicker, sessionSid, isValidReturn } = useMemo(() => {
     if (typeof window === 'undefined') {
       return {
         returnOrigin: '',
         isMobileBridge: false,
+        isLocalBridge: false,
         forcePicker: false,
         sessionSid: '',
         isValidReturn: false,
@@ -51,14 +53,16 @@ export function DesktopAuthBridge() {
     let sid = (params.get('sid') || '').trim();
     let isDesktopParam = params.get('desktop') === '1';
     let isMobileParam = params.get('mobile') === '1';
+    let isLocalBridgeParam = params.get('localBridge') === '1';
 
-    if (sid || rawOrigin || isDesktopParam || isMobileParam) {
+    if (sid || rawOrigin || isDesktopParam || isMobileParam || isLocalBridgeParam) {
       try {
         const ctx = {
           sid,
           rawOrigin,
           isDesktopParam,
           isMobileParam,
+          isLocalBridgeParam,
           at: Date.now(),
         };
         window.sessionStorage.setItem(PENDING_BRIDGE_CTX_KEY, JSON.stringify(ctx));
@@ -77,6 +81,7 @@ export function DesktopAuthBridge() {
             rawOrigin?: string;
             isDesktopParam?: boolean;
             isMobileParam?: boolean;
+            isLocalBridgeParam?: boolean;
             at?: number;
           };
           if (parsed && Date.now() - Number(parsed.at || 0) < 10 * 60 * 1000) {
@@ -84,6 +89,7 @@ export function DesktopAuthBridge() {
             rawOrigin = (parsed.rawOrigin || '').trim().replace(/\/+$/, '');
             isDesktopParam = Boolean(parsed.isDesktopParam);
             isMobileParam = Boolean(parsed.isMobileParam);
+            isLocalBridgeParam = Boolean(parsed.isLocalBridgeParam);
           }
         }
       } catch {
@@ -105,15 +111,31 @@ export function DesktopAuthBridge() {
         ? 'http://localhost:45731'
         : '',
       isMobileBridge: isMobile,
+      isLocalBridge: isDesktop && isLocalBridgeParam,
       forcePicker: params.get('prompt') === 'select_account',
       sessionSid: sid,
       isValidReturn: valid,
     };
   }, []);
 
+  // Keep browser bridge tab <title> free of "AMH" so EXE Win32 focus lookup never matches Chrome
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const prevTitle = document.title;
+    document.title = 'تأكيد تسجيل الدخول السحابي لبرنامج المحاسبة';
+    return () => {
+      document.title = prevTitle;
+    };
+  }, []);
+
   const finalizeBridgeTokens = useCallback(
-    async (tokens: { idToken: string; accessToken: string; email: string }) => {
-      const { idToken, accessToken, email } = tokens;
+    async (tokens: {
+      idToken: string;
+      accessToken: string;
+      email: string;
+      expiresInSec?: number;
+    }) => {
+      const { idToken, accessToken, email, expiresInSec = 3600 } = tokens;
       const pairCode = encodeDesktopPairingCode({
         idToken,
         accessToken,
@@ -143,6 +165,7 @@ export function DesktopAuthBridge() {
               idToken,
               accessToken,
               email,
+              expiresInSec,
             },
             returnOrigin && returnOrigin !== 'amh://auth' ? returnOrigin : '*'
           );
@@ -154,11 +177,45 @@ export function DesktopAuthBridge() {
       }
 
       let relayed = false;
-      if (sessionSid) {
+      let postedViaLocalBridge = false;
+      const isLocalReturnUrl =
+        Boolean(returnOrigin) &&
+        /^http:\/\/(localhost|127\.0\.0\.1)(:\d{2,5})?$/i.test(returnOrigin);
+
+      if (!isMobileBridge && isLocalBridge && sessionSid && isLocalReturnUrl) {
+        // Primary: direct CORS JSON POST straight to the EXE's own local loopback server (zero AI Studio proxy!)
+        try {
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 3000);
+          try {
+            const localRes = await fetch(`${returnOrigin}/__amh_auth_bridge/complete`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sid: sessionSid,
+                idToken,
+                accessToken,
+                email,
+              }),
+              signal: ctrl.signal,
+            });
+            if (localRes.ok) {
+              postedViaLocalBridge = true;
+              relayed = true;
+            }
+          } finally {
+            window.clearTimeout(timer);
+          }
+        } catch {
+          // If browser PNA/policy blocks fetch(), fall back to top-level HTML form POST below
+        }
+        setRelayedToApp(relayed);
+      } else if (sessionSid) {
         relayed = await completeMobileAuthBridgeSession(sessionSid, {
           idToken,
           accessToken,
           email,
+          expiresInSec,
         });
         if (!relayed) {
           // Retry once in case of brief network hiccup
@@ -166,6 +223,7 @@ export function DesktopAuthBridge() {
             idToken,
             accessToken,
             email,
+            expiresInSec,
           });
         }
         setRelayedToApp(relayed);
@@ -200,7 +258,7 @@ export function DesktopAuthBridge() {
       }
 
       // Desktop Windows Setup EXE flow:
-      // 1) If opened as a popup from localhost:45731, tokens are already delivered via postMessage + server relay -> close popup cleanly.
+      // 1) If opened as a popup from localhost:45731, tokens are already delivered via postMessage + relay -> close popup cleanly.
       if (sentToOpener) {
         window.setTimeout(() => {
           try {
@@ -212,17 +270,56 @@ export function DesktopAuthBridge() {
         return;
       }
 
-      // 2) If server relay succeeded while user opened link in another browser, stay put with confirmation + manual return link.
-      if (relayed) {
+      // 2) If local loopback POST succeeded, close tab and bring EXE straight to front via /__amh_auth_done.
+      if (relayed && isLocalReturnUrl) {
+        try {
+          window.close();
+        } catch {
+          // Ignore close block
+        }
+        const authDoneUrl = `${returnOrigin}/__amh_auth_done`;
+        setReturnTargetUrl(authDoneUrl);
+        window.setTimeout(() => {
+          window.location.replace(authDoneUrl);
+        }, 250);
         return;
       }
 
-      // 3) Otherwise redirect this window directly back to localhost:45731 with hash tokens.
+      // 3) If this is a localBridge session and fetch() was blocked by browser PNA, use a standard
+      //    top-level form POST directly to http://localhost:45731/__amh_auth_bridge/complete (no CORS/PNA block!).
+      if (isLocalBridge && sessionSid && isLocalReturnUrl && !postedViaLocalBridge) {
+        try {
+          const form = document.createElement('form');
+          form.method = 'POST';
+          form.action = `${returnOrigin}/__amh_auth_bridge/complete`;
+          form.style.display = 'none';
+          const fields: Record<string, string> = {
+            sid: sessionSid,
+            idToken,
+            accessToken,
+            email,
+          };
+          for (const [k, v] of Object.entries(fields)) {
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = k;
+            input.value = v;
+            form.appendChild(input);
+          }
+          document.body.appendChild(form);
+          form.submit();
+          return;
+        } catch {
+          // Fall through to hash redirect below
+        }
+      }
+
+      // 4) Otherwise redirect this window directly back to localhost:45731 with hash tokens.
       if (resolvedReturnUrl) {
         window.location.replace(resolvedReturnUrl);
       }
     },
-    [isMobileBridge, returnOrigin, sessionSid]
+    [isLocalBridge, isMobileBridge, returnOrigin, sessionSid]
   );
 
   // If browser fell back to signInWithRedirect, complete automatically upon return
@@ -236,6 +333,7 @@ export function DesktopAuthBridge() {
           idToken: res.idToken,
           accessToken: res.accessToken,
           email: res.user.email || '',
+          expiresInSec: res.expiresInSec || 3600,
         });
       }
     });
@@ -246,33 +344,29 @@ export function DesktopAuthBridge() {
 
   const handleConfirmLogin = async (pickAnother = false) => {
     if (!isValidReturn) {
-      setError('عنوان العودة للتطبيق غير صالح. يرجى إغلاق النافذة وإعادة فتح تطبيق AMH.');
+      setError('عنوان العودة للتطبيق غير صالح. يرجى إغلاق النافذة وإعادة فتح برنامج المحاسبة.');
       return;
     }
 
     setBusy(true);
     setError(null);
     try {
-      const { idToken, accessToken, user } = await signInWithGoogleAndExtractTokens(
+      const { idToken, accessToken, user, expiresInSec } = await signInWithGoogleAndExtractTokens(
         pickAnother || forcePicker
       );
 
       if (!idToken && !accessToken) {
-        throw new Error('لم يتم استلام رمز المصادقة من Google. يرجى المحاولة مرة أخرى.');
+        throw new Error('لم يتم استلام رمز المصادقة من Google. اضغط «إعادة المحاولة».');
       }
 
       await finalizeBridgeTokens({
         idToken,
         accessToken,
         email: user.email || '',
+        expiresInSec,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر إتمام تسجيل الدخول بحساب Google.';
-      if (/popup-closed-by-user/i.test(msg)) {
-        setError('تم إغلاق نافذة تسجيل الدخول قبل إتمامها. اضغط الزر أدناه للمحاولة مجدداً.');
-      } else {
-        setError(msg);
-      }
+      setError(formatGoogleAuthErrorArabic(err));
       setBusy(false);
     }
   };
@@ -292,71 +386,82 @@ export function DesktopAuthBridge() {
 
   return (
     <div
-      className="min-h-screen bg-[#080A0F] flex items-center justify-center p-4 sm:p-6"
+      className="min-h-screen bg-[#0B0D11] text-[#F8F9FA] flex items-center justify-center p-4 sm:p-6"
       dir="rtl"
     >
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl p-6 sm:p-7 space-y-5">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-xl btn-gold flex items-center justify-center font-mono font-extrabold text-sm shrink-0">
+      <div className="w-full max-w-md bg-[#12161F] border border-white/[0.08] rounded-2xl shadow-[0_24px_60px_-15px_rgba(0,0,0,0.75)] p-6 sm:p-7 space-y-5">
+        <div className="flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-gradient-to-b from-[#E5C158] to-[#B89122] text-[#0B0D11] flex items-center justify-center font-mono font-extrabold text-sm shrink-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.45)]">
             AMH
           </div>
-          <div>
-            <h1 className="font-display text-lg font-bold text-slate-900">
+          <div className="min-w-0">
+            <h1 className="font-display text-lg font-extrabold text-[#F8F9FA] leading-snug">
               {isMobileBridge
-                ? 'تسجيل الدخول لتطبيق الهاتف AMH'
+                ? 'تسجيل الدخول لتطبيق الهاتف'
                 : 'تأكيد الدخول السحابي لبرنامج الكمبيوتر'}
             </h1>
-            <p className="text-xs text-slate-500">
-              ربط آمن لمرة واحدة بين تطبيق AMH وحسابك في Google
+            <p className="text-xs text-[#9BA2B0] mt-0.5">
+              ربط آمن ومباشر بين البرنامج وحسابك في Google
             </p>
           </div>
         </div>
 
-        <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950 leading-relaxed flex items-start gap-2.5">
-          <ShieldCheck className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+        <div className="p-3.5 rounded-xl bg-[#171C28] border border-[#D4AF37]/25 text-xs text-[#D5D9E2] leading-relaxed flex items-start gap-2.5">
+          <ShieldCheck className="w-4 h-4 text-[#E5C158] shrink-0 mt-0.5" />
           <div>
-            لتفعيل الدخول والمزامنة السحابية في{' '}
-            <strong>{isMobileBridge ? 'تطبيق AMH على الهاتف' : 'AMH-Accounting.exe'}</strong> اضغط
-            الزر أدناه لاختيار حساب Google الخاص بك وسيُفتح حسابك داخل التطبيق تلقائياً.
+            لتفعيل الدخول والنسخ الاحتياطي السحابي في{' '}
+            <strong className="text-[#E5C158]">
+              {isMobileBridge ? 'تطبيق الهاتف' : 'تطبيق الكمبيوتر AMH-Accounting'}
+            </strong>{' '}
+            اضغط الزر أدناه لاختيار حساب Google الخاص بك وستتم العودة تلقائياً خلال ثانية.
           </div>
         </div>
 
         {error && (
-          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed">
-            {error}
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 leading-relaxed space-y-2.5">
+            <div>{error}</div>
+            <button
+              type="button"
+              disabled={busy || !isValidReturn}
+              onClick={() => void handleConfirmLogin(false)}
+              className="w-full py-2 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-bold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+              <span>إعادة المحاولة الآن</span>
+            </button>
           </div>
         )}
 
         {done ? (
           <div className="space-y-3">
-            <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1.5">
-              <div className="flex items-center gap-2 font-bold text-sm text-emerald-800">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-100 space-y-1.5">
+              <div className="flex items-center gap-2 font-bold text-sm text-emerald-300">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                 <span>تم تسجيل الدخول بنجاح!</span>
               </div>
               {signedInEmail && (
-                <div className="font-mono-num text-[11px] text-emerald-700" dir="ltr">
+                <div className="font-mono-num text-[11px] text-emerald-300/90" dir="ltr">
                   {signedInEmail}
                 </div>
               )}
-              <p className="leading-relaxed">
+              <p className="leading-relaxed text-[#D5D9E2]">
                 {isMobileBridge
                   ? relayedToApp
-                    ? 'تم إرسال تأكيد الدخول تلقائياً إلى تطبيق AMH على هاتفك. اضغط الزر أدناه للعودة فوراً إلى التطبيق:'
-                    : 'تم التحقق بنجاح! جارٍ إعادتك الآن إلى تطبيق AMH...'
+                    ? 'تم إرسال تأكيد الدخول تلقائياً إلى تطبيق الهاتف. اضغط الزر أدناه للعودة فوراً إلى التطبيق:'
+                    : 'تم التحقق بنجاح! جارٍ إعادتك الآن إلى التطبيق...'
                   : openerNotified || relayedToApp
-                  ? 'تم إرسال تأكيد الدخول تلقائياً إلى برنامج AMH على الكمبيوتر! يمكنك إغلاق هذه النافذة والعودة إلى البرنامج.'
-                  : 'تم التحقق بنجاح! جارٍ إعادتك الآن إلى برنامج AMH على الكمبيوتر...'}
+                  ? 'تم إرسال تأكيد الدخول وتفعيل الصلاحيات تلقائياً داخل البرنامج! يمكنك إغلاق هذه الصفحة.'
+                  : 'تم التحقق بنجاح! جارٍ إعادتك الآن إلى برنامج المحاسبة...'}
               </p>
             </div>
 
             {isMobileBridge ? (
               <a
                 href={returnApkUrl}
-                className="w-full min-h-[48px] py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2 shadow-sm"
+                className="w-full min-h-[48px] py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2"
               >
                 <Smartphone className="w-4 h-4 shrink-0" />
-                <span>العودة الآن إلى تطبيق AMH</span>
+                <span>العودة الآن إلى التطبيق</span>
               </a>
             ) : (
               <div className="flex flex-col gap-2">
@@ -370,7 +475,7 @@ export function DesktopAuthBridge() {
                         // Ignore
                       }
                     }}
-                    className="w-full min-h-[46px] py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2 shadow-sm"
+                    className="w-full min-h-[46px] py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2"
                   >
                     <span>إغلاق هذه النافذة والعودة للبرنامج</span>
                   </button>
@@ -378,19 +483,19 @@ export function DesktopAuthBridge() {
                 {returnTargetUrl && (
                   <a
                     href={returnTargetUrl}
-                    className="w-full py-2.5 px-4 bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
+                    className="w-full py-2.5 px-4 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
                   >
                     <ArrowRight className="w-3.5 h-3.5" />
-                    <span>فتح برنامج AMH مباشرة</span>
+                    <span>فتح البرنامج مباشرة</span>
                   </a>
                 )}
               </div>
             )}
 
             {generatedPairCode && (
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
-                <div className="font-bold text-slate-800">
-                  رمز الربط الاحتياطي (في حال لم يفتح تلقائياً، انسخه وألصقه داخل التطبيق):
+              <div className="p-3.5 rounded-xl bg-[#171C28] border border-white/[0.07] space-y-2 text-xs">
+                <div className="font-bold text-[#F8F9FA]">
+                  رمز الربط الاحتياطي (انسخه وألصقه داخل البرنامج عند الحاجة):
                 </div>
                 <div className="flex items-center gap-2">
                   <input
@@ -398,12 +503,12 @@ export function DesktopAuthBridge() {
                     readOnly
                     dir="ltr"
                     value={generatedPairCode}
-                    className="flex-1 px-2.5 py-2 rounded-lg border border-slate-300 font-mono-num text-[11px] text-slate-900 bg-white"
+                    className="flex-1 px-2.5 py-2 rounded-lg border border-white/[0.1] font-mono-num text-[11px] text-[#F8F9FA] bg-[#0B0D11]"
                   />
                   <button
                     type="button"
                     onClick={() => void handleCopyPairCode()}
-                    className="px-3 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-white font-bold inline-flex items-center gap-1 shrink-0"
+                    className="px-3 py-2 rounded-lg bg-gradient-to-b from-[#E5C158] to-[#B89122] text-[#0B0D11] font-extrabold inline-flex items-center gap-1 shrink-0"
                   >
                     {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedCode ? 'تم النسخ' : 'نسخ'}</span>
@@ -418,10 +523,10 @@ export function DesktopAuthBridge() {
               type="button"
               disabled={busy || !isValidReturn}
               onClick={() => void handleConfirmLogin(false)}
-              className="w-full min-h-[48px] py-3 px-4 btn-gold disabled:opacity-60 text-sm font-extrabold rounded-xl transition-colors flex items-center justify-center gap-2"
+              className="w-full min-h-[48px] py-3 px-4 bg-gradient-to-b from-[#EED06B] to-[#C89E26] hover:from-[#F6DF87] hover:to-[#D9B036] text-[#0B0D11] border border-[#F6E08E]/70 disabled:opacity-60 text-sm font-extrabold rounded-xl transition-all flex items-center justify-center gap-2 shadow-sm"
             >
               <span>
-                {busy ? 'جارٍ التحقق عبر Google...' : 'تسجيل الدخول بحساب Google والعودة للتطبيق'}
+                {busy ? 'جارٍ التحقق عبر Google...' : 'تسجيل الدخول بحساب Google والعودة للبرنامج'}
               </span>
             </button>
 
@@ -429,7 +534,7 @@ export function DesktopAuthBridge() {
               type="button"
               disabled={busy || !isValidReturn}
               onClick={() => void handleConfirmLogin(true)}
-              className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 border border-slate-200 text-xs font-semibold rounded-xl transition-colors"
+              className="w-full py-2.5 px-4 bg-[#171C28] hover:bg-[#1E2434] disabled:opacity-60 text-[#D5D9E2] border border-white/[0.08] text-xs font-semibold rounded-xl transition-colors"
             >
               اختيار حساب Google آخر
             </button>
@@ -437,10 +542,10 @@ export function DesktopAuthBridge() {
             {isValidReturn && returnOrigin && returnOrigin !== 'amh://auth' && (
               <a
                 href={`${returnOrigin}/?autosync=1`}
-                className="w-full py-2 text-xs text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1"
+                className="w-full py-2 text-xs text-[#9BA2B0] hover:text-[#E5C158] flex items-center justify-center gap-1 transition-colors"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
-                <span>العودة إلى تطبيق AMH</span>
+                <span>العودة إلى البرنامج</span>
               </a>
             )}
           </div>

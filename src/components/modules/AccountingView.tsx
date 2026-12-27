@@ -786,9 +786,7 @@ export function AccountingView({
     setCashbox('main');
     setVCurrency(baseCur);
     setVCashboxCurrency(DEFAULT_CASHBOX_CURRENCY);
-    setPartyPhone(
-      settings.whatsappFallbackPhone || getDefaultPhonePrefix(settings.whatsappCountryCode)
-    );
+    setPartyPhone(getDefaultPhonePrefix(settings.whatsappCountryCode));
     setDescription('');
     setVoucherRows([makeEmptyVoucherRow(nextType, baseCur, DEFAULT_CASHBOX_CURRENCY)]);
     setJournalRows([
@@ -2680,10 +2678,16 @@ export function AccountingView({
       voucherSubmitLockRef.current = true;
       setSaving(true);
       try {
+        const resolvedTopParty = topPartyId
+          ? parties.find((p) => p.id === topPartyId)
+          : undefined;
+        const explicitPhone = cleanPhoneForSave(partyPhone, settings.whatsappCountryCode);
+        const partyStoredPhone = cleanPhoneForSave(
+          resolvedTopParty?.phone,
+          settings.whatsappCountryCode
+        );
         const firstPartyPhone =
-          cleanPhoneForSave(partyPhone, settings.whatsappCountryCode) ||
-          parties.find((p) => p.id === topPartyId)?.phone ||
-          undefined;
+          explicitPhone || partyStoredPhone || undefined;
 
         if (editingVoucher && onUpdateVoucher) {
         const updated = await onUpdateVoucher(editingVoucher, {
@@ -4340,6 +4344,9 @@ export function AccountingView({
                                     setQEntryAccountCode(
                                       voucherType === 'payment' ? '2101' : '1201'
                                     );
+                                    setPartyPhone(
+                                      getDefaultPhonePrefix(settings.whatsappCountryCode)
+                                    );
                                     return;
                                   }
                                   if (encoded.startsWith('party:')) {
@@ -4352,7 +4359,10 @@ export function AccountingView({
                                       p.accountCode ||
                                         (p.partyType === 'supplier' ? '2101' : '1201')
                                     );
-                                    if (p.phone) setPartyPhone(p.phone);
+                                    setPartyPhone(
+                                      p.phone ||
+                                        getDefaultPhonePrefix(settings.whatsappCountryCode)
+                                    );
                                     const remSummary =
                                       formatPartyMultiCurrencyRemainingSummary(
                                         p,
@@ -4374,6 +4384,9 @@ export function AccountingView({
                                     setQEntryPartyId('');
                                     setQEntryAccountCode(cbCode);
                                     setQEntrySearch(CASHBOX_LABELS[cbKey]);
+                                    setPartyPhone(
+                                      getDefaultPhonePrefix(settings.whatsappCountryCode)
+                                    );
                                     const cbAcc = accounts.find((a) => a.code === cbCode);
                                     const cbMap = computeAccountMultiCurrencyBalances(
                                       cbAcc,
@@ -4400,6 +4413,9 @@ export function AccountingView({
                                     const acc = leafAccounts.find((a) => a.code === code);
                                     setQEntryPartyId('');
                                     setQEntryAccountCode(code);
+                                    setPartyPhone(
+                                      getDefaultPhonePrefix(settings.whatsappCountryCode)
+                                    );
                                     if (acc) {
                                       setQEntrySearch(acc.name);
                                       const accMap = computeAccountMultiCurrencyBalances(
@@ -5108,6 +5124,10 @@ export function AccountingView({
                                       }
                                       onChange={(nextId) => {
                                         const p = parties.find((x) => x.id === nextId);
+                                        setPartyPhone(
+                                          p?.phone ||
+                                            getDefaultPhonePrefix(settings.whatsappCountryCode)
+                                        );
                                         updateJournalRow(row.id, (r) => ({
                                           ...r,
                                           partyId: nextId,

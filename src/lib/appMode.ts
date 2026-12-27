@@ -191,26 +191,27 @@ export function canRunInvoicesVouchersAutoSendOnThisDevice(): boolean {
 
 export const PHONE_READ_ONLY_EVENT = 'amh-phone-readonly-blocked';
 export const PHONE_READ_ONLY_MESSAGE =
-  'الهاتف في وضع العرض فقط: يتم جلب وعرض البيانات من الكمبيوتر فقط ولا يُسمح بتعديل الفواتير أو الأصناف أو الإعدادات أو الحذف من الهاتف. يُسمح فقط بإضافة أو تعديل السندات مع تأكيد إشعار الخطر.';
+  'الهاتف في وضع العرض فقط: تتم المزامنة يدوياً عند الضغط على زر «مزامنة» ولا يُسمح بأي تعديل أو إضافة أو حذف من الهاتف.';
 
 export const MOBILE_VOUCHER_DANGER_TITLE = 'إشعار خطر محاسبي';
 export const MOBILE_VOUCHER_DANGER_MESSAGE =
-  '⚠️ إشعار خطر محاسبي: أنت تقوم الآن بإدخال أو تعديل سند مباشرة من الهاتف على قاعدة البيانات المشتركة. تأكد من صحة المبلغ والعملة والحساب بدقة، حيث سيؤثر التعديل فوراً على الأرصدة في الهاتف والكمبيوتر.';
+  'تنبيه محاسبي هام: سيتم حفظ السند على الهاتف وإرساله إلى الكمبيوتر لتحديث الأرصدة وكشف الحساب فوراً. تأكد من صحة المبلغ والعملة واسم الحساب قبل المتابعة.';
 
 /**
- * Policy: Phone / APK / Mobile browser is strictly READ-ONLY for Invoices, Inventory,
- * Parties, Products, Repairs, Installments, Settings, Backups, and all Deletes.
+ * Policy: Phone / APK / Mobile browser is strictly READ-ONLY for ALL data
+ * (Invoices, Inventory, Parties, Products, Repairs, Installments, Settings, and all Deletes),
+ * EXCEPT guarded Voucher create/edit which requires the red إشعار خطر confirmation dialog.
  */
 export function isPhoneReadOnlyMode(): boolean {
   return isPhoneDevice();
 }
 
 /**
- * Controlled exception (v2.46.0): Mobile may ONLY add or edit Vouchers (receipt, payment, transfer)
- * after passing the mandatory danger warning confirmation modal.
+ * Guarded Mobile Voucher Create/Edit is allowed ONLY after the user confirms the red
+ * `إشعار خطر محاسبي` modal, routing safely to local Embedded DB + Relay `/api/relay/mobile-voucher-upsert`.
  */
 export function canMutateVouchersOnMobile(): boolean {
-  return isPhoneDevice();
+  return true;
 }
 
 export function notifyPhoneReadOnlyBlocked(customMessage?: string): void {

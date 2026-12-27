@@ -4,18 +4,20 @@
 #include <ws2tcpip.h>
 #include <winhttp.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <unordered_map>
 
 namespace amh {
 
-static constexpr const char* kAmhCppVersion = "2.35.0";
+static constexpr const char* kAmhCppVersion = "2.51.0";
 static constexpr const char* kPermanentProdOrigin =
     "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
 
@@ -192,6 +194,61 @@ static std::string UrlDecode(const std::string& s) {
   return out;
 }
 
+static long long NowUnixMsS() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static std::string GenerateHexTokenS(int byteCount) {
+  std::random_device rd;
+  std::string out;
+  out.reserve(static_cast<size_t>(byteCount) * 2);
+  char buf[4] = {};
+  for (int i = 0; i < byteCount; ++i) {
+    unsigned int b = rd() & 0xFFu;
+    std::snprintf(buf, sizeof(buf), "%02x", b);
+    out.append(buf, 2);
+  }
+  return out;
+}
+
+static std::string GetQueryOrFormParamS(const std::string& data, const std::string& key) {
+  if (data.empty() || key.empty()) return "";
+  size_t start = 0;
+  while (start <= data.size()) {
+    size_t amp = data.find('&', start);
+    std::string part = (amp == std::string::npos) ? data.substr(start) : data.substr(start, amp - start);
+    size_t eq = part.find('=');
+    std::string k = (eq == std::string::npos) ? part : part.substr(0, eq);
+    std::string v = (eq == std::string::npos) ? "" : part.substr(eq + 1);
+    std::replace(k.begin(), k.end(), '+', ' ');
+    std::replace(v.begin(), v.end(), '+', ' ');
+    if (UrlDecode(k) == key) {
+      return UrlDecode(v);
+    }
+    if (amp == std::string::npos) break;
+    start = amp + 1;
+  }
+  return "";
+}
+
+static std::string BuildAuthDoneHtmlS() {
+  // Keep <title> free of "AMH" so window-title lookup never targets this browser tab
+  return
+    "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+    "<title>تم تسجيل الدخول بنجاح</title>"
+    "<style>body{margin:0;min-height:100vh;background:#0B0D11;color:#F3EFE6;font-family:Tahoma,sans-serif;"
+    "display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}"
+    ".card{max-width:420px;background:#12161F;border:1px solid rgba(212,175,55,.45);border-radius:16px;padding:28px 24px}"
+    "h1{font-size:18px;color:#E5C158;margin:0 0 10px}p{font-size:13px;color:#cbd5e1;line-height:1.7;margin:0 0 18px}"
+    "button{background:#D4AF37;color:#0B0D11;border:0;border-radius:10px;padding:10px 20px;font-weight:700;cursor:pointer;font-size:13px}</style>"
+    "</head><body><div class=\"card\"><h1>تم تسجيل الدخول وربط حسابك بنجاح ✓</h1>"
+    "<p>تمت العودة تلقائياً إلى برنامج المحاسبة. يمكنك إغلاق هذه الصفحة إذا لم تُغلق تلقائياً.</p>"
+    "<button onclick=\"try{window.open('','_self');window.close();}catch(e){}\">إغلاق الصفحة</button></div>"
+    "<script>try{window.open('','_self');window.close();}catch(e){}"
+    "setTimeout(function(){try{window.close();}catch(e){}},200);</script></body></html>";
+}
+
 static std::string GetMimeType(const std::wstring& filePath) {
   const wchar_t* extW = PathFindExtensionW(filePath.c_str());
   std::string ext = extW ? WideToUtf8S(extW) : "";
@@ -253,7 +310,7 @@ static void WriteHttpResponse(
       << "Cache-Control: " << cacheControl << "\r\n"
       << "Access-Control-Allow-Origin: *\r\n"
       << "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-      << "Access-Control-Allow-Headers: Content-Type, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, X-Requested-With\r\n"
+      << "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, Last-Event-ID, Cache-Control, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, X-Requested-With\r\n"
       << "Access-Control-Allow-Private-Network: true\r\n"
       << "Connection: close\r\n\r\n";
   std::string hdrStr = hdr.str();
@@ -483,7 +540,7 @@ void LocalHttpServer::HandleClient(SOCKET clientSock) {
       uc.lpszHostName = hostBuf; uc.dwHostNameLength = 256;
       uc.lpszUrlPath = pathBuf; uc.dwUrlPathLength = 512;
       if (WinHttpCrackUrl(wUrl.c_str(), 0, 0, &uc)) {
-        HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.35", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.51.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (hSess) {
           WinHttpSetTimeouts(hSess, 4000, 4000, 4000, 4000);
           HINTERNET hConn = WinHttpConnect(hSess, hostBuf, uc.nPort, 0);
@@ -536,7 +593,358 @@ void LocalHttpServer::HandleClient(SOCKET clientSock) {
     return;
   }
 
-  // 5. Graceful shutdown
+  // 5. Launch external system browser safely for Google OAuth / Drive Auth Bridge
+  if (pathOnly == "/__amh_open_external" && method == "POST") {
+    std::string targetUrl = ExtractJsonStringField(body, "url");
+    bool safeUrl = targetUrl.rfind("https://", 0) == 0 && targetUrl.size() <= 2048;
+    if (safeUrl) {
+      for (char ch : targetUrl) {
+        unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc <= 0x20 || ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == '\\' || ch == '`') {
+          safeUrl = false;
+          break;
+        }
+      }
+    }
+    if (!safeUrl) {
+      WriteHttpResponseStr(clientSock, 400, "Bad Request", "application/json; charset=utf-8",
+        "{\"ok\":false,\"error\":\"INVALID_EXTERNAL_URL\"}", "no-store");
+      closesocket(clientSock);
+      return;
+    }
+    std::wstring wTarget = Utf8ToWideS(targetUrl);
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", wTarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    bool launched = reinterpret_cast<INT_PTR>(res) > 32;
+    WriteHttpResponseStr(clientSock, launched ? 200 : 500, launched ? "OK" : "Error",
+      "application/json; charset=utf-8",
+      launched ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"SHELL_EXECUTE_FAILED\"}", "no-store");
+    closesocket(clientSock);
+    return;
+  }
+
+  // 5a. Integrated frameless window controls (state / minimize / maximize / close / drag)
+  if (pathOnly.rfind("/__amh_window/", 0) == 0) {
+    if (method == "OPTIONS") {
+      WriteHttpResponseStr(clientSock, 204, "No Content", "text/plain; charset=utf-8", "", "no-store", true);
+      closesocket(clientSock);
+      return;
+    }
+    std::string action = pathOnly.substr(std::strlen("/__amh_window/"));
+    HWND target = FindWindowW(L"AMHAccountingCppHostWnd", nullptr);
+    if (!target) {
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
+        "{\"ok\":true,\"supported\":false,\"frameless\":false,\"maximized\":false}",
+        "no-store", method == "HEAD");
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "apply-frameless" && method == "POST") {
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
+        "{\"ok\":true,\"frameless\":true,\"topCrop\":0}",
+        "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "state") {
+      bool maxState = IsZoomed(target) != FALSE;
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
+        std::string("{\"ok\":true,\"supported\":true,\"frameless\":true,\"maximized\":") +
+          (maxState ? "true}" : "false}"),
+        "no-store", method == "HEAD");
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "minimize" && method == "POST") {
+      ShowWindow(target, SW_MINIMIZE);
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "maximize" && method == "POST") {
+      bool currentlyMax = IsZoomed(target) != FALSE;
+      ShowWindow(target, currentlyMax ? SW_RESTORE : SW_MAXIMIZE);
+      bool nextMax = !currentlyMax;
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
+        std::string("{\"ok\":true,\"maximized\":") + (nextMax ? "true}" : "false}"),
+        "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "close" && method == "POST") {
+      PostMessageW(target, WM_CLOSE, 0, 0);
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    if (action == "drag" && method == "POST") {
+      ReleaseCapture();
+      PostMessageW(target, WM_SYSCOMMAND, 0xF012, 0);
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    WriteHttpResponseStr(clientSock, 404, "Not Found", "application/json; charset=utf-8",
+      "{\"ok\":false,\"error\":\"UNKNOWN_WINDOW_ACTION\"}", "no-store", false);
+    closesocket(clientSock);
+    return;
+  }
+
+  auto focusAmhHwnd = []() -> bool {
+    HWND target = FindWindowW(L"AMHAccountingCppHostWnd", nullptr);
+    if (!target) {
+      EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(h)) return TRUE;
+        wchar_t title[256] = {};
+        int len = GetWindowTextW(h, title, 255);
+        if (len <= 0) return TRUE;
+        std::wstring t(title, len);
+        if (t.find(L"تأكيد تسجيل الدخول") != std::wstring::npos ||
+            t.find(L"تم تسجيل الدخول") != std::wstring::npos ||
+            t.find(L"Google") != std::wstring::npos) {
+          return TRUE;
+        }
+        if (t.find(L"عبدالرحمن ظافر") != std::wstring::npos ||
+            t.find(L"AMH —") != std::wstring::npos ||
+            t.find(L"AMH للمحاسبة") != std::wstring::npos) {
+          *reinterpret_cast<HWND*>(lp) = h;
+          return FALSE;
+        }
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&target));
+    }
+    if (!target) return false;
+    if (IsIconic(target)) {
+      ShowWindow(target, SW_RESTORE);
+    } else {
+      ShowWindow(target, SW_SHOW);
+    }
+    SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(target);
+    SetForegroundWindow(target);
+    return true;
+  };
+
+  // 5a. Loopback OAuth callback alias (/oauth-callback) supporting query or hash token handoff
+  if (_stricmp(pathOnly.c_str(), "/oauth-callback") == 0) {
+    if (method == "GET") {
+      size_t qPos = rawTarget.find('?');
+      std::string qs = (qPos != std::string::npos) ? rawTarget.substr(qPos + 1) : "";
+      std::string sid = GetQueryOrFormParamS(qs, "sid");
+      if (sid.empty()) sid = GetQueryOrFormParamS(qs, "state");
+      std::string idToken = GetQueryOrFormParamS(qs, "idToken");
+      if (idToken.empty()) idToken = GetQueryOrFormParamS(qs, "id_token");
+      std::string accessToken = GetQueryOrFormParamS(qs, "accessToken");
+      if (accessToken.empty()) accessToken = GetQueryOrFormParamS(qs, "access_token");
+      std::string email = GetQueryOrFormParamS(qs, "email");
+
+      if (!sid.empty() && (!idToken.empty() || !accessToken.empty())) {
+        long long nowMs = NowUnixMsS();
+        bool stored = false;
+        {
+          std::lock_guard<std::mutex> lk(authBridgeMutex_);
+          auto it = authBridgeSessions_.find(sid);
+          if (it != authBridgeSessions_.end() && it->second.expiresAtMs > nowMs && !it->second.ready) {
+            it->second.idToken = idToken;
+            it->second.accessToken = accessToken;
+            it->second.email = email;
+            it->second.ready = true;
+            stored = true;
+          }
+        }
+        if (stored) {
+          focusAmhHwnd();
+          WriteHttpResponseStr(clientSock, 200, "OK", "text/html; charset=utf-8", BuildAuthDoneHtmlS(), "no-store", false);
+          closesocket(clientSock);
+          return;
+        }
+      }
+
+      // If tokens arrived in URL #hash fragment, extract client-side and POST back to /__amh_auth_bridge/complete
+      std::string hashRelayHtml =
+        "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+        "<title>إكمال تسجيل الدخول — AMH</title></head>"
+        "<body style=\"background:#0B0D11;color:#F4D87B;font-family:Tahoma,sans-serif;text-align:center;padding:48px\">"
+        "<h2>جارٍ إعادة الجلسة بأمان إلى برنامج AMH للمحاسبة...</h2>"
+        "<script>(function(){"
+        "var q=new URLSearchParams(location.search);"
+        "var h=new URLSearchParams((location.hash||'').replace(/^#/,''));"
+        "var sid=q.get('sid')||q.get('state')||h.get('sid')||h.get('state')||'';"
+        "var idToken=h.get('id_token')||h.get('idToken')||q.get('id_token')||q.get('idToken')||'';"
+        "var accessToken=h.get('access_token')||h.get('accessToken')||q.get('access_token')||q.get('accessToken')||'';"
+        "var email=h.get('email')||q.get('email')||'';"
+        "if(sid&&(idToken||accessToken)){"
+        "fetch('/__amh_auth_bridge/complete',{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({sid:sid,idToken:idToken,accessToken:accessToken,email:email})})"
+        ".then(function(){location.replace('/__amh_auth_done');})"
+        ".catch(function(){document.body.innerHTML='<h2 style=\"color:#f87171\">تعذر إرسال بيانات الدخول إلى البرنامج</h2>';});"
+        "}else{location.replace('/__amh_auth_done');}"
+        "})();</script></body></html>";
+      WriteHttpResponseStr(clientSock, 200, "OK", "text/html; charset=utf-8", hashRelayHtml, "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+    if (method == "POST") {
+      // Rewrite alias to /__amh_auth_bridge/complete handler right below
+      pathOnly = "/__amh_auth_bridge/complete";
+    }
+  }
+
+  // 5b. Local Loopback Google Auth Bridge (/__amh_auth_bridge/start, /complete, /poll)
+  if (pathOnly.rfind("/__amh_auth_bridge/", 0) == 0) {
+    std::string bridgeAction = pathOnly.substr(std::strlen("/__amh_auth_bridge/"));
+    while (!bridgeAction.empty() && bridgeAction.front() == '/') bridgeAction.erase(bridgeAction.begin());
+    for (auto& c : bridgeAction) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    long long nowMs = NowUnixMsS();
+
+    if (bridgeAction == "start" && method == "POST") {
+      std::string sid = GenerateHexTokenS(16);
+      std::string pollSecret = GenerateHexTokenS(24);
+      long long ttlMs = 300000;
+      {
+        std::lock_guard<std::mutex> lk(authBridgeMutex_);
+        for (auto it = authBridgeSessions_.begin(); it != authBridgeSessions_.end();) {
+          if (it->second.expiresAtMs <= nowMs) it = authBridgeSessions_.erase(it);
+          else ++it;
+        }
+        LocalAuthBridgeEntry entry;
+        entry.pollSecret = pollSecret;
+        entry.expiresAtMs = nowMs + ttlMs;
+        entry.ready = false;
+        authBridgeSessions_[sid] = std::move(entry);
+      }
+      std::ostringstream os;
+      os << "{\"ok\":true,\"sid\":\"" << sid << "\",\"pollSecret\":\"" << pollSecret
+         << "\",\"expiresInMs\":" << ttlMs << "}";
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", os.str(), "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+
+    if (bridgeAction == "complete" && method == "POST") {
+      std::string reqCt = FindHeaderValueCI(headerText, "Content-Type");
+      std::string reqCtLow = reqCt;
+      for (auto& c : reqCtLow) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+      bool isForm = reqCtLow.find("application/x-www-form-urlencoded") != std::string::npos;
+
+      std::string sid = isForm ? GetQueryOrFormParamS(body, "sid") : ExtractJsonStringField(body, "sid");
+      std::string idToken = isForm ? GetQueryOrFormParamS(body, "idToken") : ExtractJsonStringField(body, "idToken");
+      std::string accessToken = isForm ? GetQueryOrFormParamS(body, "accessToken") : ExtractJsonStringField(body, "accessToken");
+      std::string email = isForm ? GetQueryOrFormParamS(body, "email") : ExtractJsonStringField(body, "email");
+
+      if (sid.empty() || (idToken.empty() && accessToken.empty())) {
+        if (isForm) {
+          WriteHttpResponseStr(clientSock, 400, "Bad Request", "text/html; charset=utf-8",
+            "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>خطأ</title></head>"
+            "<body style=\"background:#0B0D11;color:#f87171;font-family:Tahoma,sans-serif;text-align:center;padding:40px\">"
+            "بيانات جلسة تسجيل الدخول غير مكتملة.</body></html>",
+            "no-store", false);
+        } else {
+          WriteHttpResponseStr(clientSock, 400, "Bad Request", "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"MISSING_FIELDS\"}", "no-store", false);
+        }
+        closesocket(clientSock);
+        return;
+      }
+
+      bool stored = false;
+      {
+        std::lock_guard<std::mutex> lk(authBridgeMutex_);
+        auto it = authBridgeSessions_.find(sid);
+        if (it != authBridgeSessions_.end() && it->second.expiresAtMs > nowMs && !it->second.ready) {
+          it->second.idToken = idToken;
+          it->second.accessToken = accessToken;
+          it->second.email = email;
+          it->second.ready = true;
+          stored = true;
+        }
+      }
+
+      if (!stored) {
+        if (isForm) {
+          WriteHttpResponseStr(clientSock, 410, "Gone", "text/html; charset=utf-8",
+            "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>انتهت الجلسة</title></head>"
+            "<body style=\"background:#0B0D11;color:#fbbf24;font-family:Tahoma,sans-serif;text-align:center;padding:40px\">"
+            "انتهت صلاحية جلسة تسجيل الدخول. أعد المحاولة من داخل البرنامج.</body></html>",
+            "no-store", false);
+        } else {
+          WriteHttpResponseStr(clientSock, 410, "Gone", "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"SESSION_EXPIRED_OR_USED\"}", "no-store", false);
+        }
+        closesocket(clientSock);
+        return;
+      }
+
+      focusAmhHwnd();
+      if (isForm) {
+        WriteHttpResponseStr(clientSock, 200, "OK", "text/html; charset=utf-8", BuildAuthDoneHtmlS(), "no-store", false);
+      } else {
+        WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", "no-store", false);
+      }
+      closesocket(clientSock);
+      return;
+    }
+
+    if (bridgeAction == "poll" && method == "GET") {
+      std::string qs = (qPos != std::string::npos) ? rawTarget.substr(qPos + 1) : "";
+      std::string sid = GetQueryOrFormParamS(qs, "sid");
+      std::string secret = FindHeaderValueCI(headerText, "X-AMH-Poll-Secret");
+      if (sid.empty() || secret.empty()) {
+        WriteHttpResponseStr(clientSock, 400, "Bad Request", "application/json; charset=utf-8",
+          "{\"status\":\"expired\",\"error\":\"MISSING_SESSION_OR_SECRET\"}", "no-store", false);
+        closesocket(clientSock);
+        return;
+      }
+
+      std::string outJson;
+      int statusCode = 200;
+      std::string statusText = "OK";
+      {
+        std::lock_guard<std::mutex> lk(authBridgeMutex_);
+        auto it = authBridgeSessions_.find(sid);
+        if (it == authBridgeSessions_.end() || it->second.expiresAtMs <= nowMs) {
+          if (it != authBridgeSessions_.end()) authBridgeSessions_.erase(it);
+          statusCode = 410;
+          statusText = "Gone";
+          outJson = "{\"status\":\"expired\"}";
+        } else if (it->second.pollSecret != secret) {
+          statusCode = 403;
+          statusText = "Forbidden";
+          outJson = "{\"status\":\"expired\",\"error\":\"INVALID_SECRET\"}";
+        } else if (!it->second.ready) {
+          outJson = "{\"status\":\"pending\"}";
+        } else {
+          outJson = std::string("{\"status\":\"ready\",\"idToken\":\"") + EscapeJsonString(it->second.idToken) +
+            "\",\"accessToken\":\"" + EscapeJsonString(it->second.accessToken) +
+            "\",\"email\":\"" + EscapeJsonString(it->second.email) + "\"}";
+          authBridgeSessions_.erase(it);
+        }
+      }
+      WriteHttpResponseStr(clientSock, statusCode, statusText, "application/json; charset=utf-8", outJson, "no-store", false);
+      closesocket(clientSock);
+      return;
+    }
+
+    WriteHttpResponseStr(clientSock, 404, "Not Found", "application/json; charset=utf-8",
+      "{\"ok\":false,\"error\":\"UNKNOWN_BRIDGE_ACTION\"}", "no-store", false);
+    closesocket(clientSock);
+    return;
+  }
+
+  // 5c. Bring AMH EXE window back to front and auto-close the external OAuth browser tab
+  if (pathOnly == "/__amh_focus_app" || pathOnly == "/__amh_auth_done") {
+    bool focused = focusAmhHwnd();
+    if (pathOnly == "/__amh_auth_done") {
+      WriteHttpResponseStr(clientSock, 200, "OK", "text/html; charset=utf-8", BuildAuthDoneHtmlS(), "no-store", method == "HEAD");
+    } else {
+      WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8",
+        focused ? "{\"ok\":true,\"focused\":true}" : "{\"ok\":true,\"focused\":false}", "no-store", method == "HEAD");
+    }
+    closesocket(clientSock);
+    return;
+  }
+
+  // 6. Graceful shutdown
   if (pathOnly == "/__amh_shutdown") {
     WriteHttpResponseStr(clientSock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"stopping\":true}", "no-store");
     closesocket(clientSock);
@@ -737,13 +1145,21 @@ void LocalHttpServer::ProxyApiRequest(
     return;
   }
 
-  HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.35", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  bool isSseTarget =
+    rawTarget.rfind("/api/sync/events", 0) == 0 ||
+    rawTarget.rfind("/api/relay/events", 0) == 0;
+  std::string acceptHdr = FindHeaderValueCI(headersBlock, "Accept");
+  if (acceptHdr.find("text/event-stream") != std::string::npos) {
+    isSseTarget = true;
+  }
+
+  HINTERNET hSess = WinHttpOpen(L"AMH-Cpp-Desktop/2.51.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSess) {
     WriteHttpResponseStr(clientSock, 503, "Service Unavailable", "application/json; charset=utf-8",
       "{\"ok\":false,\"offline\":true}", "no-store");
     return;
   }
-  WinHttpSetTimeouts(hSess, 10000, 15000, 75000, 75000);
+  WinHttpSetTimeouts(hSess, 10000, 15000, 75000, isSseTarget ? 600000 : 75000);
   HINTERNET hConn = WinHttpConnect(hSess, hostBuf, uc.nPort, 0);
   if (!hConn) {
     WinHttpCloseHandle(hSess);
@@ -763,8 +1179,11 @@ void LocalHttpServer::ProxyApiRequest(
     return;
   }
 
+  DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
   std::ostringstream extraHeaders;
-  const char* passHdrs[] = { "Content-Type", "Authorization", "X-AMH-Refresh-Token", "X-AMH-Poll-Secret", "X-AMH-UID", "Origin", "Accept" };
+  const char* passHdrs[] = { "Content-Type", "Content-Encoding", "Authorization", "X-AMH-Refresh-Token", "X-AMH-Poll-Secret", "X-AMH-UID", "Last-Event-ID", "Origin", "Accept" };
   for (const char* hn : passHdrs) {
     std::string val = FindHeaderValueCI(headersBlock, hn);
     if (!val.empty()) extraHeaders << hn << ": " << val << "\r\n";
@@ -790,12 +1209,72 @@ void LocalHttpServer::ProxyApiRequest(
   DWORD statusCode = 200, sz = sizeof(statusCode);
   WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &statusCode, &sz, nullptr);
 
+  if (statusCode >= 300 && statusCode < 400) {
+    wchar_t locBuf[2048] = {};
+    DWORD locSz = sizeof(locBuf);
+    std::string locStr;
+    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, nullptr, locBuf, &locSz, nullptr)) {
+      locStr = WideToUtf8S(locBuf);
+    }
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    std::string locLow = locStr;
+    for (auto& c : locLow) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (locLow.find("__cookie_check") != std::string::npos ||
+        locLow.find("applet-auth-bridge") != std::string::npos ||
+        locLow.find("accounts.google.com") != std::string::npos ||
+        locLow.find("aistudio.google.com") != std::string::npos) {
+      WriteHttpResponseStr(clientSock, 502, "Bad Gateway", "application/json; charset=utf-8",
+        "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}",
+        "no-store");
+      return;
+    }
+    WriteHttpResponseStr(clientSock, 502, "Bad Gateway", "application/json; charset=utf-8",
+      "{\"ok\":false,\"error\":\"تم توجيه طلب الخادم السحابي إلى صفحة غير متوقعة — يرجى التحقق من رابط النشر العام.\"}",
+      "no-store");
+    return;
+  }
+
   wchar_t ctBuf[256] = {};
   DWORD ctSz = sizeof(ctBuf);
   std::string respCt = "application/json; charset=utf-8";
   if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_TYPE, nullptr, ctBuf, &ctSz, nullptr)) {
     std::string s = WideToUtf8S(ctBuf);
     if (!s.empty()) respCt = s;
+  }
+
+  std::string ctLow = respCt;
+  for (auto& c : ctLow) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  if (statusCode == 200 && (isSseTarget || ctLow.find("text/event-stream") != std::string::npos)) {
+    std::ostringstream sseHdr;
+    sseHdr << "HTTP/1.1 200 OK\r\n"
+           << "Content-Type: " << (ctLow.find("text/event-stream") != std::string::npos ? respCt : "text/event-stream; charset=utf-8") << "\r\n"
+           << "Cache-Control: no-cache, no-transform\r\n"
+           << "X-Accel-Buffering: no\r\n"
+           << "Access-Control-Allow-Origin: *\r\n"
+           << "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
+           << "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, Last-Event-ID, X-Requested-With\r\n"
+           << "Access-Control-Allow-Private-Network: true\r\n"
+           << "Connection: close\r\n\r\n";
+    std::string sseHdrStr = sseHdr.str();
+    if (SendAll(clientSock, sseHdrStr.data(), sseHdrStr.size())) {
+      DWORD avail = 0;
+      while (running_.load() && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+        std::string chunk(avail, '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(hReq, &chunk[0], avail, &read) || read == 0) {
+          break;
+        }
+        if (!SendAll(clientSock, chunk.data(), static_cast<size_t>(read))) {
+          break;
+        }
+      }
+    }
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    return;
   }
 
   std::string respBody;
@@ -814,6 +1293,18 @@ void LocalHttpServer::ProxyApiRequest(
   WinHttpCloseHandle(hReq);
   WinHttpCloseHandle(hConn);
   WinHttpCloseHandle(hSess);
+
+  if (rawTarget.rfind("/api/whatsapp/", 0) == 0 &&
+      (ctLow.find("text/html") != std::string::npos ||
+       respBody.find("__cookie_check") != std::string::npos ||
+       respBody.find("applet-auth-bridge") != std::string::npos ||
+       respBody.find("<!DOCTYPE html") != std::string::npos ||
+       respBody.find("<!doctype html") != std::string::npos)) {
+    WriteHttpResponseStr(clientSock, 502, "Bad Gateway", "application/json; charset=utf-8",
+      "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}",
+      "no-store");
+    return;
+  }
 
   WriteHttpResponse(clientSock, static_cast<int>(statusCode), "OK", respCt, respBody.data(), respBody.size(), "no-store", false);
 }

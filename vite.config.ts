@@ -23,7 +23,7 @@ function resolveAndAutoBumpVersion(isBuild: boolean): string {
     // keep defaults
   }
 
-  if (isBuild && process.env.AMH_SKIP_AUTO_BUMP !== '1') {
+  if (isBuild && process.env.AMH_AUTO_BUMP === '1') {
     build += 1;
     const nextVersion = `${base}.${build}`;
     try {
@@ -62,6 +62,7 @@ export default defineConfig(({command}) => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'sw-notify.js',
         ],
         manifest: {
           id: '/',
@@ -101,9 +102,11 @@ export default defineConfig(({command}) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,webp,gif,svg,woff,woff2,ttf,mjs}'],
+          globIgnores: ['assets/aistudio/**', 'downloads/**'],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
+          importScripts: ['/sw-notify.js'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/downloads\//, /^\/__\//, /^\/__amh_/, /^\/api\//],
           ignoreURLParametersMatching: [
@@ -207,6 +210,10 @@ export default defineConfig(({command}) => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          const strayChatUploads = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(strayChatUploads)) {
+            fs.rmSync(strayChatUploads, {recursive: true, force: true});
           }
         },
       },

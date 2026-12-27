@@ -9,12 +9,14 @@ export interface MobileAuthBridgeSession {
   chromeIntentUrl: string;
   expiresAt: number;
   clientType?: 'android-apk' | 'windows-exe';
+  isLocalBridge?: boolean;
 }
 
 export interface MobileAuthBridgeTokens {
   idToken: string;
   accessToken: string;
   email: string;
+  expiresInSec?: number;
 }
 
 const STALE_BRIDGE_HOST_FRAGMENT = 'amh-studio-561263072763.europe-west2.run.app';
@@ -185,30 +187,69 @@ export async function startDesktopAuthBridgeSession(
   let sid = '';
   let pollSecret = '';
   let expiresInMs = 5 * 60 * 1000;
+  let isLocalBridge = false;
 
-  for (const origin of candidates) {
+  // PRIMARY PATH for Windows EXE: start the Auth Bridge session on the EXE's own local loopback server
+  // (http://localhost:45731/__amh_auth_bridge/start). This completely eliminates AI Studio cookie-check
+  // 302 redirects, CORS issues, Cloud Run restarts, and network stalls!
+  if (typeof window !== 'undefined' && isLocalhostOrigin()) {
     try {
-      const res = await fetch(`${origin}/api/auth-bridge/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client: 'windows-exe' }),
-      });
-      if (res.ok) {
-        const parsed = (await res.json()) as {
-          sid?: string;
-          pollSecret?: string;
-          expiresInMs?: number;
-        };
-        if (parsed?.sid && parsed?.pollSecret) {
-          chosenOrigin = origin;
-          sid = parsed.sid;
-          pollSecret = parsed.pollSecret;
-          expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
-          break;
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 2000);
+      try {
+        const localRes = await fetch('/__amh_auth_bridge/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client: 'windows-exe' }),
+          signal: ctrl.signal,
+        });
+        if (localRes.ok) {
+          const parsed = (await localRes.json()) as {
+            ok?: boolean;
+            sid?: string;
+            pollSecret?: string;
+            expiresInMs?: number;
+          };
+          if (parsed?.sid && parsed?.pollSecret) {
+            sid = parsed.sid;
+            pollSecret = parsed.pollSecret;
+            expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
+            isLocalBridge = true;
+          }
         }
+      } finally {
+        window.clearTimeout(timer);
       }
     } catch {
-      // Try next candidate
+      // Older EXE shell without /__amh_auth_bridge/start; fall back to cloud relay
+    }
+  }
+
+  if (!isLocalBridge) {
+    for (const origin of candidates) {
+      try {
+        const res = await fetch(`${origin}/api/auth-bridge/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client: 'windows-exe' }),
+        });
+        if (res.ok) {
+          const parsed = (await res.json()) as {
+            sid?: string;
+            pollSecret?: string;
+            expiresInMs?: number;
+          };
+          if (parsed?.sid && parsed?.pollSecret) {
+            chosenOrigin = origin;
+            sid = parsed.sid;
+            pollSecret = parsed.pollSecret;
+            expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
+            break;
+          }
+        }
+      } catch {
+        // Try next candidate
+      }
     }
   }
 
@@ -241,6 +282,9 @@ export async function startDesktopAuthBridgeSession(
     authBridge: '1',
     desktop: '1',
   });
+  if (isLocalBridge) {
+    query.set('localBridge', '1');
+  }
   if (sid) {
     query.set('sid', sid);
   }
@@ -256,11 +300,12 @@ export async function startDesktopAuthBridgeSession(
   return {
     sid,
     pollSecret,
-    bridgeOrigin: chosenOrigin,
+    bridgeOrigin: isLocalBridge ? returnOrigin : chosenOrigin,
     chromeFallbackUrl: bridgeUrl,
     chromeIntentUrl: bridgeUrl,
     expiresAt: Date.now() + expiresInMs,
     clientType: 'windows-exe',
+    isLocalBridge,
   };
 }
 
@@ -291,13 +336,60 @@ export function launchExternalChromeAuth(session: MobileAuthBridgeSession): void
   window.open(session.chromeFallbackUrl, '_blank', 'noopener,noreferrer');
 }
 
+/**
+ * Opens an HTTPS Google Auth Bridge URL in the real Windows default browser
+ * via the embedded EXE local server endpoint (`POST /__amh_open_external`),
+ * bypassing WebView2 / Edge --app popup & disallowed_useragent restrictions.
+ */
+export async function launchExternalDesktopBrowserAuth(url: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !isLocalhostOrigin()) return false;
+  const cleanUrl = String(url || '').trim();
+  if (!/^https:\/\//i.test(cleanUrl) || cleanUrl.length > 2048) return false;
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 3000);
+    try {
+      const res = await fetch('/__amh_open_external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: cleanUrl }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+      return Boolean(data?.ok);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks the embedded Windows EXE local server to restore and bring the AMH window
+ * back to the foreground after external-browser Google authentication completes.
+ */
+export async function focusDesktopExeWindow(): Promise<void> {
+  if (typeof window === 'undefined' || !isLocalhostOrigin()) return;
+  try {
+    await fetch('/__amh_focus_app', {
+      method: 'POST',
+      cache: 'no-store',
+    });
+  } catch {
+    // Ignore when running outside EXE shell
+  }
+}
+
 export async function pollMobileAuthBridgeSession(
   session: MobileAuthBridgeSession
 ): Promise<{ status: 'pending' | 'ready' | 'expired'; tokens?: MobileAuthBridgeTokens }> {
   if (!session.sid || !session.pollSecret) {
     return { status: 'pending' };
   }
-  const url = `${session.bridgeOrigin}/api/auth-bridge/poll?sid=${encodeURIComponent(session.sid)}`;
+  const pollPath = session.isLocalBridge ? '/__amh_auth_bridge/poll' : '/api/auth-bridge/poll';
+  const url = `${session.bridgeOrigin}${pollPath}?sid=${encodeURIComponent(session.sid)}`;
   const res = await fetch(url, {
     method: 'GET',
     cache: 'no-store',
@@ -316,6 +408,7 @@ export async function pollMobileAuthBridgeSession(
     idToken?: string;
     accessToken?: string;
     email?: string;
+    expiresInSec?: number;
   };
   if (data.status === 'ready' && (data.idToken || data.accessToken)) {
     return {
@@ -324,6 +417,7 @@ export async function pollMobileAuthBridgeSession(
         idToken: String(data.idToken || ''),
         accessToken: String(data.accessToken || ''),
         email: String(data.email || ''),
+        expiresInSec: Number(data.expiresInSec) || 3600,
       },
     };
   }
@@ -348,6 +442,7 @@ export async function completeMobileAuthBridgeSession(
         idToken: tokens.idToken || '',
         accessToken: tokens.accessToken || '',
         email: tokens.email || '',
+        expiresInSec: Number(tokens.expiresInSec) || 3600,
       }),
     });
     return res.ok;

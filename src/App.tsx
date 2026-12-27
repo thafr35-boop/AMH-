@@ -31,10 +31,13 @@ import {
   MessageCircle,
   Moon,
   Package,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   Printer,
   RefreshCw,
   ScanBarcode,
+  Search,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -75,6 +78,7 @@ import {
 import { PreSendConfirmModal } from './components/PreSendConfirmModal';
 import { requestSendConfirmation } from './lib/preSendConfirmBus';
 import { generateInvoiceImageBlob } from './lib/documentImage';
+import { normalizeProductSearchText } from './lib/productSearch';
 import {
   AmhThemeMode,
   applyThemeMode,
@@ -91,7 +95,9 @@ import {
   signOutUser,
 } from './lib/firebase';
 import {
+  focusDesktopExeWindow,
   launchExternalChromeAuth,
+  launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
@@ -146,6 +152,13 @@ import { AutoDebtReminderModal } from './components/AutoDebtReminderModal';
 import { EditConflictModal } from './components/EditConflictModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { QuickCashboxCloseModal } from './components/QuickCashboxCloseModal';
+import { DesktopStatusBar } from './components/DesktopStatusBar';
+import {
+  DesktopWindowControls,
+  startDesktopWindowDrag,
+  toggleDesktopWindowMaximize,
+} from './components/DesktopWindowControls';
+import { AmhToastStack } from './components/AmhToastStack';
 import { hasUnsavedDrafts, subscribeUnsavedDrafts } from './lib/unsavedDraftGuard';
 import { SelfAuditModal } from './components/SelfAuditModal';
 import { TrashBinModal } from './components/TrashBinModal';
@@ -258,6 +271,25 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }
   { id: 'settings', label: 'الإعدادات والقوالب', icon: Settings },
 ];
 
+const DESKTOP_SIDEBAR_GROUPS: { title: string; ids: NavSection[] }[] = [
+  {
+    title: 'المحاسبة',
+    ids: ['dashboard', 'accounting', 'statement', 'parties', 'collections'],
+  },
+  {
+    title: 'المبيعات والمخزون',
+    ids: ['invoices', 'inventory', 'imeis'],
+  },
+  {
+    title: 'الصيانة والأقساط',
+    ids: ['maintenance', 'installments', 'smart_accountant'],
+  },
+  {
+    title: 'التقارير والإعدادات',
+    ids: ['reports', 'downloads', 'staff', 'settings'],
+  },
+];
+
 // Primary & key secondary tabs kept mounted once visited for instant 0ms switching & preserved form/filter/scroll state
 const PERSISTENT_PRIMARY_TABS: readonly NavSection[] = [
   'dashboard',
@@ -297,6 +329,24 @@ function AmhShell({
     isCollectionsLaunchRequested() ? 'collections' : loadUiSessionState(user.uid).activeNav
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('amh_desktop_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('amh_desktop_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  }, []);
   const [themeMode, setThemeMode] = useState<AmhThemeMode>(() => getSavedThemeMode());
   const [uiScaleMode, setUiScaleMode] = useState<'compact' | 'normal' | 'large'>(() => {
     try {
@@ -589,6 +639,7 @@ function AmhShell({
     isCloudAuthenticated: data.syncState.isCloudAuthenticated,
     currentDevice: data.syncState.currentDevice,
     saveSettings: data.saveSettings,
+    onAfterRestore: data.reloadWorkspaceFromLocalDbAndReconcile,
   });
   const dailyReport = useDailyReportScheduler(user.uid, {
     invoices: data.invoices,
@@ -1232,11 +1283,44 @@ function AmhShell({
       } else if (key === 'F12' || code === 'F12') {
         e.preventDefault();
         triggerCrystalAction('open_inventory');
+      } else if (key === 'Escape') {
+        if (shortcutsGuideOpen) {
+          e.preventDefault();
+          setShortcutsGuideOpen(false);
+        } else if (selfAuditModalOpen) {
+          e.preventDefault();
+          setSelfAuditModalOpen(false);
+        } else if (trashModalOpen) {
+          e.preventDefault();
+          setTrashModalOpen(false);
+        } else if (cashboxCloseOpen) {
+          e.preventDefault();
+          setCashboxCloseOpen(false);
+        } else if (autoReminderOpen) {
+          e.preventDefault();
+          setAutoReminderOpen(false);
+        } else if (groupBotModalOpen) {
+          e.preventDefault();
+          setGroupBotModalOpen(false);
+        } else if (mobileMenuOpen) {
+          e.preventDefault();
+          setMobileMenuOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [triggerCrystalAction, activeNav]);
+  }, [
+    triggerCrystalAction,
+    activeNav,
+    shortcutsGuideOpen,
+    selfAuditModalOpen,
+    trashModalOpen,
+    cashboxCloseOpen,
+    autoReminderOpen,
+    groupBotModalOpen,
+    mobileMenuOpen,
+  ]);
 
   // Global USB / Bluetooth HID hardware barcode scanner listener
   // Disabled inside Invoices & Inventory where dedicated inline hardware scanners handle scans directly
@@ -1483,7 +1567,7 @@ function AmhShell({
                 });
                 return { item, cleanedP, msg };
               })
-              .filter((x) => x.cleanedP && x.cleanedP.replace(/\D/g, '').length >= 7);
+              .filter((x) => x.cleanedP && x.cleanedP.replace(/\D/g, '').length >= 8);
 
             if (sendableTargets.length > 0) {
               const approved = await requestSendConfirmation({
@@ -1520,7 +1604,7 @@ function AmhShell({
                 data.settings.whatsappFallbackPhone ||
                 '';
               const cleanedP = cleanPhoneForSave(rawP, data.settings.whatsappCountryCode);
-              if (!cleanedP || cleanedP.replace(/\D/g, '').length < 7) {
+              if (!cleanedP || cleanedP.replace(/\D/g, '').length < 8) {
                 skippedNoPhone += 1;
                 continue;
               }
@@ -1565,7 +1649,7 @@ function AmhShell({
           }
         }
 
-        const normMatch = (val?: string | null) => String(val || '').trim().toLowerCase();
+        const normMatch = (val?: string | null) => normalizeProductSearchText(val);
         const matchedParty =
           target.kind === 'invoice'
             ? liveParties.find(
@@ -1615,7 +1699,7 @@ function AmhShell({
             ? `السند ${target.voucher.voucherNo}`
             : `فاتورة الصيانة ${target.repair.ticketNo}`;
 
-        if (cleanedPhone && cleanedPhone.replace(/\D/g, '').length >= 7) {
+        if (cleanedPhone && cleanedPhone.replace(/\D/g, '').length >= 8) {
           const messageOverrides = {
             party: resolvedParty,
             invoices: invoicesWithCurrent,
@@ -1675,25 +1759,43 @@ function AmhShell({
           let res: { ok: boolean; phone: string; messageId?: string; error?: string };
           let sentWithImage = false;
           if (target.kind === 'invoice') {
-            const invoiceImg = await generateInvoiceImageBlob(
-              target.invoice,
-              data.settings,
-              data.settings.invoiceTemplate,
-              {
-                parties: liveParties,
-                invoices: invoicesWithCurrent,
-                vouchers: vouchersWithCurrent,
-              }
-            );
-            if (invoiceImg?.blob) {
+            let invoiceBlob: Blob | null = null;
+            try {
+              const invoiceImg = await Promise.race([
+                generateInvoiceImageBlob(
+                  target.invoice,
+                  data.settings,
+                  data.settings.invoiceTemplate,
+                  {
+                    parties: liveParties,
+                    invoices: invoicesWithCurrent,
+                    vouchers: vouchersWithCurrent,
+                  }
+                ),
+                new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 12_000)),
+              ]);
+              invoiceBlob = invoiceImg?.blob || null;
+            } catch {
+              invoiceBlob = null;
+            }
+            if (invoiceBlob) {
               res = await sendBackgroundWaImage(
                 cleanedPhone,
-                invoiceImg.blob,
+                invoiceBlob,
                 msg,
                 data.settings.whatsappCountryCode,
                 { skipConfirm: true }
               );
               sentWithImage = res.ok;
+              if (!res.ok) {
+                // Automatic text fallback when image upload/CDN fails
+                res = await sendBackgroundWaMessage(
+                  cleanedPhone,
+                  msg,
+                  data.settings.whatsappCountryCode,
+                  { skipConfirm: true }
+                );
+              }
             } else {
               res = await sendBackgroundWaMessage(
                 cleanedPhone,
@@ -1901,7 +2003,7 @@ function AmhShell({
   };
 
   return (
-    <div className="min-h-dvh w-full max-w-full overflow-x-clip bg-[#111214] flex flex-col text-[#F8F9FA]" dir="rtl">
+    <div className="min-h-dvh w-full max-w-full overflow-x-clip bg-[#0B0D11] flex flex-col text-[#F8F9FA]" dir="rtl">
       {/* Backdrop for Desktop Slide-Out Menu OR Mobile Native App Launcher Sheet */}
       {mobileMenuOpen && (
         <div
@@ -2196,6 +2298,33 @@ function AmhShell({
                     : 'رفع نسخة احتياطية إلى حساب جوجل'}
                 </span>
               </button>
+              {dailyBackup.backupUploadProgress && (
+                <div className="col-span-2 px-3 py-2.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-950 text-[11px] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 font-bold">
+                    <span className="truncate">{dailyBackup.backupUploadProgress.currentStageLabel}</span>
+                    <span className="font-mono-num shrink-0" dir="ltr">
+                      {Math.round(dailyBackup.backupUploadProgress.percent)}%
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-white border border-sky-100 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        dailyBackup.backupUploadProgress.status === 'error'
+                          ? 'bg-rose-600'
+                          : dailyBackup.backupUploadProgress.status === 'done'
+                          ? 'bg-emerald-600'
+                          : 'bg-sky-600'
+                      }`}
+                      style={{
+                        width: `${Math.max(
+                          dailyBackup.backupUploadProgress.active ? 5 : 0,
+                          Math.min(100, Math.round(dailyBackup.backupUploadProgress.percent))
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
               {dailyBackup.statusMessage && (
                 <div className="col-span-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-bold leading-relaxed">
                   {dailyBackup.statusMessage}
@@ -2327,6 +2456,8 @@ function AmhShell({
             onPushLocalDataNow={data.pushLocalDataToCloudNow}
             onWipePhoneAndPullFromPc={data.wipePhoneAndPullFromComputerOnly}
             onUploadBackupToGoogle={dailyBackup.uploadBackupToGoogleAccountNow}
+            backupUploadProgress={dailyBackup.backupUploadProgress}
+            onDismissBackupProgress={dailyBackup.dismissBackupUploadProgress}
             latestPhoneCloudBackup={
               dailyBackup.cloudBackups.find((m) => m.platform === 'apk') ||
               dailyBackup.cloudBackups[0] ||
@@ -2364,10 +2495,19 @@ function AmhShell({
           DESKTOP PRECISION-WEIGHTED COMPUTER HEADER (lg+ ONLY)
           ===================================================================== */}
       <header className="no-print hidden lg:block sticky top-0 z-30 amh-top-header border-b w-full max-w-full">
-        {/* Tier 1: Balanced Computer Navigation & Utilities */}
-        <div className="h-[52px] px-3.5 flex items-center justify-between gap-3">
-          {/* Right: Back + Menu + Brand + Sleek Horizontal Tabs */}
-          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+        {/* Tier 1: Balanced Computer Navigation, Quick Search & Utilities */}
+        <div
+          onMouseDown={startDesktopWindowDrag}
+          onDoubleClick={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target?.closest('button, a, input, select, textarea, [data-no-drag]')) {
+              toggleDesktopWindowMaximize();
+            }
+          }}
+          className="h-[52px] px-3 flex items-center justify-between gap-2.5"
+        >
+          {/* Right: Back + Sidebar Toggle + Brand + Active Screen + Sleek Ctrl+K Search */}
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {(() => {
               const canDesktopBack =
                 activeBackOverlayCount > 0 || navHistory.length > 0 || activeNav !== 'dashboard';
@@ -2376,8 +2516,8 @@ function AmhShell({
                   type="button"
                   disabled={!canDesktopBack}
                   onClick={() => performAppBack('ui_button')}
-                  className={`h-9 px-2.5 amh-header-btn border rounded-lg inline-flex items-center gap-1.5 text-xs font-extrabold shrink-0 transition-opacity ${
-                    canDesktopBack ? 'hover:border-[#D9B23B]/70' : 'opacity-45 cursor-not-allowed'
+                  className={`h-8 px-2.5 amh-header-btn border rounded-lg inline-flex items-center gap-1.5 text-xs font-extrabold shrink-0 transition-opacity ${
+                    canDesktopBack ? 'hover:border-[#D4AF37]/70' : 'opacity-45 cursor-not-allowed'
                   }`}
                   title={
                     canDesktopBack
@@ -2393,55 +2533,62 @@ function AmhShell({
 
             <button
               type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="h-9 px-2.5 amh-header-btn border rounded-lg inline-flex items-center gap-1.5 text-xs font-extrabold shrink-0"
-              title="القائمة الكاملة"
+              onClick={toggleSidebarCollapsed}
+              className="h-8 w-8 amh-header-btn border rounded-lg inline-flex items-center justify-center shrink-0"
+              title={sidebarCollapsed ? 'توسيع القائمة الجانبية' : 'طي القائمة الجانبية'}
+              aria-label={sidebarCollapsed ? 'توسيع القائمة الجانبية' : 'طي القائمة الجانبية'}
             >
-              <Menu className="w-3.5 h-3.5 amh-gold-ink shrink-0" />
-              <span>القائمة</span>
+              {sidebarCollapsed ? (
+                <PanelRightOpen className="w-4 h-4 amh-gold-ink" />
+              ) : (
+                <PanelRightClose className="w-4 h-4 amh-gold-ink" />
+              )}
             </button>
 
             <button
               type="button"
               onClick={() => setActiveNav('dashboard')}
-              className="h-9 inline-flex items-center gap-2 px-2.5 rounded-lg amh-header-btn border shrink-0"
+              className="h-8 inline-flex items-center gap-2 px-2 rounded-lg amh-header-btn border shrink-0"
               title="AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها"
             >
               <span className="px-1.5 py-0.5 rounded btn-gold font-mono font-extrabold text-[10px] leading-none">
                 AMH
               </span>
-              <span className="font-display text-xs font-extrabold amh-gold-ink whitespace-nowrap hidden 2xl:inline">
+              <span className="font-display text-xs font-extrabold amh-gold-ink whitespace-nowrap hidden xl:inline">
                 عبدالرحمن ظافر للهواتف
               </span>
               <span
                 className="amh-version-badge px-1.5 py-0.5 rounded font-mono text-[10px] font-bold leading-none shrink-0"
                 dir="ltr"
-                title="إصدار النظام الحالي — يرتفع تلقائياً مع كل تحديث"
+                title="إصدار النظام الحالي"
               >
                 v{displayAppVersion}
               </span>
             </button>
 
-            <div className="w-px h-5 amh-header-divider mx-0.5 shrink-0" />
+            <div className="w-px h-4 amh-header-divider mx-0.5 shrink-0" />
 
-            <nav className="amh-nav-track min-w-0" aria-label="التنقل الرئيسي">
-              {visibleNavItems.map((item) => {
-                const isActive = activeNav === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-current={isActive ? 'page' : undefined}
-                    onClick={() => setActiveNav(item.id)}
-                    className={`h-8 px-3 text-xs font-bold rounded-[9px] whitespace-nowrap shrink-0 border ${
-                      isActive ? 'amh-nav-tab-active' : 'amh-nav-tab'
-                    }`}
-                  >
-                    {shortNavLabel[item.id] || item.label}
-                  </button>
-                );
-              })}
-            </nav>
+            <div className="hidden xl:inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-[#D4AF37]/10 border border-[#D4AF37]/30 text-xs font-extrabold amh-gold-ink whitespace-nowrap shrink-0">
+              <span>{activeNavLabel}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="flex-1 max-w-xs h-8 px-2.5 rounded-lg amh-header-btn border flex items-center justify-between gap-2 text-xs hover:border-[#D4AF37]/60 min-w-0"
+              title="لوحة الأوامر والبحث السريع (Ctrl+K)"
+            >
+              <span className="flex items-center gap-2 min-w-0 text-slate-400 truncate">
+                <Search className="w-3.5 h-3.5 amh-gold-ink shrink-0" />
+                <span className="truncate font-semibold">بحث سريع في النظام أو الحسابات...</span>
+              </span>
+              <kbd
+                className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-white/[0.08] border border-white/[0.1] amh-gold-ink shrink-0"
+                dir="ltr"
+              >
+                Ctrl+K
+              </kbd>
+            </button>
           </div>
 
           {/* Left: Precision-Grouped Desktop Controls */}
@@ -2491,6 +2638,8 @@ function AmhShell({
               onPushLocalDataNow={data.pushLocalDataToCloudNow}
               onWipePhoneAndPullFromPc={data.wipePhoneAndPullFromComputerOnly}
               onUploadBackupToGoogle={dailyBackup.uploadBackupToGoogleAccountNow}
+              backupUploadProgress={dailyBackup.backupUploadProgress}
+              onDismissBackupProgress={dailyBackup.dismissBackupUploadProgress}
               latestPhoneCloudBackup={
                 dailyBackup.cloudBackups.find((m) => m.platform === 'apk') || null
               }
@@ -2512,7 +2661,7 @@ function AmhShell({
                 type="button"
                 disabled={reconnectingWa}
                 onClick={() => void handleQuickReconnectWhatsApp()}
-                className="h-9 px-2.5 text-xs font-bold border rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 amh-wa-warn-btn disabled:opacity-60"
+                className="h-8 px-2.5 text-xs font-bold border rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 amh-wa-warn-btn disabled:opacity-60"
                 title="إعادة ربط واتساب بالخلفية"
               >
                 {reconnectingWa ? (
@@ -2528,35 +2677,26 @@ function AmhShell({
 
             <button
               type="button"
-              onClick={cycleUiScaleMode}
-              className="h-9 px-2 text-[11px] font-mono-num font-bold border rounded-lg inline-flex items-center justify-center whitespace-nowrap shrink-0 amh-header-btn"
-              title="تغيير حجم الواجهة"
-            >
-              {uiScaleMode === 'compact' ? '90%' : uiScaleMode === 'normal' ? '100%' : '110%'}
-            </button>
-
-            <button
-              type="button"
               onClick={toggleThemeMode}
-              className="h-9 w-9 border rounded-lg inline-flex items-center justify-center shrink-0 amh-header-btn"
+              className="h-8 w-8 border rounded-lg inline-flex items-center justify-center shrink-0 amh-header-btn"
               title={themeMode === 'dark-gold' ? 'تبديل إلى المظهر الفاتح الذهبي' : 'تبديل إلى المظهر الداكن الذهبي'}
               aria-label={themeMode === 'dark-gold' ? 'تبديل إلى المظهر الفاتح الذهبي' : 'تبديل إلى المظهر الداكن الذهبي'}
             >
               {themeMode === 'dark-gold' ? (
-                <Sun className="w-4 h-4 amh-gold-ink" />
+                <Sun className="w-3.5 h-3.5 amh-gold-ink" />
               ) : (
-                <Moon className="w-4 h-4 amh-gold-ink" />
+                <Moon className="w-3.5 h-3.5 amh-gold-ink" />
               )}
             </button>
 
             <button
               type="button"
               onClick={() => void handleDirectBixolonTestPrint()}
-              className="h-9 w-9 border rounded-lg inline-flex items-center justify-center shrink-0 amh-header-btn"
+              className="h-8 w-8 border rounded-lg inline-flex items-center justify-center shrink-0 amh-header-btn"
               title="اختبار طابعة بكسولون الحرارية"
               aria-label="اختبار طابعة بكسولون الحرارية"
             >
-              <Printer className="w-4 h-4 amh-gold-ink" />
+              <Printer className="w-3.5 h-3.5 amh-gold-ink" />
             </button>
 
             {allowedNavSet.has('reports') && (
@@ -2566,25 +2706,13 @@ function AmhShell({
                   setActiveNav('reports');
                   setQuickDailyReportNonce(Date.now());
                 }}
-                className="hidden xl:inline-flex h-9 px-2.5 text-[11px] font-bold border rounded-lg items-center gap-1 whitespace-nowrap shrink-0 amh-header-btn"
+                className="hidden xl:inline-flex h-8 px-2.5 text-[11px] font-bold border rounded-lg items-center gap-1 whitespace-nowrap shrink-0 amh-header-btn"
                 title="التقرير اليومي الشامل PDF"
               >
                 <FileText className="w-3.5 h-3.5 amh-gold-ink" />
                 <span>تقرير اليوم</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setCommandPaletteOpen(true)}
-              className="hidden lg:inline-flex h-8 px-2.5 text-[11px] font-bold border rounded-lg items-center gap-1.5 whitespace-nowrap shrink-0 amh-header-btn"
-              title="بحث وأوامر سريعة (Ctrl+K)"
-            >
-              <span className="font-mono-num text-[10px] px-1 rounded bg-white/10 text-[#F4D87B]" dir="ltr">
-                Ctrl+K
-              </span>
-              <span className="hidden 2xl:inline">بحث سريع</span>
-            </button>
 
             <button
               type="button"
@@ -2676,23 +2804,25 @@ function AmhShell({
                 <span>فاتورة F2</span>
               </button>
             )}
+
+            <DesktopWindowControls />
           </div>
         </div>
 
-        {/* Tier 2: Precision Computer-Only F1–F12 Keyboard Shortcut Bar */}
-        <div className="h-9 px-3 amh-shortcut-strip border-t flex items-center gap-1.5 overflow-x-auto no-scrollbar text-[11px]">
+        {/* Tier 2: Executive Computer-Only F1–F12 Shortcut Tabs */}
+        <div className="h-[36px] px-3 amh-shortcut-strip border-t flex items-center gap-1 overflow-x-auto no-scrollbar text-[11px]">
           {(
             [
-              { key: 'F1', label: 'الاختصارات', action: 'shortcuts_help' as const },
-              { key: 'F2', label: 'مبيعات', action: 'new_sale' as const },
-              { key: 'F3', label: 'مشتريات', action: 'new_purchase' as const },
-              { key: 'F4', label: 'مرتجع بيع', action: 'new_sale_return' as const },
-              { key: 'F5', label: 'مرتجع شراء', action: 'new_purchase_return' as const },
-              { key: 'F6', label: 'صيانة', action: 'new_repair' as const },
-              { key: 'F7', label: 'الديون', action: 'open_collections' as const },
-              { key: 'F8', label: 'كشف حساب', action: 'open_statement' as const },
-              { key: 'F9', label: 'سند قبض', action: 'new_receipt' as const },
-              { key: 'F10', label: 'سند صرف', action: 'new_payment' as const },
+              { key: 'F1', label: 'الاختصارات', action: 'shortcuts_help' as const, nav: null },
+              { key: 'F2', label: 'مبيعات', action: 'new_sale' as const, nav: 'invoices' as const },
+              { key: 'F3', label: 'مشتريات', action: 'new_purchase' as const, nav: null },
+              { key: 'F4', label: 'مرتجع بيع', action: 'new_sale_return' as const, nav: null },
+              { key: 'F5', label: 'مرتجع شراء', action: 'new_purchase_return' as const, nav: null },
+              { key: 'F6', label: 'صيانة', action: 'new_repair' as const, nav: 'maintenance' as const },
+              { key: 'F7', label: 'الديون', action: 'open_collections' as const, nav: 'collections' as const },
+              { key: 'F8', label: 'كشف حساب', action: 'open_statement' as const, nav: 'statement' as const },
+              { key: 'F9', label: 'سند قبض', action: 'new_receipt' as const, nav: 'accounting' as const },
+              { key: 'F10', label: 'سند صرف', action: 'new_payment' as const, nav: null },
               {
                 key: 'F11',
                 label:
@@ -2700,89 +2830,183 @@ function AmhShell({
                     ? 'حفظ وطباعة'
                     : 'عميل جديد',
                 action: 'new_party' as const,
+                nav: null,
               },
-              { key: 'F12', label: 'المخزون', action: 'open_inventory' as const },
+              { key: 'F12', label: 'المخزون', action: 'open_inventory' as const, nav: 'inventory' as const },
             ] as const
-          ).map((sc) => (
-            <button
-              key={sc.key}
-              type="button"
-              onClick={() => {
-                if (
-                  sc.key === 'F11' &&
-                  (activeNav === 'invoices' || activeNav === 'accounting')
-                ) {
-                  window.dispatchEvent(
-                    new KeyboardEvent('keydown', {
-                      key: 'F11',
-                      code: 'F11',
-                      bubbles: true,
-                      cancelable: true,
-                    })
-                  );
-                  return;
-                }
-                triggerCrystalAction(sc.action);
-              }}
-              className="h-6.5 px-2 rounded-md amh-header-btn border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              title={`اختصار ${sc.key}: ${sc.label}`}
-            >
-              <span className="px-1 rounded bg-[#D9B23B]/15 border border-[#D9B23B]/40 text-[#ECCB5F] font-mono-num text-[10px] font-extrabold leading-tight">
-                {sc.key}
-              </span>
-              <span className="font-semibold">{sc.label}</span>
-            </button>
-          ))}
-        </div>
-      </header>
-
-      {/* BODY: SLIM RIGHT DESKTOP ICON DOCK + FULL-WIDTH WORKSPACE */}
-      <div className="flex-1 min-h-0 flex w-full max-w-full bg-[#111214]">
-        {/* Slim Right Vertical Quick-Access Icon Dock (Desktop lg+ ONLY) */}
-        <aside className="no-print hidden lg:flex flex-col items-center gap-1.5 w-14 shrink-0 bg-[#181A1E] border-l border-[#343842] py-2.5 select-none">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeNav === item.id;
+          ).map((sc) => {
+            const isTabActive = sc.nav !== null && activeNav === sc.nav;
             return (
               <button
-                key={`dock-${item.id}`}
+                key={sc.key}
                 type="button"
-                onClick={() => setActiveNav(item.id)}
-                title={item.label}
-                className={`w-9.5 h-9.5 rounded-xl flex items-center justify-center relative border ${
-                  isActive
-                    ? 'btn-gold shadow-xs'
-                    : 'amh-header-btn'
+                aria-current={isTabActive ? 'page' : undefined}
+                onClick={() => {
+                  if (
+                    sc.key === 'F11' &&
+                    (activeNav === 'invoices' || activeNav === 'accounting')
+                  ) {
+                    window.dispatchEvent(
+                      new KeyboardEvent('keydown', {
+                        key: 'F11',
+                        code: 'F11',
+                        bubbles: true,
+                        cancelable: true,
+                      })
+                    );
+                    return;
+                  }
+                  triggerCrystalAction(sc.action);
+                }}
+                className={`h-[26px] px-2 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 amh-shortcut-tab ${
+                  isTabActive ? 'amh-shortcut-tab-active font-extrabold' : 'font-semibold'
                 }`}
+                title={`اختصار ${sc.key}: ${sc.label}`}
               >
-                {isActive && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute -right-[9px] inset-y-2 w-[3px] rounded-l-full bg-[#D9B23B]"
-                  />
-                )}
-                <Icon className="w-4 h-4" />
-                {item.id === 'inventory' && lowStockCount > 0 && (
-                  <span className="absolute -top-1 -left-1 min-w-[16px] h-[16px] px-0.5 rounded-full btn-gold text-[9px] font-mono-num font-extrabold flex items-center justify-center">
-                    {lowStockCount}
-                  </span>
-                )}
+                <span className="amh-shortcut-key px-1 py-[1px] rounded font-mono text-[9.5px] font-extrabold leading-none">
+                  {sc.key}
+                </span>
+                <span>{sc.label}</span>
               </button>
             );
           })}
-          <div className="mt-auto pt-2 border-t border-[#343842] w-8 flex flex-col items-center gap-1">
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              title="خروج من الحساب"
-              className="w-9.5 h-9.5 rounded-xl flex items-center justify-center amh-header-btn text-rose-400 hover:border-rose-500/60"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
+        </div>
+      </header>
+
+      {/* BODY: COLLAPSIBLE LUXURY RIGHT SIDEBAR + FULL-WIDTH WORKSPACE */}
+      <div className="flex-1 min-h-0 flex w-full max-w-full bg-[#0B0D11]">
+        {/* Collapsible Luxury Desktop Sidebar (الشريط الجانبي الذكي — Desktop lg+ ONLY) */}
+        <aside
+          className={`no-print hidden lg:flex flex-col shrink-0 bg-[#12161F] border-l border-white/[0.07] select-none transition-[width] duration-200 ease-out sticky top-[89px] h-[calc(100dvh-117px)] ${
+            sidebarCollapsed ? 'w-[64px]' : 'w-[228px]'
+          }`}
+        >
+          {!sidebarCollapsed && (
+            <div className="px-3 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-extrabold text-[#E5C158] tracking-wide truncate inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#D4AF37]" />
+                الأقسام والوحدات
+              </span>
+              <span className="text-[9.5px] font-mono-num font-bold text-slate-400">
+                {visibleNavItems.length}
+              </span>
+            </div>
+          )}
+
+          <nav className="flex-1 overflow-y-auto px-2 py-2 space-y-2.5 no-scrollbar" aria-label="القائمة الرئيسية">
+            {DESKTOP_SIDEBAR_GROUPS.map((group) => {
+              const groupItems = group.ids
+                .map((id) => visibleNavItems.find((n) => n.id === id))
+                .filter((x): x is (typeof visibleNavItems)[number] => Boolean(x));
+              if (groupItems.length === 0) return null;
+
+              return (
+                <div key={group.title} className="space-y-0.5">
+                  {!sidebarCollapsed ? (
+                    <div className="px-2.5 pt-1 pb-1 text-[10px] font-bold text-slate-400/75 tracking-wide">
+                      {group.title}
+                    </div>
+                  ) : (
+                    <div className="mx-3 my-1.5 h-px bg-white/[0.07]" />
+                  )}
+
+                  {groupItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = activeNav === item.id;
+                    const badgeCount =
+                      item.id === 'inventory' && lowStockCount > 0
+                        ? lowStockCount
+                        : item.id === 'maintenance' && activeRepairsCount > 0
+                        ? activeRepairsCount
+                        : item.id === 'collections' && dueDebtors.length > 0
+                        ? dueDebtors.length
+                        : null;
+
+                    return (
+                      <button
+                        key={`side-${item.id}`}
+                        type="button"
+                        aria-current={isActive ? 'page' : undefined}
+                        onClick={() => setActiveNav(item.id)}
+                        title={item.label}
+                        className={`group relative w-full h-9.5 rounded-xl flex items-center ${
+                          sidebarCollapsed ? 'justify-center px-0' : 'justify-between px-2.5'
+                        } text-xs font-bold border transition-all duration-150 ${
+                          isActive
+                            ? 'bg-[#D4AF37]/14 border-[#D4AF37]/40 text-[#E5C158] shadow-[0_0_16px_-6px_rgba(212,175,55,0.45)]'
+                            : 'border-transparent text-[#D5D9E2] hover:bg-white/[0.045] hover:border-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        {isActive && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute right-0 inset-y-1.5 w-[3px] rounded-l-full bg-[#D4AF37]"
+                          />
+                        )}
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Icon
+                            className={`w-4 h-4 shrink-0 transition-colors ${
+                              isActive
+                                ? 'text-[#E5C158]'
+                                : 'text-slate-400 group-hover:text-[#E5C158]'
+                            }`}
+                          />
+                          {!sidebarCollapsed && (
+                            <span className="truncate">{shortNavLabel[item.id] || item.label}</span>
+                          )}
+                        </span>
+                        {badgeCount !== null &&
+                          (sidebarCollapsed ? (
+                            <span className="absolute -top-1 -left-1 min-w-[16px] h-[16px] px-0.5 rounded-full btn-gold text-[9px] font-mono-num font-extrabold flex items-center justify-center">
+                              {badgeCount}
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded-md bg-[#D4AF37]/18 border border-[#D4AF37]/35 text-[#E5C158] font-mono-num text-[10px] font-extrabold leading-none shrink-0">
+                              {badgeCount}
+                            </span>
+                          ))}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="p-2 border-t border-white/[0.07] bg-[#0B0D11]/60">
+            {sidebarCollapsed ? (
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                title="تسجيل الخروج"
+                className="w-full h-9 rounded-xl flex items-center justify-center amh-header-btn text-rose-400 hover:border-rose-500/60"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            ) : (
+              <div className="px-2 py-1.5 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-extrabold text-[#F8F9FA] truncate">
+                    {currentStaff.name}
+                  </div>
+                  <div className="text-[9.5px] text-slate-400 truncate" dir="ltr">
+                    {user.email}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  title="تسجيل الخروج"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-white/[0.06] shrink-0"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </aside>
 
-        {/* Sleek Vertical Side Scroll Progress Bar (بروقرس بار جانبي) */}
+        {/* Sleek Auto-Hiding Vertical Side Scroll Progress Bar (بروقرس بار عمودي مخفي وأنيق) */}
         <SideScrollProgressBar />
 
         {/* Main Workspace Viewport (Extra safe-area bottom padding on mobile for Persistent Bottom Tab Bar) */}
@@ -2819,11 +3043,18 @@ function AmhShell({
             <div className="w-full">
               <Suspense
                 fallback={
-                  <div className="min-h-[45dvh] flex items-center justify-center">
-                    <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl amh-card border text-xs font-bold text-[#ECCB5F]">
-                      <div className="w-4 h-4 rounded-full border-2 border-[#D9B23B] border-t-transparent animate-spin" />
-                      <span>جارٍ فتح {activeNavLabel}...</span>
+                  <div className="space-y-4 py-2" aria-label={`جارٍ فتح ${activeNavLabel}`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="h-7 w-48 rounded-xl amh-skeleton" />
+                      <div className="h-7 w-32 rounded-xl amh-skeleton" />
                     </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <div className="h-24 rounded-2xl amh-skeleton border border-white/[0.06]" />
+                      <div className="h-24 rounded-2xl amh-skeleton border border-white/[0.06]" />
+                      <div className="h-24 rounded-2xl amh-skeleton border border-white/[0.06]" />
+                      <div className="h-24 rounded-2xl amh-skeleton border border-white/[0.06]" />
+                    </div>
+                    <div className="h-64 rounded-2xl amh-skeleton border border-white/[0.06]" />
                   </div>
                 }
               >
@@ -3117,6 +3348,11 @@ function AmhShell({
                       accounts={data.accounts}
                       invoices={data.invoices}
                       vouchers={data.vouchers}
+                      repairs={data.repairs}
+                      installments={data.installments}
+                      imeis={data.imeis}
+                      products={data.products}
+                      dailyBackup={dailyBackup}
                       settings={data.settings}
                       scheduler={autoTextScheduler}
                       syncState={data.syncState}
@@ -3511,60 +3747,33 @@ function AmhShell({
         </div>
       </nav>
 
-      {/* Desktop-Only Bottom Status Bar (شريط الحالة السفلي للكمبيوتر فقط) */}
-      <footer className="no-print hidden lg:flex erp-status-bar px-3 py-1.5 text-[11px] font-semibold flex-wrap items-center justify-between gap-x-4 gap-y-0.5 select-none">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5">
-          <span>
-            السنة المالية: <strong className="font-mono-num">{new Date().getFullYear()}</strong>
-          </span>
-          <span>
-            الفرع: <strong>{data.settings.companyName || 'AMH للمحاسبة'}</strong>
-          </span>
-          <span>
-            المستخدم: <strong>{currentStaff.name}</strong>
-          </span>
-        </div>
-        <div className="flex items-center gap-3 font-mono-num text-[10px]">
-          {pinnedDateState.enabled ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-amber-500 text-slate-950 font-extrabold rounded">
-              <button
-                type="button"
-                onClick={() => setActiveNav('settings')}
-                className="hover:underline"
-                title="تغيير التاريخ المثبّت من الضبط"
-              >
-                📌 تاريخ العمليات مثبّت: {pinnedDateState.date || todayISO()}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  savePinnedTransactionDateState({ enabled: false, date: realTodayISO() });
-                  void data.saveSettings({
-                    pinnedDateEnabled: false,
-                    pinnedDate: realTodayISO(),
-                  });
-                }}
-                className="px-1 bg-slate-900 text-amber-300 rounded hover:bg-slate-800 text-[9px]"
-                title="إلغاء تثبيت التاريخ والعودة للتاريخ التلقائي"
-              >
-                إلغاء
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setActiveNav('settings')}
-              className="hover:underline"
-              title="اضغط لتثبيت تاريخ العمليات من الضبط"
-            >
-              {todayISO()}
-            </button>
-          )}
-          <span className="hidden sm:inline opacity-80" dir="ltr">
-            {data.settings.baseCurrency}
-          </span>
-        </div>
-      </footer>
+      {/* Desktop-Only 28px Obsidian-Gold Bottom Status Bar */}
+      <DesktopStatusBar
+        isHydrated={data.hydrated}
+        isLoading={data.loading}
+        syncState={data.syncState}
+        auditIssuesCount={selfAuditReport.criticalCount + selfAuditReport.warningCount}
+        auditCriticalCount={selfAuditReport.criticalCount}
+        driveConnected={dailyBackup.driveConnected}
+        driveMeta={dailyBackup.driveMeta}
+        settings={data.settings}
+        pinnedDateState={pinnedDateState}
+        todayDate={todayISO()}
+        appVersion={displayAppVersion}
+        companyName={data.settings.companyName || 'AMH للمحاسبة'}
+        operatorName={currentStaff.name}
+        onOpenAudit={() => setSelfAuditModalOpen(true)}
+        onOpenSettings={() => {
+          if (allowedNavSet.has('settings')) setActiveNav('settings');
+        }}
+        onUnpinDate={() => {
+          savePinnedTransactionDateState({ enabled: false, date: realTodayISO() });
+          void data.saveSettings({
+            pinnedDateEnabled: false,
+            pinnedDate: realTodayISO(),
+          });
+        }}
+      />
 
       {/* On-Demand Debt Reminder Queue Modal (opened explicitly from Notification Bar or Collections) */}
       {autoReminderOpen && (dueDebtors.length > 0 || allDebtors.length > 0) && (
@@ -3865,6 +4074,7 @@ function AmhShell({
         </div>
       )}
 
+      <AmhToastStack />
       <OfflineIndicator hasPendingWrites={data.syncState.hasPendingWrites} />
     </div>
   );
@@ -3920,37 +4130,39 @@ export default function App() {
     if (isNativeMobileWebView() || isSetupDesktopExeRuntime()) {
       const isDesktopSetup = !isNativeMobileWebView() && isSetupDesktopExeRuntime();
       let desktopPopup: Window | null = null;
-      if (isDesktopSetup) {
-        try {
-          desktopPopup = window.open(
-            'about:blank',
-            'amh_desktop_google_auth',
-            'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
-          );
-        } catch {
-          desktopPopup = null;
-        }
-      }
       try {
         reconnectPollCleanupRef.current?.();
         const session = isDesktopSetup
           ? await startDesktopAuthBridgeSession(true)
           : await startMobileAuthBridgeSession(true);
         dispatchSystemBarNotification(
-          isDesktopSetup ? 'ربط السحابة عبر نافذة Google' : 'ربط السحابة عبر متصفح Chrome',
+          isDesktopSetup ? 'ربط السحابة عبر المتصفح' : 'ربط السحابة عبر متصفح Chrome',
           isDesktopSetup
-            ? 'أكمل اختيار حساب Google في النافذة المفتوحة لتفعيل المزامنة السحابية تلقائياً.'
+            ? 'أكمل اختيار حساب Google في المتصفح المفتوح لتفعيل المزامنة السحابية تلقائياً.'
             : 'أكمل تسجيل الدخول في Chrome ثم ارجع للتطبيق لتفعيل المزامنة السحابية تلقائياً.',
           { kind: 'info', tag: 'amh-cloud-reconnect' }
         );
         if (isDesktopSetup) {
-          if (desktopPopup && !desktopPopup.closed) {
-            desktopPopup.location.href = session.chromeFallbackUrl;
-            desktopPopup.focus();
-          } else {
-            suppressBeforeUnloadTemporarily(6000);
-            window.location.href = session.chromeFallbackUrl;
-            return;
+          const openedExternally = await launchExternalDesktopBrowserAuth(
+            session.chromeFallbackUrl
+          );
+          if (!openedExternally) {
+            try {
+              desktopPopup = window.open(
+                session.chromeFallbackUrl,
+                'amh_desktop_google_auth',
+                'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+              );
+            } catch {
+              desktopPopup = null;
+            }
+            if (desktopPopup && !desktopPopup.closed) {
+              desktopPopup.focus();
+            } else {
+              suppressBeforeUnloadTemporarily(6000);
+              window.location.href = session.chromeFallbackUrl;
+              return;
+            }
           }
         } else {
           launchExternalChromeAuth(session);
@@ -3966,7 +4178,11 @@ export default function App() {
           window.removeEventListener('message', onBridgeMessage);
           document.removeEventListener('visibilitychange', onResume);
         };
-        const applyTokens = async (tokens: { idToken?: string; accessToken?: string }) => {
+        const applyTokens = async (tokens: {
+          idToken?: string;
+          accessToken?: string;
+          expiresInSec?: number;
+        }) => {
           if (stopped || handlingTokens) return;
           if (!tokens.idToken && !tokens.accessToken) return;
           handlingTokens = true;
@@ -3974,13 +4190,17 @@ export default function App() {
           try {
             const cred = await signInWithGoogleTokens(
               tokens.idToken || null,
-              tokens.accessToken || null
+              tokens.accessToken || null,
+              tokens.expiresInSec || 3600
             );
             saveCachedUserSession(cred.user);
             setUser(cred.user);
             setCloudAuthUid(cred.user.uid);
             setExplicitSignOut(false);
             setBridgeAuthError(null);
+            if (isDesktopSetup) {
+              void focusDesktopExeWindow();
+            }
             try {
               desktopPopup?.close();
             } catch {
@@ -3997,7 +4217,7 @@ export default function App() {
         };
         const onBridgeMessage = (event: MessageEvent) => {
           const data = event.data as
-            | { type?: string; idToken?: string; accessToken?: string }
+            | { type?: string; idToken?: string; accessToken?: string; expiresInSec?: number }
             | null
             | undefined;
           if (!data || data.type !== 'AMH_AUTH_BRIDGE_TOKENS') return;
@@ -4011,7 +4231,11 @@ export default function App() {
           } catch {
             return;
           }
-          void applyTokens({ idToken: data.idToken, accessToken: data.accessToken });
+          void applyTokens({
+            idToken: data.idToken,
+            accessToken: data.accessToken,
+            expiresInSec: Number(data.expiresInSec) || 3600,
+          });
         };
         const check = async () => {
           if (stopped || handlingTokens) return;
@@ -4159,10 +4383,22 @@ export default function App() {
         setCloudAuthUid(u.uid);
         setUser((prev) => (prev && prev.uid === u.uid ? prev : u));
       } else {
-        // Cloud-Only Policy: no live Firebase Cloud user -> require Google Cloud sign-in
-        clearCachedUserSession();
-        setCloudAuthUid(null);
-        setUser(null);
+        const offlineCached =
+          isDesktopLocalExe() &&
+          !explicitSignOutRef.current &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+            ? getValidCloudCachedSession()
+            : null;
+        if (offlineCached) {
+          setCloudAuthUid(offlineCached.uid);
+          setUser((prev) => (prev && prev.uid === offlineCached.uid ? prev : toSessionUser(offlineCached)));
+        } else {
+          // Cloud-Only Policy: no live Firebase Cloud user -> require Google Cloud sign-in
+          clearCachedUserSession();
+          setCloudAuthUid(null);
+          setUser(null);
+        }
       }
       setAuthReady(true);
     });
@@ -4182,10 +4418,22 @@ export default function App() {
         setExplicitSignOut(false);
         setAuthReady(true);
       } else if (authHydrated || explicitSignOutRef.current) {
+        const offlineCached =
+          isDesktopLocalExe() &&
+          !explicitSignOutRef.current &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+            ? getValidCloudCachedSession()
+            : null;
         setFirebaseAuthChecked(true);
-        clearCachedUserSession();
-        setCloudAuthUid(null);
-        setUser(null);
+        if (offlineCached) {
+          setCloudAuthUid(offlineCached.uid);
+          setUser((prev) => (prev && prev.uid === offlineCached.uid ? prev : toSessionUser(offlineCached)));
+        } else {
+          clearCachedUserSession();
+          setCloudAuthUid(null);
+          setUser(null);
+        }
         setAuthReady(true);
       }
     });
@@ -4222,7 +4470,7 @@ export default function App() {
 
   if (!authReady || bridgeAuthBusy) {
     return (
-      <div className="min-h-dvh bg-[#111214] flex items-center justify-center" dir="rtl">
+      <div className="min-h-dvh bg-[#0B0D11] flex items-center justify-center" dir="rtl">
         <div className="flex items-center gap-3 text-sm text-[#ECCB5F]">
           <div className="w-5 h-5 rounded-full border-2 border-[#D9B23B] border-t-transparent animate-spin" />
           <span>

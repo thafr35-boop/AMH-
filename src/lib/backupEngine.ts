@@ -17,13 +17,19 @@ import {
   type WorkspaceCollectionsSnapshot,
 } from './backupDeduplicator';
 import {
+  gunzipSync,
+  gzipSync,
+  strFromU8,
+  strToU8,
+} from 'fflate';
+import {
   commitOfflineSafe,
   db,
   isFirestoreQuotaPaused,
   isQuotaExceededError,
   markFirestoreQuotaPaused,
 } from './firebase';
-import { assertNotPhoneReadOnly } from './appMode';
+import { assertNotPhoneReadOnly, isPhoneReadOnlyMode } from './appMode';
 import { fetchUnifiedBackupFromRelay } from './realtimeSyncRelay';
 import { saveLocalDataMirror } from './localDataMirror';
 import { formatSyncTimestamp } from './syncEngine';
@@ -720,6 +726,14 @@ export async function uploadCloudBackupSnapshot(params: {
   deviceName?: string;
   googleEmail?: string;
   appVersion?: string;
+  onProgress?: (info: {
+    done: number;
+    total: number;
+    pct: number;
+    batchIndex: number;
+    totalBatches: number;
+    label: string;
+  }) => void;
 }): Promise<CloudBackupManifest> {
   assertNotPhoneReadOnly();
   if (isFirestoreQuotaPaused() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
@@ -823,22 +837,80 @@ export async function uploadCloudBackupSnapshot(params: {
   // Write manifest IN THE FIRST BATCH so firestore.rules existsAfter(/backups/{backupId})
   // always passes even when a workspace spans multiple batches (> 50 sections).
   const BATCH_LIMIT = 45;
+  const totalSections = Math.max(1, sectionWrites.length);
+  const totalBatches = Math.max(1, Math.ceil(sectionWrites.length / BATCH_LIMIT));
+
+  const commitWithTimeout = async (commitPromise: Promise<void>, batchNo: number) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        commitPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`FIRESTORE_BATCH_TIMEOUT_${batchNo}`)),
+            20_000
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
   try {
     if (sectionWrites.length === 0) {
+      params.onProgress?.({
+        done: 0,
+        total: 1,
+        pct: 10,
+        batchIndex: 1,
+        totalBatches: 1,
+        label: 'جارٍ رفع ترويسة النسخة إلى حساب جوجل (Firestore)...',
+      });
       const batch = writeBatch(db);
       batch.set(doc(db, 'backups', backupId), manifestData);
-      await batch.commit();
+      await commitWithTimeout(batch.commit(), 1);
+      params.onProgress?.({
+        done: 1,
+        total: 1,
+        pct: 100,
+        batchIndex: 1,
+        totalBatches: 1,
+        label: 'تم رفع النسخة إلى حساب جوجل (Firestore) ✓',
+      });
     } else {
+      let committedCount = 0;
       for (let i = 0; i < sectionWrites.length; i += BATCH_LIMIT) {
+        const batchIndex = Math.floor(i / BATCH_LIMIT) + 1;
+        const slice = sectionWrites.slice(i, i + BATCH_LIMIT);
+        params.onProgress?.({
+          done: committedCount,
+          total: totalSections,
+          pct: Math.round((committedCount / totalSections) * 100),
+          batchIndex,
+          totalBatches,
+          label: `جارٍ رفع الدفعة ${batchIndex} من ${totalBatches} (${committedCount}/${totalSections} قسم)...`,
+        });
         const batch = writeBatch(db);
         if (i === 0) {
           batch.set(doc(db, 'backups', backupId), manifestData);
         }
-        const slice = sectionWrites.slice(i, i + BATCH_LIMIT);
         for (const sw of slice) {
           batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
         }
-        await batch.commit();
+        await commitWithTimeout(batch.commit(), batchIndex);
+        committedCount += slice.length;
+        params.onProgress?.({
+          done: committedCount,
+          total: totalSections,
+          pct: Math.round((committedCount / totalSections) * 100),
+          batchIndex,
+          totalBatches,
+          label:
+            batchIndex < totalBatches
+              ? `تم رفع الدفعة ${batchIndex} من ${totalBatches} (${committedCount}/${totalSections} قسم)`
+              : `تم رفع جميع الأقسام (${committedCount}/${totalSections} قسم) إلى حساب جوجل ✓`,
+        });
       }
     }
   } catch (err) {
@@ -1020,8 +1092,17 @@ export async function downloadBackupAsGzipJsonFile(
       const method = triggerSafeBrowserDownload(filename, gzBlob, 'application/gzip');
       return { method, rawBytes, compressedBytes: gzBlob.size };
     } catch {
-      // Fall back to standard JSON file
+      // Fall back to fflate / JSON
     }
+  }
+  try {
+    const gzBytes = gzipSync(strToU8(json), { level: 6 });
+    const gzBlob = new Blob([gzBytes], { type: 'application/gzip' });
+    const filename = `AMH-Backup-${safeDate}${suffix}.amh-backup.json.gz`;
+    const method = triggerSafeBrowserDownload(filename, gzBlob, 'application/gzip');
+    return { method, rawBytes, compressedBytes: gzBlob.size };
+  } catch {
+    // Fall back to standard JSON file
   }
   const fallbackName = `AMH-Backup-${safeDate}${suffix}.amh-backup.json`;
   const method = triggerSafeBrowserDownload(fallbackName, json, 'application/json');
@@ -1411,23 +1492,48 @@ export async function downloadBackupAsExcelFile(
 
 export async function parseImportedBackupFile(file: File): Promise<FullBackupPayload> {
   let text = '';
+  const buf = await file.arrayBuffer();
+  const rawBytes = new Uint8Array(buf);
+  const hasGzipMagic = rawBytes.byteLength >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b;
   const isGzip =
+    hasGzipMagic ||
     /\.gz$/i.test(file.name || '') ||
     (file.type || '').toLowerCase().includes('gzip');
   if (isGzip) {
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('المتصفح الحالي لا يدعم فك ضغط ملفات .gz — استخدم متصفح Chrome/Edge حديث.');
+    let decompressed = false;
+    if (typeof DecompressionStream !== 'undefined') {
+      try {
+        const ds = new DecompressionStream('gzip');
+        const writer = ds.writable.getWriter();
+        await writer.write(rawBytes);
+        await writer.close();
+        text = await new Response(ds.readable).text();
+        decompressed = true;
+      } catch {
+        // Fallback to fflate below (handles Android System WebView quirks)
+      }
     }
-    try {
-      const decompressedStream = file
-        .stream()
-        .pipeThrough(new DecompressionStream('gzip'));
-      text = await new Response(decompressedStream).text();
-    } catch {
+    if (!decompressed) {
+      try {
+        text = strFromU8(gunzipSync(rawBytes));
+        decompressed = true;
+      } catch {
+        if (!hasGzipMagic) {
+          // Some Bluetooth/WhatsApp apps rename plain JSON with .gz or mime gzip
+          text = new TextDecoder('utf-8').decode(rawBytes);
+          decompressed = true;
+        }
+      }
+    }
+    if (!decompressed) {
       throw new Error('ملف النسخة المضغوطة (.json.gz) تالف أو غير صالح.');
     }
   } else {
-    text = await file.text();
+    text = new TextDecoder('utf-8').decode(rawBytes);
+  }
+  // Strip UTF-8 BOM if present
+  if (text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
   }
   let parsed: unknown;
   try {
@@ -1557,8 +1663,12 @@ export async function restoreFullWorkspaceFromBackup(params: {
   mode?: BackupRestoreMode;
   currentData?: WorkspaceCollectionsSnapshot;
   deviceId?: string;
+  allowMobileRestore?: boolean;
 }): Promise<RestoreWorkspaceStats> {
-  assertNotPhoneReadOnly();
+  const mobileReadOnly = isPhoneReadOnlyMode();
+  if (mobileReadOnly && !params.allowMobileRestore) {
+    assertNotPhoneReadOnly();
+  }
   const { ownerId, payload, existingIds, mode = 'smart_merge', currentData, deviceId = '' } = params;
   const restoreEpochMs = Date.now();
   const restoreEpochStr = String(restoreEpochMs);
@@ -1581,12 +1691,92 @@ export async function restoreFullWorkspaceFromBackup(params: {
     settings: null,
   };
 
-  const { merged, obsoleteIds, stats } = deduplicateAndMergeWorkspaceBackup({
-    ownerId,
-    current: currentSnapshot,
-    incoming: payload,
-    mode,
-  });
+  const isVerbatim = mode === 'replace_verbatim';
+  const ensureUniqueVerbatimIds = <T extends { id?: string }>(
+    list: T[] | undefined,
+    prefix: string
+  ): T[] => {
+    const seen = new Set<string>();
+    return (list || []).map((item) => {
+      const baseId = safeDocId(item?.id, prefix);
+      let finalId = baseId;
+      if (seen.has(finalId)) {
+        let idx = 2;
+        while (seen.has(`${baseId}__dup${idx}`)) idx += 1;
+        finalId = `${baseId}__dup${idx}`;
+      }
+      seen.add(finalId);
+      return { ...item, id: finalId, ownerId };
+    });
+  };
+
+  let merged: WorkspaceCollectionsSnapshot;
+  let obsoleteIds: Record<BackupCollectionKey, string[]>;
+  let stats: RestoreWorkspaceStats;
+
+  if (isVerbatim) {
+    const accounts = ensureUniqueVerbatimIds(payload.accounts, 'acc');
+    const parties = ensureUniqueVerbatimIds(payload.parties, 'pty');
+    const products = ensureUniqueVerbatimIds(payload.products, 'prd');
+    const imeis = ensureUniqueVerbatimIds(payload.imeis, 'imei');
+    const invoices = ensureUniqueVerbatimIds(payload.invoices, 'inv');
+    const repairs = ensureUniqueVerbatimIds(payload.repairs, 'rep');
+    const installments = ensureUniqueVerbatimIds(payload.installments, 'ins');
+    const vouchers = ensureUniqueVerbatimIds(payload.vouchers, 'vch');
+    const settings: WorkspaceSettings | null = payload.settings
+      ? ({ ...DEFAULT_SETTINGS, ...payload.settings, ownerId } as WorkspaceSettings)
+      : currentSnapshot.settings;
+    const totalFinalRecords =
+      accounts.length +
+      parties.length +
+      products.length +
+      imeis.length +
+      invoices.length +
+      repairs.length +
+      installments.length +
+      vouchers.length;
+
+    merged = {
+      accounts,
+      parties,
+      products,
+      imeis,
+      invoices,
+      repairs,
+      installments,
+      vouchers,
+      settings,
+    };
+    obsoleteIds = {
+      accounts: [],
+      parties: [],
+      products: [],
+      imeis: [],
+      invoices: [],
+      repairs: [],
+      installments: [],
+      vouchers: [],
+    };
+    stats = {
+      mode: 'replace_verbatim',
+      addedRecords: totalFinalRecords,
+      updatedRecords: 0,
+      skippedDuplicates: 0,
+      renumberedConflicts: 0,
+      removedDuplicatesCount: 0,
+      totalFinalRecords,
+    };
+  } else {
+    const dedupResult = deduplicateAndMergeWorkspaceBackup({
+      ownerId,
+      current: currentSnapshot,
+      incoming: payload,
+      mode,
+    });
+    merged = dedupResult.merged;
+    obsoleteIds = dedupResult.obsoleteIds;
+    stats = dedupResult.stats;
+  }
 
   if (merged.settings) {
     merged.settings = {
@@ -1623,18 +1813,26 @@ export async function restoreFullWorkspaceFromBackup(params: {
       repairs: toCollectionEntries(merged.repairs, 'rep'),
       installments: toCollectionEntries(merged.installments, 'ins'),
       vouchers: toCollectionEntries(merged.vouchers, 'vch'),
-      ...(Array.isArray(payload.shiftCloses) && payload.shiftCloses.length > 0
+      ...(isVerbatim
+        ? Array.isArray(payload.shiftCloses)
+        : Array.isArray(payload.shiftCloses) && payload.shiftCloses.length > 0)
         ? { shiftCloses: toCollectionEntries(payload.shiftCloses, 'shf') }
-        : {}),
-      ...(Array.isArray(payload.quotations) && payload.quotations.length > 0
+        : {},
+      ...(isVerbatim
+        ? Array.isArray(payload.quotations)
+        : Array.isArray(payload.quotations) && payload.quotations.length > 0)
         ? { quotations: toCollectionEntries(payload.quotations, 'quo') }
-        : {}),
-      ...(Array.isArray(payload.auditLogs) && payload.auditLogs.length > 0
+        : {},
+      ...(isVerbatim
+        ? Array.isArray(payload.auditLogs)
+        : Array.isArray(payload.auditLogs) && payload.auditLogs.length > 0)
         ? { auditLogs: toCollectionEntries(payload.auditLogs, 'aud') }
-        : {}),
-      ...(Array.isArray(payload.trashItems) && payload.trashItems.length > 0
+        : {},
+      ...(isVerbatim
+        ? Array.isArray(payload.trashItems)
+        : Array.isArray(payload.trashItems) && payload.trashItems.length > 0)
         ? { trashItems: toCollectionEntries(payload.trashItems, 'trs') }
-        : {}),
+        : {},
     },
     settings: merged.settings
       ? ({ ...DEFAULT_SETTINGS, ...merged.settings, ownerId } as unknown as Record<string, unknown>)
@@ -1668,34 +1866,36 @@ export async function restoreFullWorkspaceFromBackup(params: {
     }
   }
 
-  // Step 2: Delete obsolete / superseded / duplicate document IDs from Firestore
-  const finalIdsByCol: Record<BackupCollectionKey, Set<string>> = {
-    accounts: new Set(merged.accounts.map((x) => safeDocId(x.id, 'acc'))),
-    parties: new Set(merged.parties.map((x) => safeDocId(x.id, 'pty'))),
-    products: new Set(merged.products.map((x) => safeDocId(x.id, 'prd'))),
-    imeis: new Set(merged.imeis.map((x) => safeDocId(x.id, 'imei'))),
-    invoices: new Set(merged.invoices.map((x) => safeDocId(x.id, 'inv'))),
-    repairs: new Set(merged.repairs.map((x) => safeDocId(x.id, 'rep'))),
-    installments: new Set(merged.installments.map((x) => safeDocId(x.id, 'ins'))),
-    vouchers: new Set(merged.vouchers.map((x) => safeDocId(x.id, 'vch'))),
-  };
+  // Step 2 & 3: Sync deletes/writes to Firestore ONLY when restoring from PC/Master (never from Mobile read-only mode)
+  let cloudDeletesOk = true;
+  if (!mobileReadOnly) {
+    const finalIdsByCol: Record<BackupCollectionKey, Set<string>> = {
+      accounts: new Set(merged.accounts.map((x) => safeDocId(x.id, 'acc'))),
+      parties: new Set(merged.parties.map((x) => safeDocId(x.id, 'pty'))),
+      products: new Set(merged.products.map((x) => safeDocId(x.id, 'prd'))),
+      imeis: new Set(merged.imeis.map((x) => safeDocId(x.id, 'imei'))),
+      invoices: new Set(merged.invoices.map((x) => safeDocId(x.id, 'inv'))),
+      repairs: new Set(merged.repairs.map((x) => safeDocId(x.id, 'rep'))),
+      installments: new Set(merged.installments.map((x) => safeDocId(x.id, 'ins'))),
+      vouchers: new Set(merged.vouchers.map((x) => safeDocId(x.id, 'vch'))),
+    };
 
-  const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-  for (const colKey of BACKUP_COLLECTION_KEYS) {
-    const deleteIdSet = new Set<string>(obsoleteIds[colKey] || []);
-    for (const id of existingIds[colKey] || []) {
-      if (id && !finalIdsByCol[colKey].has(id)) {
-        deleteIdSet.add(id);
+    const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    for (const colKey of BACKUP_COLLECTION_KEYS) {
+      const deleteIdSet = new Set<string>(obsoleteIds[colKey] || []);
+      for (const id of existingIds[colKey] || []) {
+        if (id && !finalIdsByCol[colKey].has(id)) {
+          deleteIdSet.add(id);
+        }
+      }
+      for (const id of deleteIdSet) {
+        if (!id) continue;
+        deleteOps.push((batch) => batch.delete(doc(db, colKey, id)));
       }
     }
-    for (const id of deleteIdSet) {
-      if (!id) continue;
-      deleteOps.push((batch) => batch.delete(doc(db, colKey, id)));
+    if (deleteOps.length > 0) {
+      cloudDeletesOk = await commitBatchedOps(deleteOps);
     }
-  }
-  let cloudDeletesOk = true;
-  if (deleteOps.length > 0) {
-    cloudDeletesOk = await commitBatchedOps(deleteOps);
   }
 
   // Step 3: Write all clean deduplicated documents strictly sanitized to match firestore.rules
@@ -2180,15 +2380,22 @@ export async function restoreFullWorkspaceFromBackup(params: {
   }
 
   let cloudWritesOk = true;
-  if (writeOps.length > 0) {
+  if (!mobileReadOnly && writeOps.length > 0) {
     cloudWritesOk = await commitBatchedOps(writeOps);
   }
 
-  if (cloudDeletesOk && cloudWritesOk) {
+  if ((mobileReadOnly || (cloudDeletesOk && cloudWritesOk)) && (mobileReadOnly || cloudWritesOk)) {
     clearPendingCloudOps(ownerId, [
       ...primaryApplied.deletedPaths,
       ...primaryApplied.upsertedPaths,
     ]);
+    if (mobileReadOnly && (mode === 'replace' || mode === 'replace_verbatim') && typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(`amh_mobile_voucher_outbox_v1_${ownerId}`);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
 
   const balanceChecksumBefore =
@@ -2206,7 +2413,9 @@ export async function restoreFullWorkspaceFromBackup(params: {
     balanceChecksumAfter = '';
   }
   const balanceChecksumMatched =
-    mode === 'replace' && balanceChecksumBefore && balanceChecksumAfter
+    (mode === 'replace' || mode === 'replace_verbatim') &&
+    balanceChecksumBefore &&
+    balanceChecksumAfter
       ? balanceChecksumBefore === balanceChecksumAfter
       : Boolean(balanceChecksumAfter);
 

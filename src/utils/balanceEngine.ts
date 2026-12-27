@@ -589,12 +589,14 @@ export function computeReconciliationPlan(
   const partyUpdates: ReconciliationPlan['partyUpdates'] = [];
   for (const party of activeParties) {
     if (!party?.id) continue;
+    const hasExplicitOpening = Boolean(
+      party.openingBalances && typeof party.openingBalances === 'object'
+    );
+    // Preserve legacy parties without explicit openingBalances (consistent with selfReconciliationAuditor autoFixable=false)
+    if (!hasExplicitOpening || !party.openingBalances) continue;
     const stmt = partyStmtMap.get(party.id);
     if (!stmt) continue;
-    const ob =
-      party.openingBalances && typeof party.openingBalances === 'object'
-        ? party.openingBalances
-        : { YER: 0, SAR: 0, USD: 0 };
+    const ob = party.openingBalances;
     const openBaseCents =
       toCents(baseCur === 'YER' ? Number(ob.YER) || 0 : convertToBase(Number(ob.YER) || 0, Number(rates.YER) || 1)) +
       toCents(baseCur === 'SAR' ? Number(ob.SAR) || 0 : convertToBase(Number(ob.SAR) || 0, Number(rates.SAR) || 1)) +

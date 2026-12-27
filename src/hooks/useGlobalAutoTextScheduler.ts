@@ -37,6 +37,10 @@ import {
   stripWhatsAppFormattingForSms,
 } from '../lib/autoTextEngine';
 import {
+  evaluateDueCustomerReminders,
+  isAutoSendDayAllowed,
+} from '../lib/customerReminders';
+import {
   canRunBackgroundAutoSendOnThisDevice,
   isPhoneDevice,
   subscribePhoneOnlyAutoSendSetting,
@@ -92,6 +96,10 @@ export interface CustomerAutoScheduleConfig {
   sendTime: string;
   channel: 'whatsapp' | 'whatsapp_business';
   delaySec: number;
+  includeAmount?: boolean;
+  repeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+  repeatWeekDays?: number[];
+  repeatEveryDays?: number;
   dispatchedTodayMap: Record<string, string>;
 }
 
@@ -191,6 +199,10 @@ function loadCustomerAutoSchedule(): CustomerAutoScheduleConfig {
       sendTime: '19:00',
       channel: 'whatsapp',
       delaySec: 6,
+      includeAmount: true,
+      repeatMode: 'daily',
+      repeatWeekDays: [6, 0, 1, 2, 3, 4],
+      repeatEveryDays: 1,
       dispatchedTodayMap: {},
     };
   }
@@ -206,6 +218,15 @@ function loadCustomerAutoSchedule(): CustomerAutoScheduleConfig {
             : '19:00',
         channel: parsed.channel === 'whatsapp_business' ? 'whatsapp_business' : 'whatsapp',
         delaySec: Math.max(3, Number(parsed.delaySec) || 6),
+        includeAmount: typeof parsed.includeAmount === 'boolean' ? parsed.includeAmount : true,
+        repeatMode:
+          parsed.repeatMode === 'weekly_days' || parsed.repeatMode === 'every_x_days'
+            ? parsed.repeatMode
+            : 'daily',
+        repeatWeekDays: Array.isArray(parsed.repeatWeekDays)
+          ? parsed.repeatWeekDays
+          : [6, 0, 1, 2, 3, 4],
+        repeatEveryDays: Math.max(1, Math.min(90, Math.round(Number(parsed.repeatEveryDays) || 1))),
         dispatchedTodayMap:
           parsed.dispatchedTodayMap && typeof parsed.dispatchedTodayMap === 'object'
             ? parsed.dispatchedTodayMap
@@ -220,6 +241,10 @@ function loadCustomerAutoSchedule(): CustomerAutoScheduleConfig {
     sendTime: '19:00',
     channel: 'whatsapp',
     delaySec: 6,
+    includeAmount: true,
+    repeatMode: 'daily',
+    repeatWeekDays: [6, 0, 1, 2, 3, 4],
+    repeatEveryDays: 1,
     dispatchedTodayMap: {},
   };
 }
@@ -497,11 +522,27 @@ export function useGlobalAutoTextScheduler({
   useEffect(() => {
     if (!cloudAutoSchedule) return;
     setCustomerAutoSchedule((prev) => {
+      const nextInclude =
+        typeof cloudAutoSchedule.whatsappIncludeAmount === 'boolean'
+          ? cloudAutoSchedule.whatsappIncludeAmount
+          : prev.includeAmount !== false;
+      const nextRepeatMode = cloudAutoSchedule.whatsappRepeatMode || prev.repeatMode || 'daily';
+      const nextWeekDays = Array.isArray(cloudAutoSchedule.whatsappRepeatWeekDays)
+        ? cloudAutoSchedule.whatsappRepeatWeekDays
+        : prev.repeatWeekDays || [6, 0, 1, 2, 3, 4];
+      const nextEveryDays = Math.max(
+        1,
+        Math.round(Number(cloudAutoSchedule.whatsappRepeatEveryDays) || prev.repeatEveryDays || 1)
+      );
       if (
         prev.enabled === cloudAutoSchedule.whatsappEnabled &&
         prev.sendTime === cloudAutoSchedule.whatsappSendTime &&
         prev.channel === cloudAutoSchedule.whatsappChannel &&
-        prev.delaySec === cloudAutoSchedule.whatsappDelaySec
+        prev.delaySec === cloudAutoSchedule.whatsappDelaySec &&
+        (prev.includeAmount !== false) === nextInclude &&
+        (prev.repeatMode || 'daily') === nextRepeatMode &&
+        JSON.stringify(prev.repeatWeekDays || [6, 0, 1, 2, 3, 4]) === JSON.stringify(nextWeekDays) &&
+        (prev.repeatEveryDays || 1) === nextEveryDays
       ) {
         return prev;
       }
@@ -511,6 +552,10 @@ export function useGlobalAutoTextScheduler({
         sendTime: cloudAutoSchedule.whatsappSendTime,
         channel: cloudAutoSchedule.whatsappChannel,
         delaySec: cloudAutoSchedule.whatsappDelaySec,
+        includeAmount: nextInclude,
+        repeatMode: nextRepeatMode,
+        repeatWeekDays: nextWeekDays,
+        repeatEveryDays: nextEveryDays,
       };
       customerAutoScheduleRef.current = next;
       return next;
@@ -569,6 +614,10 @@ export function useGlobalAutoTextScheduler({
     cloudAutoSchedule?.whatsappSendTime,
     cloudAutoSchedule?.whatsappChannel,
     cloudAutoSchedule?.whatsappDelaySec,
+    cloudAutoSchedule?.whatsappIncludeAmount,
+    cloudAutoSchedule?.whatsappRepeatMode,
+    cloudAutoSchedule?.whatsappRepeatWeekDays,
+    cloudAutoSchedule?.whatsappRepeatEveryDays,
     cloudAutoSchedule?.smsEnabled,
     cloudAutoSchedule?.smsSendTime,
     cloudAutoSchedule?.smsSimSlot,
@@ -589,8 +638,16 @@ export function useGlobalAutoTextScheduler({
       const rawNext = typeof action === 'function' ? action(prev) : action;
       const guardedNext: CustomerAutoScheduleConfig = {
         ...rawNext,
-        // Policy: Schedule send time editing ONLY via Phone
-        sendTime: isPhoneDevice() ? rawNext.sendTime : prev.sendTime,
+        sendTime: /^\d{2}:\d{2}$/.test(rawNext.sendTime || '') ? rawNext.sendTime : prev.sendTime,
+        includeAmount: typeof rawNext.includeAmount === 'boolean' ? rawNext.includeAmount : prev.includeAmount !== false,
+        repeatMode: rawNext.repeatMode || prev.repeatMode || 'daily',
+        repeatWeekDays: Array.isArray(rawNext.repeatWeekDays)
+          ? rawNext.repeatWeekDays
+          : prev.repeatWeekDays || [6, 0, 1, 2, 3, 4],
+        repeatEveryDays: Math.max(
+          1,
+          Math.min(90, Math.round(Number(rawNext.repeatEveryDays ?? prev.repeatEveryDays ?? 1)))
+        ),
       };
       customerAutoScheduleRef.current = guardedNext;
       setCustomerAutoSchedule(guardedNext);
@@ -604,7 +661,11 @@ export function useGlobalAutoTextScheduler({
         guardedNext.enabled !== prev.enabled ||
         guardedNext.sendTime !== prev.sendTime ||
         guardedNext.channel !== prev.channel ||
-        guardedNext.delaySec !== prev.delaySec;
+        guardedNext.delaySec !== prev.delaySec ||
+        guardedNext.includeAmount !== prev.includeAmount ||
+        guardedNext.repeatMode !== prev.repeatMode ||
+        JSON.stringify(guardedNext.repeatWeekDays) !== JSON.stringify(prev.repeatWeekDays) ||
+        guardedNext.repeatEveryDays !== prev.repeatEveryDays;
       if (syncableChanged) {
         bumpAutoTextSyncUpdatedAtMs();
         notifyLocalAutoTextChanged();
@@ -616,6 +677,10 @@ export function useGlobalAutoTextScheduler({
               whatsappSendTime: guardedNext.sendTime,
               whatsappChannel: guardedNext.channel,
               whatsappDelaySec: guardedNext.delaySec,
+              whatsappIncludeAmount: guardedNext.includeAmount,
+              whatsappRepeatMode: guardedNext.repeatMode,
+              whatsappRepeatWeekDays: guardedNext.repeatWeekDays,
+              whatsappRepeatEveryDays: guardedNext.repeatEveryDays,
               updatedAtMs: Date.now(),
             }),
           });
@@ -633,8 +698,7 @@ export function useGlobalAutoTextScheduler({
       const rawNext = typeof action === 'function' ? action(prev) : action;
       const guardedNext: SimSmsAutoScheduleConfig = {
         ...rawNext,
-        // Policy: Schedule send time editing ONLY via Phone
-        sendTime: isPhoneDevice() ? rawNext.sendTime : prev.sendTime,
+        sendTime: /^\d{2}:\d{2}$/.test(rawNext.sendTime || '') ? rawNext.sendTime : prev.sendTime,
         // Policy: Never allow automatic SMS broadcast to all debtors
         targetMode: 'due_scheduled',
       };
@@ -1832,6 +1896,7 @@ export function useGlobalAutoTextScheduler({
             .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
           previewText: previewMsg,
           isAutomatic: true,
+          isScheduled: true,
           dedupeKey: `due_sms_${dueSmsTask.id}_${dueSmsTask.scheduledAt}`,
         })
           .then((approved) => {
@@ -1902,6 +1967,7 @@ export function useGlobalAutoTextScheduler({
             .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
           previewText: previewMsg,
           isAutomatic: true,
+          isScheduled: true,
           dedupeKey: `due_wa_${dueWaTask.id}_${dueWaTask.scheduledAt}`,
         })
           .then((approved) => {
@@ -1947,8 +2013,16 @@ export function useGlobalAutoTextScheduler({
       return;
     }
     const nowDate = new Date(nowMs);
-    // Skip Friday (يوم الجمعة) for automatic WhatsApp reminders
-    if (isFridayLocal(nowDate)) return;
+    const activeRepeatConfig = {
+      whatsappRepeatMode: customerAutoSchedule.repeatMode || settingsRef.current.autoSchedule?.whatsappRepeatMode || 'daily',
+      whatsappRepeatWeekDays:
+        customerAutoSchedule.repeatWeekDays || settingsRef.current.autoSchedule?.whatsappRepeatWeekDays,
+      whatsappRepeatEveryDays:
+        customerAutoSchedule.repeatEveryDays || settingsRef.current.autoSchedule?.whatsappRepeatEveryDays,
+    };
+    if (!isAutoSendDayAllowed(activeRepeatConfig, nowDate)) return;
+    // Skip Friday (يوم الجمعة) when running in default daily mode
+    if (activeRepeatConfig.whatsappRepeatMode === 'daily' && isFridayLocal(nowDate)) return;
     const pad = (n: number) => String(n).padStart(2, '0');
     const currentHHMM = `${pad(nowDate.getHours())}:${pad(nowDate.getMinutes())}`;
     if (currentHHMM < customerAutoSchedule.sendTime) return;
@@ -2031,6 +2105,7 @@ export function useGlobalAutoTextScheduler({
         .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
       previewText: samplePreview,
       isAutomatic: true,
+      isScheduled: true,
       dedupeKey: `wa_auto_sched_${todayReal}_${customerAutoSchedule.sendTime}`,
     })
       .then((approved) => {
@@ -2060,6 +2135,16 @@ export function useGlobalAutoTextScheduler({
     hasAlreadySentAutoWaToday,
     getPartyCurrencySummaries,
   ]);
+
+  // Evaluate per-customer Call & WhatsApp system notifications (like WhatsApp alerts with sound/vibration)
+  useEffect(() => {
+    if (!onUpdateParty || parties.length === 0) return;
+    const updates = evaluateDueCustomerReminders(parties, nowMs, true);
+    if (updates.length === 0) return;
+    for (const upd of updates) {
+      void onUpdateParty(upd.partyId, { customReminders: upd.customReminders });
+    }
+  }, [nowMs, parties, onUpdateParty]);
 
   // =========================================================================
   // WATCHER 3: INDEPENDENT PHONE SIM SMS PER-CUSTOMER SCHEDULE (SIM SMS ONLY!)
@@ -2171,6 +2256,7 @@ export function useGlobalAutoTextScheduler({
         .map((r) => `${r.name}${r.phone ? ` (${r.phone})` : ''}`),
       previewText: sampleSmsPreview,
       isAutomatic: true,
+      isScheduled: true,
       dedupeKey: `sms_auto_sched_${todayReal}_${simSmsAutoSchedule.sendTime}`,
     })
       .then((approved) => {
@@ -2367,6 +2453,7 @@ export function useGlobalAutoTextScheduler({
           attachmentLabel: pdf.filename,
           previewText: pdf.caption,
           isAutomatic: mode === 'auto_silent',
+          isScheduled: mode === 'auto_silent',
           dedupeKey: `omar_daily_pdf_${todayReal}_${mode}`,
         });
         if (!approvedPdf) {

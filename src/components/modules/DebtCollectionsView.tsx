@@ -93,6 +93,7 @@ import {
   SUPPORTED_CURRENCIES,
 } from '../../lib/multiCurrencyStatement';
 import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
+import { pushAutoSendSettingsToRelay } from '../../lib/realtimeSyncRelay';
 import {
   Account,
   AccountType,
@@ -113,9 +114,13 @@ import {
   getCashboxAccountCode,
   getEffectiveRates,
   getEffectiveRatesForDate,
+  ImeiRecord,
+  InstallmentContract,
   Invoice,
   Party,
+  Product,
   realTodayISO,
+  RepairCard,
   resolveCurrencyCreditLimit,
   sanitizeCreditLimits,
   subscribePinnedTransactionDate,
@@ -147,12 +152,18 @@ import {
 } from './MuhasibSoftMobileView';
 import { isPhoneDevice } from '../../lib/appMode';
 import type { GlobalAutoTextSchedulerController } from '../../hooks/useGlobalAutoTextScheduler';
+import type { DailyBackupController } from '../../hooks/useDailyBackup';
 
 interface Props {
   parties: Party[];
   accounts: Account[];
   invoices?: Invoice[];
   vouchers?: Voucher[];
+  repairs?: RepairCard[];
+  installments?: InstallmentContract[];
+  imeis?: ImeiRecord[];
+  products?: Product[];
+  dailyBackup?: DailyBackupController;
   settings: WorkspaceSettings;
   isStandaloneApp?: boolean;
   onCreateParty?: (
@@ -251,6 +262,11 @@ export function DebtCollectionsView({
   accounts,
   invoices = [],
   vouchers = [],
+  repairs = [],
+  installments = [],
+  imeis = [],
+  products = [],
+  dailyBackup,
   settings,
   isStandaloneApp = false,
   onCreateParty,
@@ -2004,6 +2020,101 @@ export function DebtCollectionsView({
     }
   };
 
+  const [autoSendSyncBusy, setAutoSendSyncBusy] = useState(false);
+  const [autoSendSyncFeedback, setAutoSendSyncFeedback] = useState<string | null>(null);
+
+  const handleUpdateAutoSendConfig = (patch: {
+    enabled?: boolean;
+    sendTime?: string;
+    includeAmount?: boolean;
+    repeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+    repeatWeekDays?: number[];
+    repeatEveryDays?: number;
+  }) => {
+    resetAttemptedCache();
+    setCustomerAutoSchedule((prev) => ({
+      ...prev,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(patch.sendTime ? { sendTime: patch.sendTime } : {}),
+      ...(typeof patch.includeAmount === 'boolean' ? { includeAmount: patch.includeAmount } : {}),
+      ...(patch.repeatMode ? { repeatMode: patch.repeatMode } : {}),
+      ...(Array.isArray(patch.repeatWeekDays) ? { repeatWeekDays: patch.repeatWeekDays } : {}),
+      ...(typeof patch.repeatEveryDays === 'number' ? { repeatEveryDays: patch.repeatEveryDays } : {}),
+    }));
+  };
+
+  const handleBulkApplyAutoSendToAllCustomers = async () => {
+    const includeAmt = customerAutoSchedule.includeAmount !== false;
+    const enabled = Boolean(customerAutoSchedule.enabled);
+    const freq: DebtReminderFrequency =
+      customerAutoSchedule.repeatMode === 'weekly_days'
+        ? 'weekly'
+        : customerAutoSchedule.repeatMode === 'every_x_days'
+        ? 'every_2_days'
+        : 'daily';
+    let count = 0;
+    for (const p of parties) {
+      if (!p || p.partyType === 'supplier') continue;
+      await onUpdateParty(p.id, {
+        debtReminderIncludeAmount: includeAmt,
+        debtReminderEnabled: enabled,
+        debtReminderFrequency: enabled ? freq : 'none',
+      });
+      count += 1;
+    }
+    const msg = `تم اعتماد الإعدادات (${includeAmt ? 'مع المبلغ' : 'بدون المبلغ'}) على ${count} عميل ✓`;
+    setAutoSendSyncFeedback(msg);
+    setTimeout(() => setAutoSendSyncFeedback((prev) => (prev === msg ? null : prev)), 5000);
+  };
+
+  const handlePushAutoSendSettingsToPc = async () => {
+    setAutoSendSyncBusy(true);
+    setAutoSendSyncFeedback(null);
+    try {
+      const nowMs = Date.now();
+      const autoPayload = {
+        ...(settings.autoSchedule || {}),
+        whatsappEnabled: customerAutoSchedule.enabled,
+        whatsappSendTime: customerAutoSchedule.sendTime,
+        whatsappChannel: customerAutoSchedule.channel,
+        whatsappDelaySec: customerAutoSchedule.delaySec,
+        whatsappIncludeAmount: customerAutoSchedule.includeAmount !== false,
+        whatsappRepeatMode: customerAutoSchedule.repeatMode || 'daily',
+        whatsappRepeatWeekDays: customerAutoSchedule.repeatWeekDays || [6, 0, 1, 2, 3, 4],
+        whatsappRepeatEveryDays: customerAutoSchedule.repeatEveryDays || 1,
+        updatedAtMs: nowMs,
+      };
+      await onSaveSettings({ autoSchedule: autoPayload as WorkspaceSettings['autoSchedule'] });
+
+      const partyUpdates = parties
+        .filter((p) => p && (p.customReminders?.length || typeof p.debtReminderIncludeAmount === 'boolean' || typeof p.debtReminderEnabled === 'boolean'))
+        .map((p) => ({
+          id: p.id,
+          debtReminderEnabled: p.debtReminderEnabled,
+          debtReminderIncludeAmount: p.debtReminderIncludeAmount,
+          debtReminderFrequency: p.debtReminderFrequency,
+          nextReminderDate: p.nextReminderDate,
+          debtReminderNote: p.debtReminderNote,
+          customReminders: p.customReminders,
+          updatedAtMs: nowMs,
+        }));
+
+      const res = await pushAutoSendSettingsToRelay(settings.ownerId, {
+        autoSchedule: autoPayload,
+        partyUpdates,
+        updatedAtMs: nowMs,
+      });
+
+      const msg = res.ok
+        ? `تم الحفظ والرفع إلى الكمبيوتر بنجاح (${res.updatedPartiesCount || 0} عميل) ✓`
+        : res.error || 'تم الحفظ محلياً وسيتم الرفع عند توفر الاتصال';
+      setAutoSendSyncFeedback(msg);
+      setTimeout(() => setAutoSendSyncFeedback((prev) => (prev === msg ? null : prev)), 6000);
+    } finally {
+      setAutoSendSyncBusy(false);
+    }
+  };
+
   const renderAutoTextWorkspaceNode = () => (
     <AutoTextWorkspace
       allParties={parties}
@@ -2097,6 +2208,17 @@ export function DebtCollectionsView({
       onDeleteCustomTemplate={(tplId) =>
         setCustomTemplates((prev) => prev.filter((item) => item.id !== tplId))
       }
+      autoSendEnabled={customerAutoSchedule.enabled}
+      autoSendTime={customerAutoSchedule.sendTime}
+      autoSendIncludeAmount={customerAutoSchedule.includeAmount !== false}
+      autoSendRepeatMode={customerAutoSchedule.repeatMode || 'daily'}
+      autoSendWeekDays={customerAutoSchedule.repeatWeekDays || [6, 0, 1, 2, 3, 4]}
+      autoSendEveryDays={customerAutoSchedule.repeatEveryDays || 1}
+      onUpdateAutoSendConfig={handleUpdateAutoSendConfig}
+      onBulkApplyAutoSendToAllCustomers={handleBulkApplyAutoSendToAllCustomers}
+      onPushAutoSendSettingsToPc={handlePushAutoSendSettingsToPc}
+      autoSendSyncBusy={autoSendSyncBusy}
+      autoSendSyncFeedback={autoSendSyncFeedback}
     />
   );
 
@@ -2113,6 +2235,11 @@ export function DebtCollectionsView({
               accounts={accounts}
               invoices={invoices}
               vouchers={vouchers}
+              repairs={repairs}
+              installments={installments}
+              imeis={imeis}
+              products={products}
+              dailyBackup={dailyBackup}
               settings={settings}
               partyMultiCurrencyMap={partyMultiCurrencyMap}
               syncState={syncState}
@@ -2167,7 +2294,7 @@ export function DebtCollectionsView({
               }}
               onDirectWhatsAppReminder={handleDirectCustomerWhatsApp}
               onOpenWhatsAppChat={handleOpenCustomerWhatsAppChat}
-              buildCustomerReminderMsg={(party) =>
+              buildCustomerReminderMsg={(party, includeAmountOverride) =>
                 renderUnmixedAutoTextMessage(
                   debtTemplate,
                   {
@@ -2177,11 +2304,25 @@ export function DebtCollectionsView({
                     invoices,
                     vouchers,
                   },
-                  settings
+                  settings,
+                  typeof includeAmountOverride === 'boolean'
+                    ? { includeAmount: includeAmountOverride }
+                    : undefined
                 )
               }
               buildCustomerSmsUrl={(party, msg) => buildCleanCustomerSmsUrl(party, msg)}
               onMarkReminderDispatched={handleMarkReminderDispatched}
+              autoSendEnabled={customerAutoSchedule.enabled}
+              autoSendTime={customerAutoSchedule.sendTime}
+              autoSendIncludeAmount={customerAutoSchedule.includeAmount !== false}
+              autoSendRepeatMode={customerAutoSchedule.repeatMode || 'daily'}
+              autoSendWeekDays={customerAutoSchedule.repeatWeekDays || [6, 0, 1, 2, 3, 4]}
+              autoSendEveryDays={customerAutoSchedule.repeatEveryDays || 1}
+              onUpdateAutoSendConfig={handleUpdateAutoSendConfig}
+              onBulkApplyAutoSendToAllCustomers={handleBulkApplyAutoSendToAllCustomers}
+              onPushAutoSendSettingsToPc={handlePushAutoSendSettingsToPc}
+              autoSendSyncBusy={autoSendSyncBusy}
+              autoSendSyncFeedback={autoSendSyncFeedback}
               onCreateParty={onCreateParty}
               onUpdateParty={onUpdateParty}
               onCreateAccount={onCreateAccount}

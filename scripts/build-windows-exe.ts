@@ -155,7 +155,7 @@ async function main() {
   assert(localServerText.includes('/__amh_update_cloud'), 'local-server.ps1 missing /__amh_update_cloud');
   assert(localServerText.includes('/__amh_shutdown'), 'local-server.ps1 missing /__amh_shutdown');
   assert(localServerText.includes('ProxyApiRequest'), 'local-server.ps1 missing /api/* proxy');
-  assert(localServerText.includes('req.Timeout = 75000'), 'local-server.ps1 missing 75s cloud proxy timeout');
+  assert(localServerText.includes('req.Timeout = isSseTarget ? 600000 : 75000'), 'local-server.ps1 missing SSE/cloud proxy timeout');
   assert(localServerText.includes('_backupsDir'), 'local-server.ps1 missing 14-day rolling disk backups');
   assert(localServerText.includes('_lastDailyBackupUtc'), 'local-server.ps1 missing 15-minute daily backup throttle');
   assert(localServerText.includes('X-AMH-Refresh-Token'), 'local-server.ps1 missing X-AMH-Refresh-Token forwarding');
@@ -163,6 +163,12 @@ async function main() {
   assert(localServerText.includes('/__amh_print/print-raw'), 'local-server.ps1 missing /__amh_print/print-raw');
   assert(localServerText.includes('IsVirtualPrinter'), 'local-server.ps1 missing IsVirtualPrinter filter');
   assert(localServerText.includes('SendGdiImageToPrinter'), 'local-server.ps1 missing GDI fallback SendGdiImageToPrinter');
+  assert(localServerText.includes('text/event-stream'), 'local-server.ps1 missing SSE text/event-stream passthrough');
+  assert(localServerText.includes('X-Accel-Buffering: no'), 'local-server.ps1 missing unbuffered SSE streaming headers');
+  assert(localServerText.includes('عبدالرحمن ظافر'), 'local-server.ps1 missing precise window title match for focus');
+  assert(localServerText.includes('/oauth-callback'), 'local-server.ps1 missing /oauth-callback loopback OAuth route');
+  assert(localServerText.includes('AMH-Accounting'), 'local-server.ps1 missing unified AMH-Accounting\\Data path');
+  assert(localServerText.includes('GZipStream'), 'local-server.ps1 missing .json.gz compressed rolling backups');
 
   const launchPs1Text = await zip.files['launch-amh.ps1'].async('string');
   const launchPs1Code = launchPs1Text
@@ -212,7 +218,7 @@ async function main() {
   for (const dir of outDirs) {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'AMH-Accounting-Setup.exe'), setupExe);
-    fs.writeFileSync(path.join(dir, 'AMH-Accounting.exe'), setupExe);
+    fs.writeFileSync(path.join(dir, 'AMH-Accounting.exe'), launcherExe);
   }
 
   console.log('✅ Self-contained Windows Desktop Setup EXE built & verified successfully!');

@@ -4,14 +4,28 @@ import {
   clearFirestoreQuotaPaused,
   connectGoogleDriveWithPopup,
   db,
+  formatGoogleAuthErrorArabic,
+  hydratePersistedGoogleDriveToken,
   isFirestoreQuotaPaused,
+  isGoogleDriveTokenValid,
   isQuotaExceededError,
+  isSetupDesktopExeRuntime,
   isTransientTargetIdError,
   markFirestoreQuotaPaused,
+  setGoogleDriveAccessToken,
+  signInWithGoogleTokens,
   subscribeGoogleDriveConnection,
   subscribeQuotaPaused,
 } from '../lib/firebase';
 import {
+  focusDesktopExeWindow,
+  launchExternalDesktopBrowserAuth,
+  pollMobileAuthBridgeSession,
+  startDesktopAuthBridgeSession,
+} from '../lib/mobileAuthBridge';
+import { saveCachedUserSession } from '../lib/offlineAuth';
+import {
+  AMH_DRIVE_FOLDER_NAME,
   downloadGoogleDriveBackupPayload,
   listGoogleDriveBackups,
   readStoredDriveBackupMeta,
@@ -87,6 +101,54 @@ export interface GoogleBackupUploadResult {
   needsAuth?: boolean;
 }
 
+export type BackupUploadStageStatus = 'pending' | 'active' | 'done' | 'error' | 'skipped';
+
+export interface BackupUploadStep {
+  key: string;
+  label: string;
+  status: BackupUploadStageStatus;
+  detail?: string;
+}
+
+export interface BackupUploadProgressState {
+  target: 'google' | 'drive';
+  title: string;
+  active: boolean;
+  status: 'running' | 'done' | 'error';
+  percent: number;
+  currentStageLabel: string;
+  steps: BackupUploadStep[];
+}
+
+function buildSteps(defs: Array<{ key: string; label: string }>): BackupUploadStep[] {
+  return defs.map((d) => ({ key: d.key, label: d.label, status: 'pending' }));
+}
+
+function updateStepList(
+  steps: BackupUploadStep[],
+  key: string,
+  status: BackupUploadStageStatus,
+  detail?: string
+): BackupUploadStep[] {
+  return steps.map((s) => (s.key === key ? { ...s, status, ...(detail !== undefined ? { detail } : {}) } : s));
+}
+
+async function clearQuotaWithTimeout(timeoutMs = 3000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      clearFirestoreQuotaPaused(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // Non-blocking
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export interface DailyBackupSourceData {
   accounts: Account[];
   parties: Party[];
@@ -108,6 +170,7 @@ export interface DailyBackupSourceData {
   saveSettings: (
     patch: Partial<Omit<WorkspaceSettings, 'ownerId' | 'updatedAt'>>
   ) => Promise<void>;
+  onAfterRestore?: () => Promise<void> | void;
 }
 
 export interface DailyBackupController {
@@ -160,6 +223,8 @@ export interface DailyBackupController {
   driveBackups: DriveBackupFileEntry[];
   driveMeta: DriveBackupMeta | null;
   driveError: string;
+  backupUploadProgress: BackupUploadProgressState | null;
+  dismissBackupUploadProgress: () => void;
   connectGoogleDrive: () => Promise<boolean>;
   uploadHourlyDriveBackupNow: () => Promise<boolean>;
   refreshDriveBackups: () => Promise<void>;
@@ -189,17 +254,27 @@ export function useDailyBackup(
   const [lastRestoreStats, setLastRestoreStats] = useState<RestoreWorkspaceStats | null>(null);
   const [dayTick, setDayTick] = useState(() => todayISO());
   const isCloudAuthenticated = source.isCloudAuthenticated ?? true;
-  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(() => {
+    hydratePersistedGoogleDriveToken(uid);
+    return isGoogleDriveTokenValid();
+  });
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveBackups, setDriveBackups] = useState<DriveBackupFileEntry[]>([]);
   const [driveMeta, setDriveMeta] = useState<DriveBackupMeta | null>(() =>
     readStoredDriveBackupMeta(uid)
   );
   const [driveError, setDriveError] = useState('');
+  const [backupUploadProgress, setBackupUploadProgress] = useState<BackupUploadProgressState | null>(null);
+  const dismissBackupUploadProgress = useCallback(() => {
+    setBackupUploadProgress((prev) => (prev && !prev.active ? null : prev));
+  }, []);
   const driveUploadLockRef = useRef(false);
 
   useEffect(() => subscribeQuotaPaused(setQuotaPaused), []);
-  useEffect(() => subscribeGoogleDriveConnection(setDriveConnected), []);
+  useEffect(() => {
+    if (uid) hydratePersistedGoogleDriveToken(uid);
+    return subscribeGoogleDriveConnection(setDriveConnected);
+  }, [uid]);
   useEffect(() => {
     setDriveMeta(readStoredDriveBackupMeta(uid));
   }, [uid]);
@@ -415,7 +490,8 @@ export function useDailyBackup(
 
   const runBackupNow = useCallback(
     async (triggerType: BackupTriggerType = 'manual') => {
-      if (isPhoneReadOnlyMode()) {
+      const mobileReadOnly = isPhoneReadOnlyMode();
+      if (mobileReadOnly && triggerType !== 'pre_restore') {
         if (triggerType === 'manual') {
           notifyPhoneReadOnlyBlocked();
           setErrorMessage(PHONE_READ_ONLY_MESSAGE);
@@ -430,20 +506,69 @@ export function useDailyBackup(
         setStatusMessage('جارٍ إنشاء النسخة الاحتياطية محلياً وفي حساب جوجل...');
       }
 
+      const isManual = triggerType === 'manual';
+      let steps = buildSteps([
+        { key: 'prepare', label: 'تجهيز وتجميع البيانات' },
+        { key: 'verify', label: 'حساب بصمة SHA-256 وفحص السلامة' },
+        { key: 'local', label: 'الحفظ المحلي على الجهاز' },
+        { key: 'firestore', label: 'الرفع إلى خزنة حساب جوجل (Firestore)' },
+        { key: 'relay', label: 'الرفع إلى خادم المزامنة الموحد' },
+        { key: 'finalize', label: 'تأكيد الحفظ وتحديث القائمة' },
+      ]);
+      const emitProgress = (
+        percent: number,
+        currentStageLabel: string,
+        status: 'running' | 'done' | 'error' = 'running'
+      ) => {
+        if (!isManual) return;
+        setBackupUploadProgress({
+          target: 'google',
+          title: 'إنشاء ورفع نسخة احتياطية (محلي + جوجل)',
+          active: status === 'running',
+          status,
+          percent,
+          currentStageLabel,
+          steps,
+        });
+      };
+
+      if (isManual) {
+        steps = updateStepList(steps, 'prepare', 'active', 'جارٍ تجميع الحسابات والفواتير والسندات والأصناف...');
+        emitProgress(5, 'المرحلة 1/6: جارٍ تجهيز وتجميع البيانات...');
+        setStatusMessage('جارٍ تجهيز وتجميع بيانات النسخة الاحتياطية...');
+      }
+
       try {
         const payload = buildCurrentPayload();
+        const totalRecords = sumBackupCounts(payload.counts);
+        steps = updateStepList(steps, 'prepare', 'done', `${totalRecords} سجل جاهز`);
+        steps = updateStepList(steps, 'verify', 'active', 'جارٍ حساب SHA-256...');
+        emitProgress(15, 'المرحلة 2/6: جارٍ فحص سلامة النسخة وحساب بصمة SHA-256...');
+
         const checksumSha256 = await computeBackupChecksumSha256(payload);
         payload.checksumSha256 = checksumSha256;
         const integrityCheck = await verifyBackupIntegrity(payload, checksumSha256);
+        steps = updateStepList(
+          steps,
+          'verify',
+          'done',
+          integrityCheck.status === 'verified' ? `سليمة ✓ (${checksumSha256.slice(0, 10)})` : 'تحذير في الفحص'
+        );
 
         const now = new Date();
         const nowStamp = formatSyncTimestamp(now);
         const backupDate = payload.backupDate || todayISO();
         const backupTime = nowStamp.slice(11, 19);
-        const totalRecords = sumBackupCounts(payload.counts);
         const serializedSize = new Blob([JSON.stringify(payload)]).size;
 
         // 1. Always save locally first (works 100% offline!)
+        steps = updateStepList(
+          steps,
+          'local',
+          'active',
+          `جارٍ الحفظ (${(serializedSize / 1024).toFixed(1)} KB)...`
+        );
+        emitProgress(25, 'المرحلة 3/6: جارٍ حفظ نسخة الأمان المحلية على الجهاز...');
         const localId =
           triggerType === 'auto_daily'
             ? `loc_daily_${backupDate.replace(/-/g, '')}`
@@ -471,9 +596,9 @@ export function useDailyBackup(
 
         await saveLocalBackupSnapshot(localSnap);
         await pruneLocalBackups(uid, retentionDays);
+        steps = updateStepList(steps, 'local', 'done', 'تم الحفظ محلياً ✓');
 
         // 2. Upload to Google Account Cloud Vault when online and quota is available
-        // For auto_daily, skip cloud upload if another device already backed up today (prevents multi-device daily write spikes)
         const cloudLockKey = `amh_auto_cloud_bkp_${uid}_${backupDate}`;
         const alreadyBackedUpInCloudToday =
           triggerType === 'auto_daily' &&
@@ -484,10 +609,13 @@ export function useDailyBackup(
         let cloudOk = false;
         let cloudErrMsg = '';
         if (
+          !mobileReadOnly &&
           !alreadyBackedUpInCloudToday &&
           !isFirestoreQuotaPaused() &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
+          steps = updateStepList(steps, 'firestore', 'active', 'جارٍ تجهيز دفعات Firestore...');
+          emitProgress(35, 'المرحلة 4/6: جارٍ رفع النسخة إلى خزنة حساب جوجل (Firestore)...');
           try {
             const manifest = await uploadCloudBackupSnapshot({
               ownerId: uid,
@@ -497,9 +625,17 @@ export function useDailyBackup(
               deviceName: source.currentDevice.deviceName,
               googleEmail,
               appVersion: source.settings.appVersion,
+              onProgress: (info) => {
+                steps = updateStepList(steps, 'firestore', 'active', info.label);
+                emitProgress(
+                  35 + Math.round((info.pct / 100) * 28),
+                  `المرحلة 4/6: ${info.label}`
+                );
+              },
             });
             await markLocalBackupCloudSynced(localId, manifest.id);
             cloudOk = true;
+            steps = updateStepList(steps, 'firestore', 'done', 'تم الرفع لحساب جوجل ✓');
             if (triggerType === 'auto_daily' && typeof window !== 'undefined') {
               try {
                 window.localStorage.setItem(cloudLockKey, '1');
@@ -507,20 +643,14 @@ export function useDailyBackup(
                 // Ignore storage quota errors
               }
             }
-
-            // Prune old auto-daily cloud snapshots quietly
             void pruneCloudBackups([manifest, ...cloudBackupsRef.current], retentionDays);
-
-            // Record last daily backup date in settings only if it changed
             if (source.settings.lastDailyBackupDate !== backupDate) {
               void source
                 .saveSettings({
                   lastDailyBackupDate: backupDate,
                   lastDailyBackupAt: nowStamp,
                 })
-                .catch(() => {
-                  // Non-blocking
-                });
+                .catch(() => {});
             }
           } catch (cloudErr) {
             if (isQuotaExceededError(cloudErr)) {
@@ -533,39 +663,76 @@ export function useDailyBackup(
                   : cloudErr.message
                 : '';
             cloudOk = false;
+            steps = updateStepList(
+              steps,
+              'firestore',
+              'skipped',
+              isQuotaExceededError(cloudErr)
+                ? 'توقفت حصة Firestore اليومية — سيستمر الحفظ عبر خادم المزامنة'
+                : cloudErrMsg || 'تعذر الرفع إلى Firestore'
+            );
           }
+        } else {
+          steps = updateStepList(
+            steps,
+            'firestore',
+            'skipped',
+            isFirestoreQuotaPaused() ? 'حصة Firestore متوقفة مؤقتاً' : 'تم التخطي'
+          );
         }
 
         let relayOk = false;
         let relayErrMsg = '';
         if (typeof navigator === 'undefined' || navigator.onLine) {
-          const relayRes = await uploadUnifiedBackupToRelayDetailed(uid, payload, {
-            backupDate,
-            backupTime,
-            triggerType,
-            platform: source.currentDevice.platform,
-            deviceName: source.currentDevice.deviceName,
-            googleEmail,
-            appVersion: source.settings.appVersion,
-            checksumSha256,
-            counts: payload.counts as unknown as Record<string, number>,
-            totalRecords,
-          });
+          steps = updateStepList(steps, 'relay', 'active', 'جارٍ ضغط ورفع النسخة...');
+          emitProgress(66, 'المرحلة 5/6: جارٍ ضغط ورفع النسخة إلى خادم المزامنة الموحد...');
+          const relayRes = await uploadUnifiedBackupToRelayDetailed(
+            uid,
+            payload,
+            {
+              backupDate,
+              backupTime,
+              triggerType,
+              platform: source.currentDevice.platform,
+              deviceName: source.currentDevice.deviceName,
+              googleEmail,
+              appVersion: source.settings.appVersion,
+              checksumSha256,
+              counts: payload.counts as unknown as Record<string, number>,
+              totalRecords,
+            },
+            (p) => {
+              steps = updateStepList(
+                steps,
+                'relay',
+                p.phase === 'error' ? 'error' : p.phase === 'done' ? 'done' : 'active',
+                p.detail
+              );
+              emitProgress(66 + Math.round((p.pct / 100) * 26), `المرحلة 5/6: ${p.detail}`);
+            }
+          );
           if (relayRes.manifest) {
             relayOk = true;
+            steps = updateStepList(steps, 'relay', 'done', 'تم الرفع لخادم المزامنة ✓');
             await refreshRelayBackups();
             if (!cloudOk) {
               await markLocalBackupCloudSynced(localId, relayRes.manifest.id);
             }
           } else {
             relayErrMsg = relayRes.error || '';
+            steps = updateStepList(steps, 'relay', 'error', relayErrMsg || 'تعذر الرفع لخادم المزامنة');
           }
+        } else {
+          steps = updateStepList(steps, 'relay', 'skipped', 'لا يوجد اتصال إنترنت');
         }
 
+        steps = updateStepList(steps, 'finalize', 'active', 'جارٍ تحديث قائمة النسخ...');
+        emitProgress(95, 'المرحلة 6/6: جارٍ تأكيد الحفظ وتحديث القائمة...');
         await refreshLocalList();
+        steps = updateStepList(steps, 'finalize', 'done', 'تم التحديث ✓');
 
         if (cloudOk || relayOk) {
-          setStatusMessage(
+          const okText =
             triggerType === 'auto_daily'
               ? `تم الحفظ التلقائي اليومي الموحّد (محلياً + ${
                   cloudOk && relayOk
@@ -580,20 +747,21 @@ export function useDailyBackup(
               ? `تم حفظ النسخة بنجاح في حساب جوجل (${totalRecords} سجل) ✓${
                   relayErrMsg ? ` (ملاحظة المزامنة: ${relayErrMsg})` : ''
                 }`
-              : `تم حفظ النسخة الموحدة عبر خادم المزامنة (${totalRecords} سجل) — متاحة فوراً للاستعادة على الهاتف والكمبيوتر حتى مع توقف Firestore ✓`
-          );
+              : `تم حفظ النسخة الموحدة عبر خادم المزامنة (${totalRecords} سجل) — متاحة فوراً للاستعادة على الهاتف والكمبيوتر حتى مع توقف Firestore ✓`;
+          setStatusMessage(okText);
+          emitProgress(100, okText, 'done');
         } else {
           const detail = [relayErrMsg, cloudErrMsg].filter(Boolean).join(' · ');
-          setStatusMessage(
-            `تم الحفظ محلياً على الجهاز (${totalRecords} سجل) — بياناتك محمية محلياً.${
-              detail ? ` (${detail})` : ''
-            }`
-          );
+          const localOnlyText = `تم الحفظ محلياً على الجهاز (${totalRecords} سجل) — بياناتك محمية محلياً.${
+            detail ? ` (${detail})` : ''
+          }`;
+          setStatusMessage(localOnlyText);
+          emitProgress(100, localOnlyText, 'error');
         }
       } catch (err) {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'تعذر إنشاء النسخة الاحتياطية حالياً.'
-        );
+        const msg = err instanceof Error ? err.message : 'تعذر إنشاء النسخة الاحتياطية حالياً.';
+        setErrorMessage(msg);
+        emitProgress(0, msg, 'error');
       } finally {
         backupLockRef.current = false;
         setRunningBackup(false);
@@ -632,20 +800,62 @@ export function useDailyBackup(
     setErrorMessage('');
     setStatusMessage('جارٍ تجهيز ورفع النسخة الكاملة إلى حساب جوجل...');
 
+    let steps = buildSteps([
+      { key: 'prepare', label: 'تجهيز وتجميع البيانات' },
+      { key: 'verify', label: 'فحص السلامة وبصمة SHA-256' },
+      { key: 'local', label: 'الحفظ المحلي على الجهاز' },
+      { key: 'relay', label: 'الرفع إلى خادم المزامنة الموحد' },
+      { key: 'firestore', label: 'الرفع إلى خزنة حساب جوجل (Firestore)' },
+      { key: 'finalize', label: 'تأكيد الحفظ وتحديث القائمة' },
+    ]);
+    const emitProgress = (
+      percent: number,
+      currentStageLabel: string,
+      status: 'running' | 'done' | 'error' = 'running'
+    ) => {
+      setBackupUploadProgress({
+        target: 'google',
+        title: 'رفع النسخة الاحتياطية إلى حساب جوجل',
+        active: status === 'running',
+        status,
+        percent,
+        currentStageLabel,
+        steps,
+      });
+    };
+
     try {
-      await clearFirestoreQuotaPaused();
+      steps = updateStepList(steps, 'prepare', 'active', 'جارٍ تجميع السجلات...');
+      emitProgress(5, 'المرحلة 1/6: جارٍ تجهيز وتجميع بيانات النسخة...');
       const payload = buildCurrentPayload();
+      const totalRecords = sumBackupCounts(payload.counts);
+      steps = updateStepList(steps, 'prepare', 'done', `${totalRecords} سجل جاهز`);
+
+      steps = updateStepList(steps, 'verify', 'active', 'جارٍ حساب بصمة SHA-256...');
+      emitProgress(12, 'المرحلة 2/6: جارٍ فحص سلامة البيانات وحساب بصمة SHA-256...');
       const checksumSha256 = await computeBackupChecksumSha256(payload);
       payload.checksumSha256 = checksumSha256;
       const integrityCheck = await verifyBackupIntegrity(payload, checksumSha256);
+      steps = updateStepList(
+        steps,
+        'verify',
+        'done',
+        integrityCheck.status === 'verified' ? `سليمة ✓ (${checksumSha256.slice(0, 10)})` : 'تحذير سلامة'
+      );
 
       const now = new Date();
       const nowStamp = formatSyncTimestamp(now);
       const backupDate = payload.backupDate || todayISO();
       const backupTime = nowStamp.slice(11, 19);
-      const totalRecords = sumBackupCounts(payload.counts);
       const serializedSize = new Blob([JSON.stringify(payload)]).size;
 
+      steps = updateStepList(
+        steps,
+        'local',
+        'active',
+        `جارٍ الحفظ (${(serializedSize / 1024).toFixed(1)} KB)...`
+      );
+      emitProgress(20, 'المرحلة 3/6: جارٍ حفظ نسخة الأمان المحلية على الجهاز...');
       const localId = makeId('loc_bkp');
       const localSnap: LocalBackupSnapshot = {
         id: localId,
@@ -669,26 +879,54 @@ export function useDailyBackup(
 
       await saveLocalBackupSnapshot(localSnap);
       await pruneLocalBackups(uid, retentionDays);
+      steps = updateStepList(steps, 'local', 'done', 'تم الحفظ محلياً ✓');
 
-      // Always mirror unified backup to Relay first so it succeeds EVEN when Firestore stops!
-      const relayUpload = await uploadUnifiedBackupToRelayDetailed(uid, payload, {
-        backupDate,
-        backupTime,
-        triggerType: 'manual',
-        platform: source.currentDevice.platform,
-        deviceName: source.currentDevice.deviceName,
-        googleEmail,
-        appVersion: source.settings.appVersion,
-        checksumSha256,
-        counts: payload.counts as unknown as Record<string, number>,
-        totalRecords,
-      });
+      // Always mirror unified backup to Relay first (with EXE proxy fallback + uncompressed retry)
+      steps = updateStepList(steps, 'relay', 'active', 'جارٍ ضغط وتجهيز الملف للرفع...');
+      emitProgress(26, 'المرحلة 4/6: جارٍ الرفع إلى خادم المزامنة الموحد...');
+      setStatusMessage('المرحلة 4/6: جارٍ ضغط ورفع النسخة إلى خادم المزامنة الموحد...');
+      const relayUpload = await uploadUnifiedBackupToRelayDetailed(
+        uid,
+        payload,
+        {
+          backupDate,
+          backupTime,
+          triggerType: 'manual',
+          platform: source.currentDevice.platform,
+          deviceName: source.currentDevice.deviceName,
+          googleEmail,
+          appVersion: source.settings.appVersion,
+          checksumSha256,
+          counts: payload.counts as unknown as Record<string, number>,
+          totalRecords,
+        },
+        (p) => {
+          steps = updateStepList(
+            steps,
+            'relay',
+            p.phase === 'error' ? 'error' : p.phase === 'done' ? 'done' : 'active',
+            p.detail
+          );
+          const overall = 26 + Math.round((p.pct / 100) * 34);
+          emitProgress(overall, `المرحلة 4/6: ${p.detail}`);
+          setStatusMessage(`المرحلة 4/6: ${p.detail}`);
+        }
+      );
       const relayManifest = relayUpload.manifest;
+      if (relayManifest) {
+        steps = updateStepList(steps, 'relay', 'done', 'تم الرفع إلى خادم المزامنة ✓');
+      } else {
+        steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');
+      }
 
+      // Now try Firestore Cloud Vault with short non-hanging quota reset and batch progress
       let firestoreManifest: CloudBackupManifest | null = null;
       let firestoreErr: unknown = null;
+      steps = updateStepList(steps, 'firestore', 'active', 'جارٍ الاتصال بخزنة حساب جوجل (Firestore)...');
+      emitProgress(62, 'المرحلة 5/6: جارٍ رفع النسخة إلى خزنة حساب جوجل (Firestore)...');
+      setStatusMessage('المرحلة 5/6: جارٍ رفع النسخة إلى خزنة حساب جوجل (Firestore)...');
       try {
-        await clearFirestoreQuotaPaused();
+        await clearQuotaWithTimeout(3000);
         firestoreManifest = await uploadCloudBackupSnapshot({
           ownerId: uid,
           payload,
@@ -697,14 +935,32 @@ export function useDailyBackup(
           deviceName: source.currentDevice.deviceName,
           googleEmail,
           appVersion: source.settings.appVersion,
+          onProgress: (info) => {
+            steps = updateStepList(steps, 'firestore', 'active', info.label);
+            const overall = 62 + Math.round((info.pct / 100) * 28);
+            emitProgress(overall, `المرحلة 5/6: ${info.label}`);
+            setStatusMessage(`المرحلة 5/6: ${info.label}`);
+          },
         });
+        steps = updateStepList(steps, 'firestore', 'done', 'تم الرفع لحساب جوجل (Firestore) ✓');
       } catch (fErr) {
         firestoreErr = fErr;
         if (isQuotaExceededError(fErr)) {
           markFirestoreQuotaPaused();
         }
+        const fMsg =
+          fErr instanceof Error && fErr.message === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED'
+            ? 'تجاوز حجم النسخة حد Firestore (60 قسم)'
+            : isQuotaExceededError(fErr)
+            ? 'تم بلوغ الحصة اليومية لـ Firestore'
+            : fErr instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(fErr.message)
+            ? 'انتهت مهلة إحدى دفعات Firestore'
+            : 'تعذر الرفع إلى Firestore';
+        steps = updateStepList(steps, 'firestore', relayManifest ? 'skipped' : 'error', fMsg);
       }
 
+      steps = updateStepList(steps, 'finalize', 'active', 'جارٍ تحديث قائمة النسخ...');
+      emitProgress(94, 'المرحلة 6/6: جارٍ تأكيد الحفظ وتحديث قائمة النسخ...');
       if (relayManifest) {
         await refreshRelayBackups();
       }
@@ -723,7 +979,9 @@ export function useDailyBackup(
           : `تم رفع النسخة إلى حساب جوجل بنجاح (${totalRecords} سجل) ✓${
               relayUpload.error ? ` (خادم المزامنة: ${relayUpload.error})` : ''
             }`;
+        steps = updateStepList(steps, 'finalize', 'done', 'تم التأكيد ✓');
         setStatusMessage(okMsg);
+        emitProgress(100, okMsg, 'done');
         return {
           ok: true,
           manifest: {
@@ -750,7 +1008,9 @@ export function useDailyBackup(
         const okMsg = isLimit
           ? `تم حفظ النسخة الكاملة على خادم المزامنة (${totalRecords} سجل) — تجاوز حجمها حد Firestore (60 قسم) لكنها متاحة بالكامل عبر خادم المزامنة ✓`
           : `تم حفظ النسخة الموحدة على خادم المزامنة بنجاح (${totalRecords} سجل) — يمكنك استعادتها الآن من الهاتف والكمبيوتر حتى مع توقف حصة Firestore ✓`;
+        steps = updateStepList(steps, 'finalize', 'done', 'تم الحفظ في خادم المزامنة ✓');
         setStatusMessage(okMsg);
+        emitProgress(100, okMsg, 'done');
         return { ok: true, manifest: converted, totalRecords };
       }
 
@@ -765,11 +1025,15 @@ export function useDailyBackup(
         msg = 'تم الوصول للحد اليومي للسحابة في Firebase — حُفظت النسخة محلياً ويمكنك تصدير ملف JSON.';
       } else if (msg === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED') {
         msg = 'حجم البيانات يتجاوز حد Firestore (60 قسم) — حُفظت النسخة محلياً ويمكنك تصدير ملف JSON.';
+      } else if (/^FIRESTORE_BATCH_TIMEOUT_/.test(msg)) {
+        msg = 'انتهت مهلة الرفع إلى حساب جوجل — تأكد من اتصال الإنترنت وحاول مجدداً (النسخة محفوظة محلياً).';
       } else if (/permission|unauthenticated/i.test(msg)) {
         msg = 'تعذر الرفع لحساب جوجل — تأكد من تسجيل الدخول بنفس حساب جوجل وربط السحابة.';
       }
+      steps = updateStepList(steps, 'finalize', 'error', 'توقفت العملية — النسخة محفوظة محلياً');
       await refreshLocalList();
       setErrorMessage(msg);
+      emitProgress(0, msg, 'error');
       return { ok: false, error: msg };
     } finally {
       backupLockRef.current = false;
@@ -798,28 +1062,72 @@ export function useDailyBackup(
       setRunningBackup(true);
       setErrorMessage('');
       setStatusMessage(`جارٍ رفع نسخة ${snap.backupDate} إلى حساب جوجل...`);
-      try {
-        // Mirror to Relay unified vault first so upload succeeds even if Firestore quota is paused
-        const relayUpload = await uploadUnifiedBackupToRelayDetailed(uid, snap.payload, {
-          backupDate: snap.backupDate,
-          backupTime: snap.backupTime,
-          triggerType: snap.triggerType,
-          platform: snap.platform,
-          deviceName: snap.deviceName,
-          googleEmail: snap.googleEmail || googleEmail,
-          appVersion: snap.appVersion,
-          checksumSha256: snap.checksumSha256,
-          counts: snap.counts as unknown as Record<string, number>,
-          totalRecords: snap.totalRecords,
+
+      let steps = buildSteps([
+        { key: 'prepare', label: 'تجهيز النسخة المحلية' },
+        { key: 'relay', label: 'الرفع إلى خادم المزامنة الموحد' },
+        { key: 'firestore', label: 'الرفع إلى خزنة حساب جوجل (Firestore)' },
+        { key: 'finalize', label: 'تأكيد الحفظ وتحديث القائمة' },
+      ]);
+      const emitProgress = (
+        percent: number,
+        currentStageLabel: string,
+        status: 'running' | 'done' | 'error' = 'running'
+      ) => {
+        setBackupUploadProgress({
+          target: 'google',
+          title: `رفع نسخة ${snap.backupDate} إلى حساب جوجل`,
+          active: status === 'running',
+          status,
+          percent,
+          currentStageLabel,
+          steps,
         });
+      };
+
+      try {
+        steps = updateStepList(steps, 'prepare', 'done', `${snap.totalRecords} سجل جاهز للرفع`);
+        steps = updateStepList(steps, 'relay', 'active', 'جارٍ ضغط ورفع النسخة...');
+        emitProgress(10, 'المرحلة 2/4: جارٍ الرفع إلى خادم المزامنة الموحد...');
+
+        const relayUpload = await uploadUnifiedBackupToRelayDetailed(
+          uid,
+          snap.payload,
+          {
+            backupDate: snap.backupDate,
+            backupTime: snap.backupTime,
+            triggerType: snap.triggerType,
+            platform: snap.platform,
+            deviceName: snap.deviceName,
+            googleEmail: snap.googleEmail || googleEmail,
+            appVersion: snap.appVersion,
+            checksumSha256: snap.checksumSha256,
+            counts: snap.counts as unknown as Record<string, number>,
+            totalRecords: snap.totalRecords,
+          },
+          (p) => {
+            steps = updateStepList(
+              steps,
+              'relay',
+              p.phase === 'error' ? 'error' : p.phase === 'done' ? 'done' : 'active',
+              p.detail
+            );
+            emitProgress(10 + Math.round((p.pct / 100) * 42), `المرحلة 2/4: ${p.detail}`);
+          }
+        );
         if (relayUpload.manifest) {
+          steps = updateStepList(steps, 'relay', 'done', 'تم الرفع لخادم المزامنة ✓');
           await refreshRelayBackups();
+        } else {
+          steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');
         }
 
         let firestoreManifest: CloudBackupManifest | null = null;
         let firestoreErr: unknown = null;
+        steps = updateStepList(steps, 'firestore', 'active', 'جارٍ الاتصال بخزنة حساب جوجل...');
+        emitProgress(55, 'المرحلة 3/4: جارٍ الرفع إلى خزنة حساب جوجل (Firestore)...');
         try {
-          await clearFirestoreQuotaPaused();
+          await clearQuotaWithTimeout(3000);
           firestoreManifest = await uploadCloudBackupSnapshot({
             ownerId: uid,
             payload: snap.payload,
@@ -828,13 +1136,27 @@ export function useDailyBackup(
             deviceName: snap.deviceName,
             googleEmail: snap.googleEmail || googleEmail,
             appVersion: snap.appVersion,
+            onProgress: (info) => {
+              steps = updateStepList(steps, 'firestore', 'active', info.label);
+              emitProgress(55 + Math.round((info.pct / 100) * 35), `المرحلة 3/4: ${info.label}`);
+            },
           });
+          steps = updateStepList(steps, 'firestore', 'done', 'تم الرفع لحساب جوجل ✓');
         } catch (fErr) {
           firestoreErr = fErr;
           if (isQuotaExceededError(fErr)) {
             markFirestoreQuotaPaused();
           }
+          steps = updateStepList(
+            steps,
+            'firestore',
+            relayUpload.manifest ? 'skipped' : 'error',
+            isQuotaExceededError(fErr) ? 'حصة Firestore متوقفة مؤقتاً' : 'تعذر الرفع إلى Firestore'
+          );
         }
+
+        steps = updateStepList(steps, 'finalize', 'active', 'جارٍ تحديث القائمة...');
+        emitProgress(94, 'المرحلة 4/4: جارٍ تأكيد الحفظ وتحديث القائمة...');
 
         if (firestoreManifest) {
           await markLocalBackupCloudSynced(snap.id, firestoreManifest.id);
@@ -847,31 +1169,38 @@ export function useDailyBackup(
               })
               .catch(() => {});
           }
-          setStatusMessage(
-            relayUpload.manifest
-              ? `تم رفع نسخة ${snap.backupDate} إلى حساب جوجل وخادم المزامنة بنجاح ✓`
-              : `تم رفع نسخة ${snap.backupDate} إلى حساب جوجل بنجاح ✓`
-          );
+          const okMsg = relayUpload.manifest
+            ? `تم رفع نسخة ${snap.backupDate} إلى حساب جوجل وخادم المزامنة بنجاح ✓`
+            : `تم رفع نسخة ${snap.backupDate} إلى حساب جوجل بنجاح ✓`;
+          steps = updateStepList(steps, 'finalize', 'done', 'تم التأكيد ✓');
+          setStatusMessage(okMsg);
+          emitProgress(100, okMsg, 'done');
           return;
         }
 
         if (relayUpload.manifest) {
           await markLocalBackupCloudSynced(snap.id, relayUpload.manifest.id);
           await refreshLocalList();
-          setStatusMessage(
-            `تم رفع نسخة ${snap.backupDate} إلى خادم المزامنة الموحد بنجاح ✓ (متاحة للهاتف والكمبيوتر)`
-          );
+          const okMsg = `تم رفع نسخة ${snap.backupDate} إلى خادم المزامنة الموحد بنجاح ✓ (متاحة للهاتف والكمبيوتر)`;
+          steps = updateStepList(steps, 'finalize', 'done', 'تم الحفظ ✓');
+          setStatusMessage(okMsg);
+          emitProgress(100, okMsg, 'done');
           return;
         }
 
         throw firestoreErr || new Error(relayUpload.error || 'فشل رفع النسخة إلى حساب جوجل.');
       } catch (err) {
+        const msg = isQuotaExceededError(err)
+          ? 'تم بلوغ الحد اليومي للسحابة — النسخة محفوظة محلياً بأمان.'
+          : err instanceof Error
+          ? err.message
+          : 'فشل رفع النسخة إلى حساب جوجل.';
         if (isQuotaExceededError(err)) {
           markFirestoreQuotaPaused();
-          setErrorMessage('تم بلوغ الحد اليومي للسحابة — النسخة محفوظة محلياً بأمان.');
-        } else {
-          setErrorMessage(err instanceof Error ? err.message : 'فشل رفع النسخة إلى حساب جوجل.');
         }
+        steps = updateStepList(steps, 'finalize', 'error', 'تعذر إكمال الرفع');
+        setErrorMessage(msg);
+        emitProgress(0, msg, 'error');
       } finally {
         backupLockRef.current = false;
         setRunningBackup(false);
@@ -983,19 +1312,15 @@ export function useDailyBackup(
       label: string,
       mode: BackupRestoreMode = 'smart_merge'
     ): Promise<RestoreWorkspaceStats | null> => {
-      if (isPhoneReadOnlyMode()) {
-        notifyPhoneReadOnlyBlocked();
-        setErrorMessage(PHONE_READ_ONLY_MESSAGE);
-        return null;
-      }
-      if (!uid || restoring) return null;
+      const effectiveUid = uid || 'amh_desktop_owner_workspace';
+      if (restoring) return null;
       setRestoring(true);
       setErrorMessage('');
       setLastRestoreStats(null);
       setStatusMessage('جارٍ أخذ نسخة أمان احتياطية قبل الاستعادة...');
 
       try {
-        // Safety net: take an automatic pre_restore local + cloud backup before merging/replacing workspace
+        // Safety net: take an automatic pre_restore local backup before merging/replacing workspace
         try {
           await runBackupNow('pre_restore');
         } catch {
@@ -1005,12 +1330,15 @@ export function useDailyBackup(
         setStatusMessage(
           mode === 'smart_merge'
             ? `جارٍ الاستعادة والدمج الذكي بدون تكرار من ${label}...`
+            : mode === 'replace_verbatim'
+            ? `جارٍ الاستعادة الكاملة كما هي بحذافيرها من ${label}...`
             : `جارٍ الاستبدال الكامل للبيانات من ${label}...`
         );
         const stats = await restoreFullWorkspaceFromBackup({
-          ownerId: uid,
+          ownerId: effectiveUid,
           payload,
           mode,
+          allowMobileRestore: true,
           deviceId: source.currentDevice.deviceId,
           currentData: {
             accounts: source.accounts,
@@ -1035,6 +1363,11 @@ export function useDailyBackup(
           },
         });
 
+        await Promise.all([
+          Promise.resolve(source.onAfterRestore?.()).catch(() => {}),
+          refreshLocalList().catch(() => {}),
+        ]);
+
         setLastRestoreStats(stats);
         const checksumNote =
           stats.balanceChecksumMatched === true
@@ -1049,6 +1382,10 @@ export function useDailyBackup(
               : '';
           setStatusMessage(
             `تم الدمج والاستعادة بنجاح من ${label}: أُضيف ${stats.addedRecords} سجل جديد، ومنع تكرار ${stats.skippedDuplicates} عملية مطابقة${conflictNote}${checksumNote} ✓`
+          );
+        } else if (mode === 'replace_verbatim') {
+          setStatusMessage(
+            `تمت الاستعادة الكاملة كما هي من ${label} (${stats.totalFinalRecords} سجل — بدون حذف أي تكرار)${checksumNote} ✓`
           );
         } else {
           setStatusMessage(
@@ -1065,7 +1402,7 @@ export function useDailyBackup(
         setRestoring(false);
       }
     },
-    [uid, restoring, runBackupNow, source]
+    [uid, restoring, runBackupNow, source, refreshLocalList]
   );
 
   const restoreFromCloud = useCallback(
@@ -1154,7 +1491,7 @@ export function useDailyBackup(
       const rawKb = Math.max(1, Math.round(rawBytes / 1024));
       const gzKb = Math.max(1, Math.round(compressedBytes / 1024));
       setStatusMessage(
-        `تم حفظ النسخة اليومية المضغوطة (.json.gz) بحجم ${gzKb}KB بدلاً من ${rawKb}KB — يُنصح بحفظها في مجلد «محاسب AMH» المتزامن مع Google Drive ✓`
+        `تم حفظ النسخة اليومية المضغوطة (.json.gz) بحجم ${gzKb}KB بدلاً من ${rawKb}KB — يُنصح بحفظها في مجلد «${AMH_DRIVE_FOLDER_NAME}» المتزامن مع Google Drive ✓`
       );
       void source
         .saveSettings({
@@ -1550,26 +1887,182 @@ export function useDailyBackup(
     }
   }, [driveConnected]);
 
+  const driveAuthPollCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      driveAuthPollCleanupRef.current?.();
+      driveAuthPollCleanupRef.current = null;
+    };
+  }, []);
+
   const connectGoogleDrive = useCallback(async (): Promise<boolean> => {
     setDriveBusy(true);
     setDriveError('');
     try {
+      if (isSetupDesktopExeRuntime()) {
+        driveAuthPollCleanupRef.current?.();
+        const session = await startDesktopAuthBridgeSession(false);
+        const openedExternally = await launchExternalDesktopBrowserAuth(session.chromeFallbackUrl);
+        if (!openedExternally) {
+          let popup: Window | null = null;
+          try {
+            popup = window.open(
+              session.chromeFallbackUrl,
+              'amh_desktop_google_drive_auth',
+              'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+            );
+          } catch {
+            popup = null;
+          }
+          if (!popup || popup.closed) {
+            await connectGoogleDriveWithPopup();
+            setDriveConnected(true);
+            const files = await listGoogleDriveBackups().catch(() => []);
+            setDriveBackups(files);
+            return true;
+          }
+        }
+
+        const tokens = await new Promise<{
+          idToken?: string;
+          accessToken?: string;
+          expiresInSec?: number;
+        }>((resolve, reject) => {
+          let settled = false;
+          const cleanup = () => {
+            window.clearInterval(timerId);
+            window.removeEventListener('message', onMsg);
+            window.removeEventListener('focus', onFocus);
+            document.removeEventListener('visibilitychange', onFocus);
+            if (driveAuthPollCleanupRef.current === cancel) {
+              driveAuthPollCleanupRef.current = null;
+            }
+          };
+          const cancel = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('تم إلغاء انتظار ربط Google Drive. اضغط «ربط Google Drive» لإعادة المحاولة.'));
+          };
+          const finish = (t: { idToken?: string; accessToken?: string; expiresInSec?: number }) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(t);
+          };
+          const fail = (message: string) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(message));
+          };
+          const onMsg = (event: MessageEvent) => {
+            const data = event.data as
+              | {
+                  type?: string;
+                  idToken?: string;
+                  accessToken?: string;
+                  expiresInSec?: number;
+                }
+              | null
+              | undefined;
+            if (!data || data.type !== 'AMH_AUTH_BRIDGE_TOKENS') return;
+            try {
+              const parsedOrigin = new URL(event.origin);
+              const matchesSession =
+                event.origin.replace(/\/+$/, '') === session.bridgeOrigin.replace(/\/+$/, '');
+              const isTrustedRunApp =
+                parsedOrigin.protocol === 'https:' && parsedOrigin.hostname.endsWith('.run.app');
+              if (!matchesSession && !isTrustedRunApp) return;
+            } catch {
+              return;
+            }
+            if (data.accessToken || data.idToken) {
+              finish({
+                idToken: data.idToken,
+                accessToken: data.accessToken,
+                expiresInSec: Number(data.expiresInSec) || 3600,
+              });
+            }
+          };
+          const check = async () => {
+            if (settled) return;
+            if (Date.now() > session.expiresAt) {
+              fail('انتهت مهلة انتظار ربط Google Drive في المتصفح. اضغط «ربط Google Drive» للمحاولة مجدداً.');
+              return;
+            }
+            if (!session.sid || !session.pollSecret) return;
+            try {
+              const res = await pollMobileAuthBridgeSession(session);
+              if (settled) return;
+              if (res.status === 'expired') {
+                fail('انتهت صلاحية جلسة الربط. اضغط «ربط Google Drive» مرة أخرى.');
+              } else if (res.status === 'ready' && res.tokens) {
+                finish(res.tokens);
+              }
+            } catch {
+              // Keep polling on transient error
+            }
+          };
+          const onFocus = () => {
+            if (document.visibilityState === 'visible') {
+              void check();
+            }
+          };
+          const timerId = window.setInterval(() => void check(), 1500);
+          window.addEventListener('message', onMsg);
+          window.addEventListener('focus', onFocus);
+          document.addEventListener('visibilitychange', onFocus);
+          driveAuthPollCleanupRef.current = cancel;
+        });
+
+        if (tokens.accessToken) {
+          setGoogleDriveAccessToken(
+            tokens.accessToken,
+            tokens.expiresInSec || 3600,
+            uid || null
+          );
+        }
+        try {
+          const cred = await signInWithGoogleTokens(
+            tokens.idToken || null,
+            tokens.accessToken || null,
+            tokens.expiresInSec || 3600
+          );
+          if (cred?.user) {
+            saveCachedUserSession(cred.user);
+          }
+        } catch {
+          // Drive linking remains valid even if Firebase Auth credential exchange fails offline/local-only
+        }
+        void focusDesktopExeWindow();
+        if (!tokens.accessToken) {
+          throw new Error('لم يتم استلام صلاحية Google Drive من المتصفح.');
+        }
+        setDriveConnected(true);
+        const files = await listGoogleDriveBackups().catch(() => []);
+        setDriveBackups(files);
+        return true;
+      }
+
       await connectGoogleDriveWithPopup();
       setDriveConnected(true);
       const files = await listGoogleDriveBackups().catch(() => []);
       setDriveBackups(files);
       return true;
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'تعذر ربط حساب Google Drive.');
+      setDriveError(formatGoogleAuthErrorArabic(err));
       return false;
     } finally {
       setDriveBusy(false);
     }
-  }, []);
+  }, [uid]);
 
   const uploadHourlyDriveBackupNow = useCallback(
     async (trigger: 'hourly' | 'manual' = 'manual'): Promise<boolean> => {
-      if (!uid || isPhoneReadOnlyMode() || driveUploadLockRef.current) return false;
+      if (isPhoneReadOnlyMode() || driveUploadLockRef.current) return false;
+      const effectiveUid = uid || 'amh_desktop_owner_workspace';
       if (!driveConnected) {
         if (trigger === 'manual') {
           const ok = await connectGoogleDrive();
@@ -1588,30 +2081,93 @@ export function useDailyBackup(
       driveUploadLockRef.current = true;
       setDriveBusy(true);
       setDriveError('');
+      const isManualDrive = trigger === 'manual';
+      let steps = buildSteps([
+        { key: 'prepare', label: 'تجهيز البيانات وبصمة SHA-256' },
+        { key: 'folder', label: `التحقق من مجلد «${AMH_DRIVE_FOLDER_NAME}»` },
+        { key: 'compress', label: 'ضغط النسخة (.json.gz)' },
+        { key: 'upload', label: 'رفع الملف إلى Google Drive' },
+        { key: 'finalize', label: 'تأكيد الحفظ وتحديث القائمة' },
+      ]);
+      const emitDriveProgress = (
+        percent: number,
+        currentStageLabel: string,
+        status: 'running' | 'done' | 'error' = 'running'
+      ) => {
+        if (!isManualDrive) return;
+        setBackupUploadProgress({
+          target: 'drive',
+          title: 'رفع النسخة إلى Google Drive',
+          active: status === 'running',
+          status,
+          percent,
+          currentStageLabel,
+          steps,
+        });
+      };
+
       try {
+        steps = updateStepList(steps, 'prepare', 'active', 'جارٍ تجميع البيانات وحساب SHA-256...');
+        emitDriveProgress(5, 'المرحلة 1/5: جارٍ تجهيز البيانات وحساب بصمة SHA-256...');
         const payload = buildCurrentPayload();
         const checksumSha256 = await computeBackupChecksumSha256(payload);
         payload.checksumSha256 = checksumSha256;
+        steps = updateStepList(steps, 'prepare', 'done', `${sumBackupCounts(payload.counts)} سجل جاهز`);
+
         const result = await uploadDataSnapshotToGoogleDrive({
-          uid,
+          uid: effectiveUid,
           payload,
           triggerType: trigger,
+          onProgress: (pct, stageLabel) => {
+            if (isManualDrive) {
+              setStatusMessage(stageLabel);
+              if (pct <= 15) {
+                steps = updateStepList(steps, 'folder', 'active', stageLabel);
+              } else if (pct <= 35) {
+                steps = updateStepList(steps, 'folder', 'done', 'تم التحقق من المجلد ✓');
+                steps = updateStepList(steps, 'compress', 'active', stageLabel);
+              } else if (pct < 96) {
+                steps = updateStepList(steps, 'folder', 'done', 'تم التحقق من المجلد ✓');
+                steps = updateStepList(steps, 'compress', 'done', 'تم ضغط الملف ✓');
+                steps = updateStepList(steps, 'upload', 'active', stageLabel);
+              } else {
+                steps = updateStepList(steps, 'upload', 'done', 'تم الرفع ✓');
+                steps = updateStepList(steps, 'finalize', 'active', stageLabel);
+              }
+              emitDriveProgress(pct, stageLabel);
+            }
+          },
         });
         setDriveMeta(result.meta);
-        setDriveBackups((prev) => [result.file, ...prev.filter((f) => f.id !== result.file.id)].slice(0, 30));
-        if (trigger === 'manual') {
-          setStatusMessage(`تم رفع النسخة إلى مجلد «محاسب AMH» على Google Drive (${result.file.name}) ✓`);
+        setDriveBackups((prev) => [result.file, ...prev.filter((f) => f.id !== result.file.id)].slice(0, 60));
+        if (isManualDrive) {
+          const pruneNote =
+            result.prunedCount && result.prunedCount > 0
+              ? ` · تم تنظيف ${result.prunedCount} نسخة قديمة`
+              : '';
+          const okMsg = `تم رفع النسخة إلى مجلد «${AMH_DRIVE_FOLDER_NAME}» على Google Drive (${result.file.name})${pruneNote} ✓`;
+          steps = updateStepList(steps, 'folder', 'done', 'تم التحقق من المجلد ✓');
+          steps = updateStepList(steps, 'compress', 'done', 'تم ضغط الملف ✓');
+          steps = updateStepList(steps, 'upload', 'done', 'تم الرفع ✓');
+          steps = updateStepList(steps, 'finalize', 'done', result.file.name);
+          setStatusMessage(okMsg);
+          emitDriveProgress(100, okMsg, 'done');
         }
         return true;
       } catch (err) {
         const needsAuth = Boolean((err as { needsAuth?: boolean } | null)?.needsAuth);
+        const msg = needsAuth
+          ? 'انتهت جلسة Google Drive — اضغط على «ربط Google Drive» لإعادة التفعيل.'
+          : err instanceof Error
+          ? err.message
+          : 'تعذر رفع النسخة إلى Google Drive.';
         if (needsAuth) {
           setDriveConnected(false);
-          setDriveError('انتهت جلسة Google Drive — اضغط على «ربط Google Drive» لإعادة التفعيل.');
-        } else {
-          setDriveError(
-            err instanceof Error ? err.message : 'تعذر رفع النسخة إلى Google Drive.'
-          );
+        }
+        setDriveError(msg);
+        if (isManualDrive) {
+          steps = updateStepList(steps, 'upload', 'error', msg);
+          emitDriveProgress(0, msg, 'error');
         }
         return false;
       } finally {
@@ -1627,12 +2183,8 @@ export function useDailyBackup(
       file: DriveBackupFileEntry,
       mode: BackupRestoreMode = 'smart_merge'
     ): Promise<RestoreWorkspaceStats | null> => {
-      if (isPhoneReadOnlyMode()) {
-        notifyPhoneReadOnlyBlocked();
-        setErrorMessage(PHONE_READ_ONLY_MESSAGE);
-        return null;
-      }
-      if (!uid || !file?.id) return null;
+      const effectiveUid = uid || 'amh_desktop_owner_workspace';
+      if (!effectiveUid || !file?.id) return null;
       setDriveBusy(true);
       setDriveError('');
       try {
@@ -1755,6 +2307,8 @@ export function useDailyBackup(
     driveBackups,
     driveMeta,
     driveError,
+    backupUploadProgress,
+    dismissBackupUploadProgress,
     connectGoogleDrive,
     uploadHourlyDriveBackupNow: () => uploadHourlyDriveBackupNow('manual'),
     refreshDriveBackups,

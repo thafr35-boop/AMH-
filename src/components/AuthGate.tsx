@@ -9,12 +9,14 @@ import {
   FileText,
   KeyRound,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   WifiOff,
   Wrench,
 } from 'lucide-react';
 import {
+  formatGoogleAuthErrorArabic,
   isDesktopLocalExe,
   isLocalhostMobileApp,
   isNativeMobileWebView,
@@ -25,7 +27,9 @@ import {
 import { isPhoneDevice } from '../lib/appMode';
 import { decodeDesktopPairingCode } from '../lib/desktopPairing';
 import {
+  focusDesktopExeWindow,
   launchExternalChromeAuth,
+  launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
@@ -34,6 +38,11 @@ import {
 import { saveCachedUserSession } from '../lib/offlineAuth';
 import { suppressBeforeUnloadTemporarily } from '../lib/navigationSafety';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
+import {
+  DesktopWindowControls,
+  startDesktopWindowDrag,
+  toggleDesktopWindowMaximize,
+} from './DesktopWindowControls';
 
 interface Props {
   bridgeAuthError?: string | null;
@@ -51,6 +60,8 @@ function loadPersistedBridgeSession(): MobileAuthBridgeSession | null {
       !parsed ||
       !parsed.bridgeOrigin ||
       !parsed.chromeFallbackUrl ||
+      !parsed.sid ||
+      !parsed.pollSecret ||
       Date.now() > Number(parsed.expiresAt || 0)
     ) {
       window.localStorage.removeItem(MOBILE_BRIDGE_STORAGE_KEY);
@@ -103,7 +114,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
   }, []);
 
   const completeLoginWithBridgeTokens = useCallback(
-    async (tokens: { idToken?: string; accessToken?: string }) => {
+    async (tokens: { idToken?: string; accessToken?: string; expiresInSec?: number }) => {
       if (completingRelayRef.current) return;
       if (!tokens.idToken && !tokens.accessToken) return;
       completingRelayRef.current = true;
@@ -112,13 +123,17 @@ export function AuthGate({ bridgeAuthError }: Props) {
       try {
         const cred = await signInWithGoogleTokens(
           tokens.idToken || null,
-          tokens.accessToken || null
+          tokens.accessToken || null,
+          tokens.expiresInSec || 3600
         );
         if (cred?.user) {
           saveCachedUserSession(cred.user);
         }
         setPairingSuccess('تم تسجيل الدخول وربط حسابك السحابي بنجاح! جارٍ فتح التطبيق...');
         updateActiveBridgeSession(null);
+        if (isSetupDesktop) {
+          void focusDesktopExeWindow();
+        }
         try {
           authPopupRef.current?.close();
         } catch {
@@ -126,12 +141,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
         }
         authPopupRef.current = null;
       } catch (signErr) {
-        const msg = signErr instanceof Error ? signErr.message : '';
-        setError(
-          msg
-            ? `تعذر تفعيل جلسة Google: ${msg}`
-            : 'تعذر تفعيل جلسة Google. أعد المحاولة مرة أخرى.'
-        );
+        setError(formatGoogleAuthErrorArabic(signErr));
         updateActiveBridgeSession(null);
       } finally {
         completingRelayRef.current = false;
@@ -139,7 +149,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
         setBusy(false);
       }
     },
-    [updateActiveBridgeSession]
+    [isSetupDesktop, updateActiveBridgeSession]
   );
 
   // Listen for instant postMessage token delivery from the HTTPS DesktopAuthBridge popup
@@ -147,7 +157,13 @@ export function AuthGate({ bridgeAuthError }: Props) {
     if (typeof window === 'undefined') return;
     const handleBridgeMessage = (event: MessageEvent) => {
       const data = event.data as
-        | { type?: string; idToken?: string; accessToken?: string; email?: string }
+        | {
+            type?: string;
+            idToken?: string;
+            accessToken?: string;
+            email?: string;
+            expiresInSec?: number;
+          }
         | null
         | undefined;
       if (!data || data.type !== 'AMH_AUTH_BRIDGE_TOKENS') return;
@@ -166,6 +182,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
         void completeLoginWithBridgeTokens({
           idToken: data.idToken,
           accessToken: data.accessToken,
+          expiresInSec: Number(data.expiresInSec) || 3600,
         });
       }
     };
@@ -188,6 +205,8 @@ export function AuthGate({ bridgeAuthError }: Props) {
         return;
       }
       if (!activeBridgeSession.sid || !activeBridgeSession.pollSecret) {
+        updateActiveBridgeSession(null);
+        setBusy(false);
         return;
       }
       try {
@@ -264,47 +283,49 @@ export function AuthGate({ bridgeAuthError }: Props) {
     setError(null);
     setBusy(true);
 
-    // Open popup synchronously inside user click gesture so Edge/Chrome never block it
-    let popup: Window | null = null;
-    try {
-      popup = window.open(
-        'about:blank',
-        'amh_desktop_google_auth',
-        'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
-      );
-      if (popup) {
-        authPopupRef.current = popup;
-        try {
-          popup.document.write(
-            '<!doctype html><html lang="ar" dir="rtl"><body style="margin:0;background:#111214;color:#F0CF65;font-family:Tahoma,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;"><div style="text-align:center"><h2>AMH السحابي</h2><p style="color:#cbd5e1;font-size:14px;">جارٍ فتح بوابة تسجيل الدخول عبر Google...</p></div></body></html>'
-          );
-          popup.document.close();
-        } catch {
-          // Ignore document write errors
-        }
-      }
-    } catch {
-      popup = null;
-    }
-
     try {
       const session = await startDesktopAuthBridgeSession(forceAccountPicker);
       updateActiveBridgeSession(session);
 
+      // Prefer native EXE external system-browser launcher (avoids WebView2/popup blocks & keeps EXE open)
+      const openedExternally = await launchExternalDesktopBrowserAuth(session.chromeFallbackUrl);
+      if (openedExternally) {
+        return;
+      }
+
+      let popup: Window | null = null;
+      try {
+        popup = window.open(
+          session.chromeFallbackUrl,
+          'amh_desktop_google_auth',
+          'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+        );
+      } catch {
+        popup = null;
+      }
+
       if (popup && !popup.closed) {
-        popup.location.href = session.chromeFallbackUrl;
-        popup.focus();
+        authPopupRef.current = popup;
+        try {
+          popup.focus();
+        } catch {
+          // Ignore focus errors
+        }
+        return;
+      }
+
+      // If popup was blocked and native launcher isn't available, keep pairing/copy-link box visible;
+      // only navigate the current window if there is no relay session id to poll.
+      if (session.sid && session.pollSecret) {
+        setShowPairingBox(true);
+        setError(
+          'تعذر فتح المتصفح تلقائياً. اضغط «نسخ الرابط» بالأسفل وافتحه في Chrome/Edge لإتمام الدخول وسيعود الحساب تلقائياً.'
+        );
       } else {
-        // If popup was blocked, navigate directly (DesktopAuthBridge returns straight back to localhost:45731 with hash tokens)
         suppressBeforeUnloadTemporarily(6000);
         window.location.href = session.chromeFallbackUrl;
       }
     } catch (err) {
-      try {
-        popup?.close();
-      } catch {
-        // Ignore
-      }
       const msg = err instanceof Error ? err.message : '';
       setShowPairingBox(true);
       setError(
@@ -332,6 +353,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
         saveCachedUserSession(cred.user);
       }
     } catch (err) {
+      setError(formatGoogleAuthErrorArabic(err));
       const msg = err instanceof Error ? err.message : '';
       if (
         /unauthorized-domain|operation-not-allowed|internal-error|disallowed_useragent|popup-blocked|operation-not-supported/i.test(
@@ -339,15 +361,6 @@ export function AuthGate({ bridgeAuthError }: Props) {
         )
       ) {
         setShowPairingBox(true);
-        setError(
-          isMobileApp || isPhone
-            ? 'متصفح التطبيق الداخلي منع نافذة Google المباشرة. اضغط زر «تسجيل الدخول عبر Chrome» بالأسفل لإتمام الربط السحابي تلقائياً.'
-            : 'تعذر فتح نافذة Google المباشرة على هذا النطاق المحلي. اضغط زر «فتح نافذة Google السحابية الآمنة» أدناه أو استخدم رمز الربط AMH-PAIR.'
-        );
-      } else if (/popup-closed-by-user|cancelled-popup-request/i.test(msg)) {
-        setError('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية. اضغط مرة أخرى للمحاولة.');
-      } else {
-        setError(msg || 'تعذر تسجيل الدخول عبر حساب Google. حاول مجدداً.');
       }
     } finally {
       setBusy(false);
@@ -445,8 +458,17 @@ export function AuthGate({ bridgeAuthError }: Props) {
   const isWaitingDesktopBridge = activeBridgeSession?.clientType === 'windows-exe';
 
   return (
-    <div className="min-h-screen bg-[#111214] flex flex-col justify-between" dir="rtl">
-      <header className="border-b border-[#D4AF37]/30 bg-[#181A1E]">
+    <div className="min-h-screen bg-[#0B0D11] flex flex-col justify-between" dir="rtl">
+      <header
+        onMouseDown={startDesktopWindowDrag}
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (!target?.closest('button, a, input, select, textarea, [data-no-drag]')) {
+            toggleDesktopWindowMaximize();
+          }
+        }}
+        className="border-b border-white/[0.08] bg-[#12161F]/95 backdrop-blur-md"
+      >
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-lg btn-gold flex items-center justify-center font-mono font-extrabold text-sm tracking-tight shrink-0">
@@ -456,39 +478,42 @@ export function AuthGate({ bridgeAuthError }: Props) {
               <span className="font-display text-sm sm:text-lg font-bold text-[#F0CF65] block leading-tight truncate">
                 AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها
               </span>
-              <span className="text-[11px] text-slate-400 block truncate">
+              <span className="text-[11px] text-[#9BA2B0] block truncate">
                 النظام المحاسبي السحابي المتكامل
               </span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => handlePrimaryLogin(false)}
-            disabled={busy || pairingBusy || !isOnline}
-            className="btn-gold px-4 py-2 text-xs sm:text-sm rounded-xl transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
-          >
-            {busy ? 'جارٍ الدخول...' : 'دخول Google السحابي'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handlePrimaryLogin(false)}
+              disabled={busy || pairingBusy || !isOnline}
+              className="btn-gold px-4 py-2 text-xs sm:text-sm rounded-xl transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {busy ? 'جارٍ الدخول...' : 'دخول Google السحابي'}
+            </button>
+            <DesktopWindowControls />
+          </div>
         </div>
       </header>
 
       <main className="amh-tab-reveal max-w-6xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
         {/* Login Card FIRST on Mobile */}
         <div className="lg:col-span-5 order-1 lg:order-2">
-          <div className="amh-card border rounded-2xl p-4 sm:p-6 space-y-3.5 shadow-2xl">
+          <div className="bg-[#12161F] border border-white/[0.08] rounded-2xl p-5 sm:p-6 space-y-3.5 shadow-[0_20px_50px_-14px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.05)]">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#D9B23B]/15 border border-[#D9B23B]/40 text-[#D9B23B] flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#E5C158] flex items-center justify-center shrink-0">
                 <Cloud className="w-5 h-5" />
               </div>
               <div className="space-y-1 min-w-0">
-                <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 leading-tight">
+                <h2 className="font-display text-lg sm:text-xl font-bold text-[#F8F9FA] leading-tight">
                   {isMobileApp
                     ? 'الدخول السحابي — تطبيق الهاتف'
                     : isEmbeddedDesktop
                     ? 'الدخول السحابي — نسخة الكمبيوتر'
                     : 'تسجيل الدخول السحابي إلى AMH'}
                 </h2>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-[#9BA2B0] leading-relaxed">
                   {isMobileApp
                     ? 'سجّل الدخول بحساب Google عبر Chrome لفتح بياناتك السحابية ومزامنتها لحظياً مع الكمبيوتر.'
                     : 'سجّل الدخول بحساب Google للوصول المباشر إلى قاعدة البيانات السحابية الموحدة بين الهاتف والكمبيوتر.'}
@@ -497,8 +522,8 @@ export function AuthGate({ bridgeAuthError }: Props) {
             </div>
 
             {!isOnline && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
-                <WifiOff className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 flex items-start gap-2">
+                <WifiOff className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                 <span>
                   الجهاز غير متصل بالإنترنت حالياً. يرجى الاتصال بالإنترنت للوصول إلى البيانات السحابية.
                 </span>
@@ -507,16 +532,16 @@ export function AuthGate({ bridgeAuthError }: Props) {
 
             {/* Waiting for Cloud Bridge Banner (Desktop Setup EXE & Android APK) */}
             {activeBridgeSession && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 space-y-2">
-                <div className="flex items-center gap-2 font-bold text-emerald-800">
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0 text-emerald-600" />
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-100 space-y-2.5">
+                <div className="flex items-center gap-2 font-bold text-emerald-300">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 text-emerald-400" />
                   <span>
                     {isWaitingDesktopBridge
                       ? 'بانتظار إتمام تسجيل الدخول في نافذة Google...'
                       : 'بانتظار إتمام تسجيل الدخول في متصفح Chrome...'}
                   </span>
                 </div>
-                <p className="text-[11px] text-emerald-900 leading-relaxed">
+                <p className="text-[11px] text-[#D5D9E2] leading-relaxed">
                   {isWaitingDesktopBridge
                     ? 'اختر حساب Google في النافذة المفتوحة (أو انسخ الرابط وافتحه في متصفحك Chrome/Edge) وسيُفتح حسابك هنا تلقائياً خلال ثانية.'
                     : 'أكمل اختيار حسابك في Chrome ثم ارجع إلى هذا التطبيق وسيتم فتح حسابك السحابي تلقائياً خلال لحظة.'}
@@ -526,8 +551,18 @@ export function AuthGate({ bridgeAuthError }: Props) {
                     <>
                       <button
                         type="button"
-                        onClick={() => void handleOpenDesktopAuthBridge(false)}
-                        className="flex-1 py-2 px-3 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5"
+                        onClick={() => {
+                          if (activeBridgeSession?.chromeFallbackUrl) {
+                            void launchExternalDesktopBrowserAuth(
+                              activeBridgeSession.chromeFallbackUrl
+                            ).then((opened) => {
+                              if (!opened) void handleOpenDesktopAuthBridge(false);
+                            });
+                          } else {
+                            void handleOpenDesktopAuthBridge(false);
+                          }
+                        }}
+                        className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                       >
                         <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                         <span>إعادة فتح نافذة Google</span>
@@ -535,10 +570,10 @@ export function AuthGate({ bridgeAuthError }: Props) {
                       <button
                         type="button"
                         onClick={() => void handleCopyBridgeUrl()}
-                        className="py-2 px-2.5 bg-white border border-emerald-300 text-emerald-900 rounded-lg text-[11px] font-bold inline-flex items-center gap-1"
+                        className="py-2 px-2.5 bg-[#171C28] hover:bg-[#1E2434] border border-emerald-500/35 text-emerald-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
                       >
                         {copiedBridgeUrl ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-700" />
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
@@ -549,7 +584,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                     <button
                       type="button"
                       onClick={() => launchExternalChromeAuth(activeBridgeSession)}
-                      className="flex-1 py-2 px-3 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5"
+                      className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                     >
                       <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                       <span>إعادة فتح Chrome</span>
@@ -561,7 +596,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                       updateActiveBridgeSession(null);
                       setBusy(false);
                     }}
-                    className="py-2 px-2.5 bg-white border border-emerald-300 text-emerald-900 rounded-lg text-[11px] font-bold"
+                    className="py-2 px-2.5 bg-[#171C28] hover:bg-[#1E2434] border border-white/[0.12] text-[#D5D9E2] rounded-lg text-[11px] font-bold transition-colors"
                   >
                     إلغاء الانتظار
                   </button>
@@ -587,8 +622,11 @@ export function AuthGate({ bridgeAuthError }: Props) {
             ) : (
               <button
                 type="button"
-                onClick={() => handlePrimaryLogin(false)}
-                disabled={busy || pairingBusy || !isOnline}
+                onClick={() => {
+                  setError(null);
+                  handlePrimaryLogin(false);
+                }}
+                disabled={pairingBusy || !isOnline || (busy && !activeBridgeSession)}
                 className="w-full min-h-[46px] py-2.5 px-4 btn-gold rounded-xl text-sm font-extrabold transition-all flex items-center justify-center gap-3 disabled:opacity-60 shadow-sm"
               >
                 <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -598,57 +636,72 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   />
                 </svg>
                 <span>
-                  {busy ? 'جارٍ الاتصال بالسحابة...' : 'تسجيل الدخول بحساب Google السحابي'}
+                  {activeBridgeSession
+                    ? 'إعادة فتح نافذة Google لإكمال الدخول'
+                    : busy
+                      ? 'جارٍ الاتصال بالسحابة...'
+                      : 'تسجيل الدخول بحساب Google السحابي'}
                 </span>
               </button>
             )}
 
             {error && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 leading-relaxed space-y-2">
+              <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 leading-relaxed space-y-2.5">
                 <div>{error}</div>
-                {(isMobileApp || isPhone) && isOnline ? (
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => void handleOpenMobileChromeAuthBridge(false)}
-                    className="w-full py-2 px-3 btn-gold rounded-lg text-xs font-extrabold transition-colors flex items-center justify-center gap-1.5"
+                    disabled={busy || pairingBusy || !isOnline}
+                    onClick={() => handlePrimaryLogin(false)}
+                    className="flex-1 py-2 px-3 btn-gold rounded-lg text-xs font-extrabold transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                   >
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    <span>تسجيل الدخول عبر متصفح الهاتف (Chrome)</span>
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>إعادة المحاولة</span>
                   </button>
-                ) : (
-                  isEmbeddedDesktop &&
-                  isOnline && (
+                  {isEmbeddedDesktop && isOnline && (
                     <button
                       type="button"
+                      disabled={busy || pairingBusy}
                       onClick={() => void handleOpenDesktopAuthBridge(false)}
-                      className="w-full py-2 px-3 btn-gold rounded-lg text-xs font-extrabold transition-colors flex items-center justify-center gap-1.5"
+                      className="flex-1 py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
                     >
                       <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      <span>فتح نافذة Google السحابية الآمنة</span>
+                      <span>فتح نافذة Google الآمنة</span>
                     </button>
-                  )
-                )}
+                  )}
+                  {(isMobileApp || isPhone) && isOnline && (
+                    <button
+                      type="button"
+                      disabled={busy || pairingBusy}
+                      onClick={() => void handleOpenMobileChromeAuthBridge(false)}
+                      className="flex-1 py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      <span>فتح Chrome</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
             {pairingSuccess && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>{pairingSuccess}</span>
               </div>
             )}
 
             {/* Cloud Sync Pairing Box (AMH-PAIR) */}
             {showPairingBox && (
-              <div className="p-3 rounded-xl amh-card-sub border space-y-2">
-                <form onSubmit={(e) => void handlePairingSignIn(e)} className="space-y-2">
+              <div className="p-3.5 rounded-xl bg-[#171C28] border border-white/[0.07] space-y-2.5">
+                <form onSubmit={(e) => void handlePairingSignIn(e)} className="space-y-2.5">
                   <div className="flex items-start gap-2">
-                    <KeyRound className="w-4 h-4 text-[#D9B23B] shrink-0 mt-0.5" />
+                    <KeyRound className="w-4 h-4 text-[#E5C158] shrink-0 mt-0.5" />
                     <div className="space-y-0.5">
-                      <div className="text-xs font-bold text-slate-900">
+                      <div className="text-xs font-bold text-[#F8F9FA]">
                         الدخول السريع برمز الربط السحابي (AMH-PAIR)
                       </div>
-                      <p className="text-[11px] text-slate-600 leading-snug">
+                      <p className="text-[11px] text-[#9BA2B0] leading-snug">
                         {isMobileApp
                           ? 'إذا لم يفتح تلقائياً من Chrome، الصق رمز الربط السحابي هنا:'
                           : 'أنشئ رمز ربط من جهازك الآخر ثم الصقه هنا لتفعيل حسابك السحابي:'}
@@ -662,7 +715,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                     value={pairingCode}
                     onChange={(e) => setPairingCode(e.target.value)}
                     placeholder="AMH-PAIR-..."
-                    className="w-full px-3 py-2 text-xs font-mono-num rounded-lg border resize-none"
+                    className="w-full px-3 py-2 text-xs font-mono-num rounded-lg border border-white/[0.1] bg-[#0B0D11] text-[#F8F9FA] resize-none"
                   />
 
                   <button
@@ -685,7 +738,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   type="button"
                   onClick={() => handlePrimaryLogin(true)}
                   disabled={pairingBusy}
-                  className="text-xs text-slate-500 hover:text-[#D9B23B] underline disabled:opacity-50"
+                  className="text-xs text-[#9BA2B0] hover:text-[#E5C158] underline disabled:opacity-50 transition-colors"
                 >
                   استخدام حساب Google آخر
                 </button>
@@ -694,32 +747,32 @@ export function AuthGate({ bridgeAuthError }: Props) {
                 <button
                   type="button"
                   onClick={() => setShowPairingBox(true)}
-                  className="text-xs text-[#D9B23B] hover:underline font-bold"
+                  className="text-xs text-[#E5C158] hover:underline font-bold"
                 >
                   الدخول برمز الربط (AMH-PAIR)
                 </button>
               )}
             </div>
 
-            <div className="pt-2.5 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-              <span>بيانات سحابية فقط</span>
+            <div className="pt-2.5 border-t border-white/[0.07] text-xs text-[#9BA2B0] flex items-center justify-between">
+              <span>واجهة محلية 100%</span>
               <span>·</span>
-              <span>تطابق لحظي بين الهاتف والكمبيوتر</span>
+              <span>بيانات سحابية متطابقة بين الهاتف والكمبيوتر</span>
             </div>
           </div>
         </div>
 
         {/* Capabilities Column SECOND on Mobile */}
         <div className="lg:col-span-7 order-2 lg:order-1 space-y-5">
-          <p className="text-sm font-semibold text-[#F0CF65]">
-            نظام محاسبي سحابي متكامل لقطاع الهواتف الذكية وتحصيل الديون
+          <p className="text-sm font-semibold text-[#E5C158]">
+            نظام محاسبي متكامل لقطاع الهواتف الذكية وتحصيل الديون
           </p>
-          <h1 className="font-display text-2xl sm:text-4xl font-bold text-[#F3EFE6] leading-snug">
+          <h1 className="font-display text-2xl sm:text-4xl font-bold text-[#F8F9FA] leading-snug">
             إدارة سحابية دقيقة للمحاسبة، الفوترة، السندات، وتحصيل الديون
           </h1>
-          <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-2xl">
-            يوفر نظام <strong className="text-[#F0CF65] font-semibold">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</strong> تجربة
-            سلسة ومخصصة لكل من الهاتف والكمبيوتر مع حفظ سحابي موحد وفوري.
+          <p className="text-sm sm:text-base text-[#D5D9E2] leading-relaxed max-w-2xl">
+            يوفر نظام <strong className="text-[#E5C158] font-semibold">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</strong> واجهة
+            تنفيذية فورية مدمجة بالكامل على الكمبيوتر مع مزامنة بيانات سحابية موحدة ولحظية.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
@@ -728,13 +781,13 @@ export function AuthGate({ bridgeAuthError }: Props) {
               return (
                 <div
                   key={cap.title}
-                  className="amh-interactive-card bg-[#181A1E] border border-[#343842] hover:border-[#D9B23B]/55 rounded-xl p-4 space-y-1.5"
+                  className="amh-interactive-card bg-[#12161F] border border-white/[0.08] hover:border-[#D4AF37]/45 rounded-xl p-4 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
                 >
-                  <div className="flex items-center gap-2 text-[#F3EFE6] font-semibold text-sm">
-                    <Icon className="w-4 h-4 text-[#F0CF65] shrink-0" />
+                  <div className="flex items-center gap-2 text-[#F8F9FA] font-semibold text-sm">
+                    <Icon className="w-4 h-4 text-[#E5C158] shrink-0" />
                     <span>{cap.title}</span>
                   </div>
-                  <p className="text-xs text-slate-400 leading-relaxed">{cap.desc}</p>
+                  <p className="text-xs text-[#9BA2B0] leading-relaxed">{cap.desc}</p>
                 </div>
               );
             })}
@@ -742,8 +795,8 @@ export function AuthGate({ bridgeAuthError }: Props) {
         </div>
       </main>
 
-      <footer className="border-t border-[#343842] bg-[#181A1E]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 text-xs text-slate-400 flex items-center justify-between gap-2">
+      <footer className="border-t border-white/[0.07] bg-[#12161F]">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 text-xs text-[#9BA2B0] flex items-center justify-between gap-2">
           <span className="truncate">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</span>
           <span className="font-mono-num shrink-0">2026</span>
         </div>

@@ -8,7 +8,7 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 function resolveLiveSetupVersion(): { short: string; quad: string; major: number; minor: number } {
-  let shortVer = '2.35.0';
+  let shortVer = '2.51.0';
   try {
     const metaPath = path.join(ROOT_DIR, 'version-meta.json');
     if (fs.existsSync(metaPath)) {
@@ -732,7 +732,7 @@ export function buildInstalledLauncherExe(
   const sEdgeProfile = allocRdata(encodeUtf16LeNull('%LOCALAPPDATA%\\AMH-Edge-Direct'), 2);
   const sArgsPrefix = allocRdata(
     encodeUtf16LeNull(
-      `--disable-features=BlockInsecurePrivateNetworkRequests --disable-background-timer-throttling --disable-renderer-backgrounding --window-size=1366,860 --start-maximized --user-data-dir="`
+      `--disable-features=BlockInsecurePrivateNetworkRequests --disable-background-timer-throttling --disable-renderer-backgrounding --enable-gpu-rasterization --ignore-gpu-blocklist --window-size=1366,860 --start-maximized --user-data-dir="`
     ),
     2
   );
@@ -2316,6 +2316,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Printing;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -2346,6 +2347,403 @@ public class AMHLocalUiServer {
   [DllImport("winspool.drv", EntryPoint = "WritePrinter")]
   private static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, out int dwWritten);
 
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+  private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")]
+  private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")]
+  private static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")]
+  private static extern int GetWindowTextLengthW(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  private static extern bool AllowSetForegroundWindow(int dwProcessId);
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")]
+  private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")]
+  private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")]
+  private static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")]
+  private static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  private static extern bool IsZoomed(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")]
+  private static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  private static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")]
+  private static extern bool ReleaseCapture();
+  [DllImport("user32.dll")]
+  private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")]
+  private static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
+  [DllImport("user32.dll")]
+  private static extern bool GetWindowRect(IntPtr hWnd, out WINRECT lpRect);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")]
+  private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+  [DllImport("user32.dll")]
+  private static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")]
+  private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+  [DllImport("gdi32.dll")]
+  private static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+  [DllImport("gdi32.dll")]
+  private static extern bool DeleteObject(IntPtr hObject);
+  [DllImport("user32.dll")]
+  private static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")]
+  private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")]
+  private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("dwmapi.dll")]
+  private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+  private static bool _dpiInitAttempted = false;
+  private static void EnsureDpiAware() {
+    if (_dpiInitAttempted) return;
+    _dpiInitAttempted = true;
+    try {
+      // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+      if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+    } catch {}
+    try {
+      SetProcessDPIAware();
+    } catch {}
+  }
+
+  private static IntPtr EnterPerMonitorV2Dpi() {
+    EnsureDpiAware();
+    try {
+      return SetThreadDpiAwarenessContext(new IntPtr(-4));
+    } catch {
+      return IntPtr.Zero;
+    }
+  }
+
+  private static void LeavePerMonitorV2Dpi(IntPtr prevCtx) {
+    if (prevCtx == IntPtr.Zero) return;
+    try {
+      SetThreadDpiAwarenessContext(prevCtx);
+    } catch {}
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct WINRECT {
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct MONITORINFO {
+    public int cbSize;
+    public WINRECT rcMonitor;
+    public WINRECT rcWork;
+    public uint dwFlags;
+  }
+
+  private WINRECT _savedWinRect;
+  private bool _hasSavedWinRect = false;
+  private int _croppedTopPx = 0;
+  private bool _isVirtualMaximized = true;
+  private bool _hasClientWorkArea = false;
+  private WINRECT _clientWorkArea;
+
+  private static bool IsAmhWindowTitle(string title) {
+    if (string.IsNullOrEmpty(title)) return false;
+    if (title.IndexOf("تأكيد تسجيل الدخول", StringComparison.OrdinalIgnoreCase) >= 0 ||
+        title.IndexOf("تم تسجيل الدخول", StringComparison.OrdinalIgnoreCase) >= 0) {
+      return false;
+    }
+    return title.IndexOf("عبدالرحمن ظافر", StringComparison.OrdinalIgnoreCase) >= 0 ||
+           title.IndexOf("AMH —", StringComparison.OrdinalIgnoreCase) >= 0 ||
+           title.IndexOf("AMH للمحاسبة", StringComparison.OrdinalIgnoreCase) >= 0;
+  }
+
+  private static IntPtr FindAmhWindowHandle() {
+    try {
+      IntPtr target = FindWindowW("AMHAccountingCppHostWnd", null);
+      if (target != IntPtr.Zero && IsWindowVisible(target)) return target;
+
+      IntPtr foundByEnum = IntPtr.Zero;
+      EnumWindows((hWnd, lParam) => {
+        try {
+          if (!IsWindowVisible(hWnd)) return true;
+          StringBuilder clsSb = new StringBuilder(128);
+          int clsLen = GetClassNameW(hWnd, clsSb, clsSb.Capacity);
+          string cls = clsLen > 0 ? clsSb.ToString() : "";
+          bool isHostClass =
+            string.Equals(cls, "AMHAccountingCppHostWnd", StringComparison.Ordinal) ||
+            cls.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+          if (!isHostClass) return true;
+          int tLen = GetWindowTextLengthW(hWnd);
+          if (tLen <= 0 || tLen > 512) return true;
+          StringBuilder tSb = new StringBuilder(tLen + 2);
+          if (GetWindowTextW(hWnd, tSb, tSb.Capacity) <= 0) return true;
+          if (IsAmhWindowTitle(tSb.ToString())) {
+            foundByEnum = hWnd;
+            return false;
+          }
+        } catch {}
+        return true;
+      }, IntPtr.Zero);
+      if (foundByEnum != IntPtr.Zero) return foundByEnum;
+
+      string[] procNames = new string[] { "AMH-Accounting", "msedge", "chrome", "brave" };
+      foreach (string pn in procNames) {
+        Process[] procs = null;
+        try { procs = Process.GetProcessesByName(pn); } catch { continue; }
+        foreach (Process p in procs) {
+          try {
+            if (p.MainWindowHandle != IntPtr.Zero && IsAmhWindowTitle(p.MainWindowTitle)) {
+              return p.MainWindowHandle;
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return IntPtr.Zero;
+  }
+
+  private static bool IsNativeCppHostWindow(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+    try {
+      StringBuilder sb = new StringBuilder(128);
+      int len = GetClassNameW(hWnd, sb, sb.Capacity);
+      if (len > 0 && string.Equals(sb.ToString(), "AMHAccountingCppHostWnd", StringComparison.Ordinal)) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  private static int EstimateChromiumCaptionPx() {
+    try {
+      int cap = GetSystemMetrics(4);      // SM_CYCAPTION
+      int frame = GetSystemMetrics(33);   // SM_CYSIZEFRAME
+      int pad = GetSystemMetrics(92);     // SM_CXPADDEDBORDER
+      int total = cap + frame + pad + 1;
+      if (total < 32) total = 32;
+      if (total > 80) total = 80;
+      return total;
+    } catch {
+      return 33;
+    }
+  }
+
+  private static void ApplyWindowCropRegion(IntPtr target, int width, int height, int topCrop) {
+    if (target == IntPtr.Zero || width <= 0 || height <= 0) return;
+    try {
+      if (topCrop > 0 && topCrop < height - 100) {
+        IntPtr hRgn = CreateRectRgn(0, topCrop, width, height);
+        if (hRgn != IntPtr.Zero) {
+          if (SetWindowRgn(target, hRgn, true) == 0) {
+            DeleteObject(hRgn);
+          }
+        }
+      } else {
+        SetWindowRgn(target, IntPtr.Zero, true);
+      }
+    } catch {}
+  }
+
+  private void ApplyFramelessObsidianWindow(IntPtr target, bool snapToWorkArea, int requestedTopCrop) {
+    if (target == IntPtr.Zero) return;
+    IntPtr prevDpi = EnterPerMonitorV2Dpi();
+    try {
+      int useDark = 1;
+      if (DwmSetWindowAttribute(target, 20, ref useDark, 4) != 0) {
+        DwmSetWindowAttribute(target, 19, ref useDark, 4);
+      }
+      int cornerPref = 2; // DWMWCP_ROUND
+      DwmSetWindowAttribute(target, 33, ref cornerPref, 4);
+      int borderCol = 0x001D313A; // #3A311D in BGR
+      DwmSetWindowAttribute(target, 34, ref borderCol, 4);
+      int captionCol = 0x001F1612; // #12161F in BGR
+      DwmSetWindowAttribute(target, 35, ref captionCol, 4);
+      int textCol = 0x007BD8F4; // #F4D87B in BGR
+      DwmSetWindowAttribute(target, 36, ref textCol, 4);
+
+      if (IsNativeCppHostWindow(target)) {
+        const int GWL_STYLE_CPP = -16;
+        const int WS_CAPTION_CPP = 0x00C00000;
+        int cStyle = GetWindowLongW(target, GWL_STYLE_CPP);
+        int cNext = cStyle & ~WS_CAPTION_CPP;
+        if (cNext != cStyle) SetWindowLongW(target, GWL_STYLE_CPP, cNext);
+        _croppedTopPx = 0;
+        SetWindowRgn(target, IntPtr.Zero, true);
+        SetWindowPos(target, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
+        return;
+      }
+
+      // Chromium --app= window on Windows 10/11 still draws its own white client-side caption bar
+      // even after removing WS_CAPTION. Unmaximize, strip WS_CAPTION|WS_BORDER|WS_THICKFRAME
+      // while explicitly preserving WS_MINIMIZEBOX|WS_SYSMENU so taskbar minimize/restore works cleanly.
+      if (IsZoomed(target)) {
+        ShowWindow(target, 9); // SW_RESTORE
+      }
+
+      const int GWL_STYLE = -16;
+      const int WS_CAPTION = 0x00C00000;
+      const int WS_BORDER = 0x00800000;
+      const int WS_THICKFRAME = 0x00040000;
+      const int WS_SYSMENU = 0x00080000;
+      const int WS_MINIMIZEBOX = 0x00020000;
+      int style = GetWindowLongW(target, GWL_STYLE);
+      int nextStyle = (style & ~(WS_CAPTION | WS_BORDER | WS_THICKFRAME)) | WS_SYSMENU | WS_MINIMIZEBOX;
+      if (nextStyle != style) {
+        SetWindowLongW(target, GWL_STYLE, nextStyle);
+      }
+
+      int topCrop = requestedTopCrop > 0
+        ? Math.Max(20, Math.Min(96, requestedTopCrop))
+        : (_croppedTopPx > 0 ? _croppedTopPx : EstimateChromiumCaptionPx());
+      _croppedTopPx = topCrop;
+
+      WINRECT work;
+      if (snapToWorkArea && TryGetMonitorWorkArea(target, out work)) {
+        int ww = work.Right - work.Left;
+        int wh = (work.Bottom - work.Top) + topCrop;
+        SetWindowPos(target, IntPtr.Zero, work.Left, work.Top - topCrop, ww, wh, 0x0020 | 0x0004 | 0x0040);
+        WINRECT actual;
+        if (GetWindowRect(target, out actual) && (actual.Right - actual.Left) > 200 && (actual.Bottom - actual.Top) > 200) {
+          ApplyWindowCropRegion(target, actual.Right - actual.Left, actual.Bottom - actual.Top, topCrop);
+        } else {
+          ApplyWindowCropRegion(target, ww, wh, topCrop);
+        }
+        _isVirtualMaximized = true;
+        return;
+      }
+
+      WINRECT cur;
+      if (GetWindowRect(target, out cur)) {
+        int cw = cur.Right - cur.Left;
+        int ch = cur.Bottom - cur.Top;
+        SetWindowPos(target, IntPtr.Zero, cur.Left, cur.Top, cw, ch, 0x0020 | 0x0004 | 0x0040);
+        WINRECT actual;
+        if (GetWindowRect(target, out actual) && (actual.Right - actual.Left) > 200 && (actual.Bottom - actual.Top) > 200) {
+          ApplyWindowCropRegion(target, actual.Right - actual.Left, actual.Bottom - actual.Top, topCrop);
+        } else {
+          ApplyWindowCropRegion(target, cw, ch, topCrop);
+        }
+      } else {
+        SetWindowPos(target, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
+      }
+    } catch {} finally {
+      LeavePerMonitorV2Dpi(prevDpi);
+    }
+  }
+
+  private bool TryGetMonitorWorkArea(IntPtr hWnd, out WINRECT work) {
+    IntPtr prevDpi = EnterPerMonitorV2Dpi();
+    work = new WINRECT();
+    bool gotNative = false;
+    try {
+      IntPtr hMon = MonitorFromWindow(hWnd, 2); // MONITOR_DEFAULTTONEAREST
+      if (hMon != IntPtr.Zero) {
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+        if (GetMonitorInfoW(hMon, ref mi)) {
+          work = mi.rcWork;
+          gotNative = (work.Right - work.Left) > 200 && (work.Bottom - work.Top) > 200;
+        }
+      }
+    } catch {} finally {
+      LeavePerMonitorV2Dpi(prevDpi);
+    }
+
+    // If PowerShell DPI virtualization returns a smaller logical work area than Chromium's
+    // PerMonitorV2 physical work area (e.g. 125%/150% Windows scaling), use the real physical bounds.
+    if (_hasClientWorkArea) {
+      int cw = _clientWorkArea.Right - _clientWorkArea.Left;
+      int ch = _clientWorkArea.Bottom - _clientWorkArea.Top;
+      int nw = work.Right - work.Left;
+      int nh = work.Bottom - work.Top;
+      if (!gotNative || cw > nw + 24 || ch > nh + 24) {
+        work = _clientWorkArea;
+        return true;
+      }
+    }
+    return gotNative;
+  }
+
+  private bool IsWindowFrameless(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+    if (IsNativeCppHostWindow(hWnd)) return true;
+    const int GWL_STYLE = -16;
+    const int WS_CAPTION = 0x00C00000;
+    const int WS_THICKFRAME = 0x00040000;
+    int style = GetWindowLongW(hWnd, GWL_STYLE);
+    return (style & WS_CAPTION) != WS_CAPTION && (style & WS_THICKFRAME) != WS_THICKFRAME && _croppedTopPx > 0;
+  }
+
+  private bool IsWindowFillingWorkArea(IntPtr hWnd) {
+    if (IsNativeCppHostWindow(hWnd)) {
+      return IsZoomed(hWnd);
+    }
+    IntPtr prevDpi = EnterPerMonitorV2Dpi();
+    try {
+      WINRECT rc, work;
+      if (!GetWindowRect(hWnd, out rc) || !TryGetMonitorWorkArea(hWnd, out work)) return _isVirtualMaximized;
+      return Math.Abs(rc.Left - work.Left) <= 16 &&
+             Math.Abs((rc.Top + _croppedTopPx) - work.Top) <= 18 &&
+             Math.Abs((rc.Right - rc.Left) - (work.Right - work.Left)) <= 24 &&
+             Math.Abs((rc.Bottom - rc.Top - _croppedTopPx) - (work.Bottom - work.Top)) <= 24;
+    } finally {
+      LeavePerMonitorV2Dpi(prevDpi);
+    }
+  }
+
+  private static bool BringAmhWindowToFront() {
+    try {
+      IntPtr target = FindAmhWindowHandle();
+      if (target == IntPtr.Zero) return false;
+      try { AllowSetForegroundWindow(-1); } catch {}
+      if (IsIconic(target)) {
+        ShowWindow(target, 9); // SW_RESTORE
+      } else {
+        ShowWindow(target, 5); // SW_SHOW
+      }
+      uint fgPid = 0;
+      IntPtr fgWnd = GetForegroundWindow();
+      uint fgTid = fgWnd != IntPtr.Zero ? GetWindowThreadProcessId(fgWnd, out fgPid) : 0;
+      uint curTid = GetCurrentThreadId();
+      bool attached = false;
+      try {
+        if (fgTid != 0 && fgTid != curTid) {
+          attached = AttachThreadInput(curTid, fgTid, true);
+        }
+        SetWindowPos(target, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); // HWND_TOPMOST
+        SetWindowPos(target, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); // HWND_NOTOPMOST
+        BringWindowToTop(target);
+        SetForegroundWindow(target);
+      } finally {
+        if (attached) {
+          try { AttachThreadInput(curTid, fgTid, false); } catch {}
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private readonly string _appDir;
   private readonly string _downloadsDir;
   private string _cloudOrigin;
@@ -2353,6 +2751,110 @@ public class AMHLocalUiServer {
   private readonly string _dataDir;
   private readonly string _backupsDir;
   private readonly string _dbFilePath;
+  private sealed class AuthBridgeEntry {
+    public string PollSecret;
+    public long ExpiresAtMs;
+    public bool Ready;
+    public string IdToken;
+    public string AccessToken;
+    public string Email;
+  }
+
+  private readonly object _authBridgeLock = new object();
+  private readonly Dictionary<string, AuthBridgeEntry> _authBridgeSessions = new Dictionary<string, AuthBridgeEntry>(StringComparer.Ordinal);
+
+  private static long NowUnixMs() {
+    return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+  }
+
+  private static string GenerateHexToken(int byteCount) {
+    byte[] buf = new byte[byteCount];
+    using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) {
+      rng.GetBytes(buf);
+    }
+    var sb = new StringBuilder(byteCount * 2);
+    for (int i = 0; i < buf.Length; i++) {
+      sb.Append(buf[i].ToString("x2"));
+    }
+    return sb.ToString();
+  }
+
+  private static string ExtractAuthJsonField(string json, string key) {
+    if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return "";
+    string pattern = "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"";
+    var m = Regex.Match(json, pattern);
+    if (!m.Success) return "";
+    string raw = m.Groups[1].Value;
+    var sb = new StringBuilder(raw.Length);
+    for (int i = 0; i < raw.Length; i++) {
+      char c = raw[i];
+      if (c == '\\' && i + 1 < raw.Length) {
+        char n = raw[i + 1];
+        if (n == '"') { sb.Append('"'); i++; }
+        else if (n == '\\') { sb.Append('\\'); i++; }
+        else if (n == '/') { sb.Append('/'); i++; }
+        else if (n == 'n') { sb.Append('\n'); i++; }
+        else if (n == 'r') { sb.Append('\r'); i++; }
+        else if (n == 't') { sb.Append('\t'); i++; }
+        else if (n == 'u' && i + 5 < raw.Length) {
+          string hex = raw.Substring(i + 2, 4);
+          int code;
+          if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out code)) {
+            sb.Append((char)code);
+            i += 5;
+          } else {
+            sb.Append(c);
+          }
+        } else {
+          sb.Append(n);
+          i++;
+        }
+      } else {
+        sb.Append(c);
+      }
+    }
+    return sb.ToString();
+  }
+
+  private static string GetQueryOrFormParam(string data, string key) {
+    if (string.IsNullOrEmpty(data) || string.IsNullOrEmpty(key)) return "";
+    string[] parts = data.Split('&');
+    for (int i = 0; i < parts.Length; i++) {
+      string p = parts[i];
+      int eq = p.IndexOf('=');
+      string k = eq >= 0 ? p.Substring(0, eq) : p;
+      string v = eq >= 0 ? p.Substring(eq + 1) : "";
+      string dk;
+      try { dk = Uri.UnescapeDataString(k.Replace("+", " ")); } catch { dk = k; }
+      if (string.Equals(dk, key, StringComparison.Ordinal)) {
+        try { return Uri.UnescapeDataString(v.Replace("+", " ")); } catch { return v; }
+      }
+    }
+    return "";
+  }
+
+  private static string GetHeaderValue(string headerText, string name) {
+    if (string.IsNullOrEmpty(headerText) || string.IsNullOrEmpty(name)) return "";
+    var m = Regex.Match(headerText, "^" + Regex.Escape(name) + "\\s*:\\s*(.+?)\\r?$", RegexOptions.IgnoreCase | RegexOptions.Multiline);
+    return m.Success ? m.Groups[1].Value.Trim() : "";
+  }
+
+  private static string BuildAuthDoneHtml() {
+    // Keep <title> free of "AMH" so window-title lookup never targets this browser tab
+    return "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">" +
+      "<title>تم تسجيل الدخول بنجاح</title>" +
+      "<style>body{margin:0;min-height:100vh;background:#0B0D11;color:#F3EFE6;font-family:Tahoma,sans-serif;" +
+      "display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}" +
+      ".card{max-width:420px;background:#12161F;border:1px solid rgba(212,175,55,.45);border-radius:16px;padding:28px 24px}" +
+      "h1{font-size:18px;color:#E5C158;margin:0 0 10px}p{font-size:13px;color:#cbd5e1;line-height:1.7;margin:0 0 18px}" +
+      "button{background:#D4AF37;color:#0B0D11;border:0;border-radius:10px;padding:10px 20px;font-weight:700;cursor:pointer;font-size:13px}</style>" +
+      "</head><body><div class=\"card\"><h1>تم تسجيل الدخول وربط حسابك بنجاح ✓</h1>" +
+      "<p>تمت العودة تلقائياً إلى برنامج المحاسبة. يمكنك إغلاق هذه الصفحة إذا لم تُغلق تلقائياً.</p>" +
+      "<button onclick=\"try{window.open('','_self');window.close();}catch(e){}\">إغلاق الصفحة</button></div>" +
+      "<script>try{window.open('','_self');window.close();}catch(e){}" +
+      "setTimeout(function(){try{window.close();}catch(e){}},200);</script></body></html>";
+  }
+
   private readonly object _dbLock = new object();
   private DateTime _lastDailyBackupUtc = DateTime.MinValue;
   private readonly int _port;
@@ -2403,11 +2905,34 @@ public class AMHLocalUiServer {
     _cloudOrigin = SanitizeCloudOrigin(cloudOrigin);
     _configPath = configPath ?? "";
     string baseDir = Path.GetDirectoryName(_appDir) ?? _appDir;
-    _dataDir = Path.Combine(baseDir, "data");
+    string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    string unifiedRoot = string.IsNullOrEmpty(localAppData)
+      ? Path.Combine(baseDir, "data")
+      : Path.Combine(localAppData, "AMH-Accounting", "Data");
+    _dataDir = unifiedRoot;
     _backupsDir = Path.Combine(_dataDir, "backups");
     try { if (!Directory.Exists(_dataDir)) Directory.CreateDirectory(_dataDir); } catch {}
     try { if (!Directory.Exists(_backupsDir)) Directory.CreateDirectory(_backupsDir); } catch {}
     _dbFilePath = Path.Combine(_dataDir, "amh-database.json");
+    // Safe non-destructive one-time migration from legacy Programs\AMH-Accounting\data
+    try {
+      if (!File.Exists(_dbFilePath)) {
+        string[] legacyCandidates = new[] {
+          Path.Combine(baseDir, "data", "amh-database.json"),
+          string.IsNullOrEmpty(localAppData) ? "" : Path.Combine(localAppData, "Programs", "AMH-Accounting", "data", "amh-database.json")
+        };
+        for (int li = 0; li < legacyCandidates.Length; li++) {
+          string src = legacyCandidates[li];
+          if (!string.IsNullOrEmpty(src) && !string.Equals(Path.GetFullPath(src), Path.GetFullPath(_dbFilePath), StringComparison.OrdinalIgnoreCase) && File.Exists(src)) {
+            File.Copy(src, _dbFilePath, false);
+            if (File.Exists(src + ".bak") && !File.Exists(_dbFilePath + ".bak")) {
+              try { File.Copy(src + ".bak", _dbFilePath + ".bak", false); } catch {}
+            }
+            break;
+          }
+        }
+      }
+    } catch {}
     _port = port;
     try {
       // Enable TLS 1.2 (3072) + TLS 1.3 (12288) so Cloud Run HTTPS proxy never fails on Windows 10/11
@@ -2612,8 +3137,8 @@ public class AMHLocalUiServer {
   private void HandleClient(TcpClient client) {
     try {
       client.NoDelay = true;
-      client.ReceiveTimeout = 15000;
-      client.SendTimeout = 30000;
+      client.ReceiveTimeout = 60000;
+      client.SendTimeout = 60000;
       using (client)
       using (var stream = client.GetStream()) {
         var ms = new MemoryStream();
@@ -2640,7 +3165,7 @@ public class AMHLocalUiServer {
             }
           }
           if (headerEnd >= 0 && (ms.Length - headerEnd) >= contentLength) break;
-          if (ms.Length > 18 * 1024 * 1024) break;
+          if (ms.Length > 26 * 1024 * 1024) break;
         }
 
         if (headerEnd < 0) return;
@@ -2703,6 +3228,378 @@ public class AMHLocalUiServer {
           return;
         }
 
+        if (pathOnly == "/__amh_open_external" && method == "POST") {
+          int avail = Math.Max(0, allBytes.Length - headerEnd);
+          int take = contentLength > 0 ? Math.Min(contentLength, avail) : avail;
+          string bodyStr = take > 0 ? Encoding.UTF8.GetString(allBytes, headerEnd, take) : "";
+          var mUrl = Regex.Match(bodyStr, "\"url\"\\s*:\\s*\"(https://[^\"\\s<>\\x60]+)\"");
+          if (!mUrl.Success || mUrl.Groups[1].Value.Length > 2048) {
+            WriteBytes(stream, 400, "Bad Request", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"INVALID_EXTERNAL_URL\"}"), "no-store", false);
+            return;
+          }
+          try {
+            string extUrl = mUrl.Groups[1].Value;
+            Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+          } catch {
+            WriteBytes(stream, 500, "Error", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"SHELL_EXECUTE_FAILED\"}"), "no-store", false);
+          }
+          return;
+        }
+
+        if (pathOnly.StartsWith("/__amh_window/", StringComparison.OrdinalIgnoreCase)) {
+          if (method == "OPTIONS") {
+            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true);
+            return;
+          }
+          string winAction = pathOnly.Substring("/__amh_window/".Length).Trim('/').ToLowerInvariant();
+          IntPtr target = FindAmhWindowHandle();
+          if (target == IntPtr.Zero) {
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true,\"supported\":false,\"frameless\":false,\"maximized\":false}"),
+              "no-store", method == "HEAD");
+            return;
+          }
+          if (winAction == "apply-frameless" && method == "POST") {
+            EnsureDpiAware();
+            string qs = qIdx >= 0 ? rawTarget.Substring(qIdx + 1) : "";
+            int reqCrop = 0;
+            int.TryParse(GetQueryOrFormParam(qs, "topCrop"), out reqCrop);
+            int avL = 0, avT = 0, avW = 0, avH = 0;
+            if (int.TryParse(GetQueryOrFormParam(qs, "availW"), out avW) &&
+                int.TryParse(GetQueryOrFormParam(qs, "availH"), out avH) &&
+                avW > 400 && avH > 300) {
+              int.TryParse(GetQueryOrFormParam(qs, "availLeft"), out avL);
+              int.TryParse(GetQueryOrFormParam(qs, "availTop"), out avT);
+              _clientWorkArea = new WINRECT {
+                Left = avL,
+                Top = avT,
+                Right = avL + avW,
+                Bottom = avT + avH
+              };
+              _hasClientWorkArea = true;
+            }
+            bool snap = GetQueryOrFormParam(qs, "noSnap") != "1";
+            ApplyFramelessObsidianWindow(target, snap, reqCrop);
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true,\"frameless\":" + (IsWindowFrameless(target) ? "true" : "false") +
+                ",\"topCrop\":" + _croppedTopPx + "}"),
+              "no-store", false);
+            return;
+          }
+          if (winAction == "state") {
+            // Ensure frameless Obsidian styling & Chromium titlebar crop are applied automatically
+            if (!IsWindowFrameless(target)) {
+              ApplyFramelessObsidianWindow(target, true, 0);
+            }
+            bool frameless = IsWindowFrameless(target);
+            bool maximized = IsWindowFillingWorkArea(target);
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true,\"supported\":true,\"frameless\":" + (frameless ? "true" : "false") +
+                ",\"maximized\":" + (maximized ? "true" : "false") +
+                ",\"topCrop\":" + _croppedTopPx + "}"),
+              "no-store", method == "HEAD");
+            return;
+          }
+          if (winAction == "minimize" && method == "POST") {
+            ShowWindow(target, 6); // SW_MINIMIZE
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+            return;
+          }
+          if (winAction == "maximize" && method == "POST") {
+            bool nextMax = false;
+            if (IsNativeCppHostWindow(target)) {
+              bool currentlyMax = IsZoomed(target);
+              ShowWindow(target, currentlyMax ? 9 : 3);
+              nextMax = !currentlyMax;
+            } else {
+              IntPtr prevDpi = EnterPerMonitorV2Dpi();
+              try {
+                if (IsZoomed(target)) ShowWindow(target, 9);
+                WINRECT work;
+                int crop = _croppedTopPx > 0 ? _croppedTopPx : EstimateChromiumCaptionPx();
+                if (IsWindowFillingWorkArea(target)) {
+                  int rx = 60, ry = 40, rw = 1280, rh = 800;
+                  if (TryGetMonitorWorkArea(target, out work)) {
+                    int fullW = work.Right - work.Left;
+                    int fullH = work.Bottom - work.Top;
+                    if (_hasSavedWinRect &&
+                        (_savedWinRect.Right - _savedWinRect.Left) > 500 &&
+                        (_savedWinRect.Right - _savedWinRect.Left) < fullW - 40 &&
+                        (_savedWinRect.Bottom - _savedWinRect.Top) < fullH + crop - 40) {
+                      rx = _savedWinRect.Left;
+                      ry = _savedWinRect.Top;
+                      rw = _savedWinRect.Right - _savedWinRect.Left;
+                      rh = _savedWinRect.Bottom - _savedWinRect.Top;
+                    } else {
+                      rw = Math.Max(960, Math.Min((int)(fullW * 0.84), fullW - 80));
+                      rh = Math.Max(620, Math.Min((int)(fullH * 0.84), fullH - 60)) + crop;
+                      rx = work.Left + (fullW - rw) / 2;
+                      ry = work.Top + (fullH - (rh - crop)) / 2 - crop;
+                    }
+                  }
+                  SetWindowPos(target, IntPtr.Zero, rx, ry, rw, rh, 0x0004 | 0x0040 | 0x0020);
+                  WINRECT actual;
+                  if (GetWindowRect(target, out actual) && (actual.Right - actual.Left) > 200 && (actual.Bottom - actual.Top) > 200) {
+                    ApplyWindowCropRegion(target, actual.Right - actual.Left, actual.Bottom - actual.Top, crop);
+                  } else {
+                    ApplyWindowCropRegion(target, rw, rh, crop);
+                  }
+                  _isVirtualMaximized = false;
+                  nextMax = false;
+                } else {
+                  WINRECT cur;
+                  if (GetWindowRect(target, out cur)) {
+                    _savedWinRect = cur;
+                    _hasSavedWinRect = true;
+                  }
+                  if (TryGetMonitorWorkArea(target, out work)) {
+                    int ww = work.Right - work.Left;
+                    int wh = (work.Bottom - work.Top) + crop;
+                    SetWindowPos(target, IntPtr.Zero, work.Left, work.Top - crop, ww, wh, 0x0004 | 0x0040 | 0x0020);
+                    WINRECT actual;
+                    if (GetWindowRect(target, out actual) && (actual.Right - actual.Left) > 200 && (actual.Bottom - actual.Top) > 200) {
+                      ApplyWindowCropRegion(target, actual.Right - actual.Left, actual.Bottom - actual.Top, crop);
+                    } else {
+                      ApplyWindowCropRegion(target, ww, wh, crop);
+                    }
+                  } else {
+                    ShowWindow(target, 3); // SW_MAXIMIZE
+                  }
+                  _isVirtualMaximized = true;
+                  nextMax = true;
+                }
+              } finally {
+                LeavePerMonitorV2Dpi(prevDpi);
+              }
+            }
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true,\"maximized\":" + (nextMax ? "true" : "false") + "}"),
+              "no-store", false);
+            return;
+          }
+          if (winAction == "close" && method == "POST") {
+            PostMessageW(target, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+            return;
+          }
+          if (winAction == "drag" && method == "POST") {
+            ReleaseCapture();
+            PostMessageW(target, 0x0112, new IntPtr(0xF012), IntPtr.Zero); // WM_SYSCOMMAND, SC_MOVE | HTCAPTION
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+            return;
+          }
+          WriteBytes(stream, 404, "Not Found", "application/json; charset=utf-8",
+            Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"UNKNOWN_WINDOW_ACTION\"}"), "no-store", false);
+          return;
+        }
+
+        if (pathOnly == "/__amh_focus_app" || pathOnly == "/__amh_auth_done") {
+          bool focused = BringAmhWindowToFront();
+          if (pathOnly == "/__amh_auth_done") {
+            WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
+              Encoding.UTF8.GetBytes(BuildAuthDoneHtml()), "no-store", method == "HEAD");
+          } else {
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes(focused ? "{\"ok\":true,\"focused\":true}" : "{\"ok\":true,\"focused\":false}"),
+              "no-store", method == "HEAD");
+          }
+          return;
+        }
+
+        if (pathOnly.Equals("/oauth-callback", StringComparison.OrdinalIgnoreCase)) {
+          if (method == "GET") {
+            string qs = qIdx >= 0 ? rawTarget.Substring(qIdx + 1) : "";
+            string sid = GetQueryOrFormParam(qs, "sid");
+            if (string.IsNullOrWhiteSpace(sid)) sid = GetQueryOrFormParam(qs, "state");
+            string idToken = GetQueryOrFormParam(qs, "idToken");
+            if (string.IsNullOrWhiteSpace(idToken)) idToken = GetQueryOrFormParam(qs, "id_token");
+            string accessToken = GetQueryOrFormParam(qs, "accessToken");
+            if (string.IsNullOrWhiteSpace(accessToken)) accessToken = GetQueryOrFormParam(qs, "access_token");
+            string email = GetQueryOrFormParam(qs, "email");
+            if (!string.IsNullOrWhiteSpace(sid) && (!string.IsNullOrWhiteSpace(idToken) || !string.IsNullOrWhiteSpace(accessToken))) {
+              long cbNow = NowUnixMs();
+              bool storedCb = false;
+              lock (_authBridgeLock) {
+                AuthBridgeEntry entryCb;
+                if (_authBridgeSessions.TryGetValue(sid, out entryCb) && entryCb != null && entryCb.ExpiresAtMs > cbNow && !entryCb.Ready) {
+                  entryCb.IdToken = idToken ?? "";
+                  entryCb.AccessToken = accessToken ?? "";
+                  entryCb.Email = email ?? "";
+                  entryCb.Ready = true;
+                  storedCb = true;
+                }
+              }
+              if (storedCb) {
+                BringAmhWindowToFront();
+                WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
+                  Encoding.UTF8.GetBytes(BuildAuthDoneHtml()), "no-store", false);
+                return;
+              }
+            }
+            string hashRelay = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>إكمال تسجيل الدخول — AMH</title></head>" +
+              "<body style=\"background:#0B0D11;color:#F4D87B;font-family:Tahoma,sans-serif;text-align:center;padding:48px\">" +
+              "<h2>جارٍ إعادة الجلسة بأمان إلى برنامج AMH للمحاسبة...</h2>" +
+              "<script>(function(){var q=new URLSearchParams(location.search),h=new URLSearchParams((location.hash||'').replace(/^#/,''));" +
+              "var sid=q.get('sid')||q.get('state')||h.get('sid')||h.get('state')||'';" +
+              "var idToken=h.get('id_token')||h.get('idToken')||q.get('id_token')||q.get('idToken')||'';" +
+              "var accessToken=h.get('access_token')||h.get('accessToken')||q.get('access_token')||q.get('accessToken')||'';" +
+              "var email=h.get('email')||q.get('email')||'';" +
+              "if(sid&&(idToken||accessToken)){fetch('/__amh_auth_bridge/complete',{method:'POST',headers:{'Content-Type':'application/json'}," +
+              "body:JSON.stringify({sid:sid,idToken:idToken,accessToken:accessToken,email:email})})" +
+              ".then(function(){location.replace('/__amh_auth_done');}).catch(function(){document.body.innerHTML='<h2 style=\"color:#f87171\">تعذر إرسال بيانات الدخول</h2>';});}" +
+              "else{location.replace('/__amh_auth_done');}})();</script></body></html>";
+            WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
+              Encoding.UTF8.GetBytes(hashRelay), "no-store", false);
+            return;
+          }
+          if (method == "POST") {
+            pathOnly = "/__amh_auth_bridge/complete";
+          }
+        }
+
+        if (pathOnly.StartsWith("/__amh_auth_bridge/", StringComparison.OrdinalIgnoreCase)) {
+          if (method == "OPTIONS") {
+            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true);
+            return;
+          }
+
+          string bridgeAction = pathOnly.Substring("/__amh_auth_bridge/".Length).Trim('/').ToLowerInvariant();
+          long nowMs = NowUnixMs();
+
+          if (bridgeAction == "start" && method == "POST") {
+            string sid = GenerateHexToken(16);
+            string pollSecret = GenerateHexToken(24);
+            long ttlMs = 300000;
+            lock (_authBridgeLock) {
+              var expired = new List<string>();
+              foreach (var kv in _authBridgeSessions) {
+                if (kv.Value.ExpiresAtMs <= nowMs) expired.Add(kv.Key);
+              }
+              for (int i = 0; i < expired.Count; i++) _authBridgeSessions.Remove(expired[i]);
+              _authBridgeSessions[sid] = new AuthBridgeEntry {
+                PollSecret = pollSecret,
+                ExpiresAtMs = nowMs + ttlMs,
+                Ready = false,
+                IdToken = "",
+                AccessToken = "",
+                Email = ""
+              };
+            }
+            string respJson = "{\"ok\":true,\"sid\":\"" + sid + "\",\"pollSecret\":\"" + pollSecret + "\",\"expiresInMs\":" + ttlMs + "}";
+            WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes(respJson), "no-store", false);
+            return;
+          }
+
+          if (bridgeAction == "complete" && method == "POST") {
+            int avail = Math.Max(0, allBytes.Length - headerEnd);
+            int take = contentLength > 0 ? Math.Min(contentLength, avail) : avail;
+            string bodyStr = take > 0 ? Encoding.UTF8.GetString(allBytes, headerEnd, take) : "";
+            string reqCt = GetHeaderValue(headerText, "Content-Type").ToLowerInvariant();
+            bool isForm = reqCt.IndexOf("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            string sid = isForm ? GetQueryOrFormParam(bodyStr, "sid") : ExtractAuthJsonField(bodyStr, "sid");
+            string idToken = isForm ? GetQueryOrFormParam(bodyStr, "idToken") : ExtractAuthJsonField(bodyStr, "idToken");
+            string accessToken = isForm ? GetQueryOrFormParam(bodyStr, "accessToken") : ExtractAuthJsonField(bodyStr, "accessToken");
+            string email = isForm ? GetQueryOrFormParam(bodyStr, "email") : ExtractAuthJsonField(bodyStr, "email");
+
+            if (string.IsNullOrWhiteSpace(sid) || (string.IsNullOrWhiteSpace(idToken) && string.IsNullOrWhiteSpace(accessToken))) {
+              if (isForm) {
+                WriteBytes(stream, 400, "Bad Request", "text/html; charset=utf-8",
+                  Encoding.UTF8.GetBytes("<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>خطأ</title></head><body style=\"background:#0B0D11;color:#f87171;font-family:Tahoma,sans-serif;text-align:center;padding:40px\">بيانات جلسة تسجيل الدخول غير مكتملة.</body></html>"),
+                  "no-store", false);
+              } else {
+                WriteBytes(stream, 400, "Bad Request", "application/json; charset=utf-8",
+                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"MISSING_FIELDS\"}"), "no-store", false);
+              }
+              return;
+            }
+
+            bool stored = false;
+            lock (_authBridgeLock) {
+              AuthBridgeEntry entry;
+              if (_authBridgeSessions.TryGetValue(sid, out entry) && entry != null && entry.ExpiresAtMs > nowMs && !entry.Ready) {
+                entry.IdToken = idToken ?? "";
+                entry.AccessToken = accessToken ?? "";
+                entry.Email = email ?? "";
+                entry.Ready = true;
+                stored = true;
+              }
+            }
+
+            if (!stored) {
+              if (isForm) {
+                WriteBytes(stream, 410, "Gone", "text/html; charset=utf-8",
+                  Encoding.UTF8.GetBytes("<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>انتهت الجلسة</title></head><body style=\"background:#0B0D11;color:#fbbf24;font-family:Tahoma,sans-serif;text-align:center;padding:40px\">انتهت صلاحية جلسة تسجيل الدخول. أعد المحاولة من داخل البرنامج.</body></html>"),
+                  "no-store", false);
+              } else {
+                WriteBytes(stream, 410, "Gone", "application/json; charset=utf-8",
+                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"SESSION_EXPIRED_OR_USED\"}"), "no-store", false);
+              }
+              return;
+            }
+
+            BringAmhWindowToFront();
+            if (isForm) {
+              WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
+                Encoding.UTF8.GetBytes(BuildAuthDoneHtml()), "no-store", false);
+            } else {
+              WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
+                Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+            }
+            return;
+          }
+
+          if (bridgeAction == "poll" && method == "GET") {
+            string qs = qIdx >= 0 ? rawTarget.Substring(qIdx + 1) : "";
+            string sid = GetQueryOrFormParam(qs, "sid");
+            string secret = GetHeaderValue(headerText, "X-AMH-Poll-Secret");
+            if (string.IsNullOrWhiteSpace(sid) || string.IsNullOrWhiteSpace(secret)) {
+              WriteBytes(stream, 400, "Bad Request", "application/json; charset=utf-8",
+                Encoding.UTF8.GetBytes("{\"status\":\"expired\",\"error\":\"MISSING_SESSION_OR_SECRET\"}"), "no-store", false);
+              return;
+            }
+
+            string outJson = "";
+            int statusCode = 200;
+            string statusText = "OK";
+            lock (_authBridgeLock) {
+              AuthBridgeEntry entry;
+              if (!_authBridgeSessions.TryGetValue(sid, out entry) || entry == null || entry.ExpiresAtMs <= nowMs) {
+                if (entry != null) _authBridgeSessions.Remove(sid);
+                statusCode = 410;
+                statusText = "Gone";
+                outJson = "{\"status\":\"expired\"}";
+              } else if (!string.Equals(entry.PollSecret, secret, StringComparison.Ordinal)) {
+                statusCode = 403;
+                statusText = "Forbidden";
+                outJson = "{\"status\":\"expired\",\"error\":\"INVALID_SECRET\"}";
+              } else if (!entry.Ready) {
+                outJson = "{\"status\":\"pending\"}";
+              } else {
+                outJson = "{\"status\":\"ready\",\"idToken\":\"" + EscapeJson(entry.IdToken) +
+                  "\",\"accessToken\":\"" + EscapeJson(entry.AccessToken) +
+                  "\",\"email\":\"" + EscapeJson(entry.Email) + "\"}";
+                _authBridgeSessions.Remove(sid);
+              }
+            }
+            WriteBytes(stream, statusCode, statusText, "application/json; charset=utf-8",
+              Encoding.UTF8.GetBytes(outJson), "no-store", false);
+            return;
+          }
+
+          WriteBytes(stream, 404, "Not Found", "application/json; charset=utf-8",
+            Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"UNKNOWN_BRIDGE_ACTION\"}"), "no-store", false);
+          return;
+        }
+
         if (pathOnly == "/__amh_shutdown") {
           WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
             Encoding.UTF8.GetBytes("{\"ok\":true,\"stopping\":true}"), "no-store", false);
@@ -2717,6 +3614,12 @@ public class AMHLocalUiServer {
           var mCloud = Regex.Match(bodyStr, "\"cloudOrigin\"\\s*:\\s*\"(https?://[^\"]+)\"");
           if (mCloud.Success) {
             _cloudOrigin = SanitizeCloudOrigin(mCloud.Groups[1].Value);
+            try {
+              if (!string.IsNullOrEmpty(_configPath)) {
+                string updatedCfg = "{\"mode\":\"embedded-local\",\"version\":\"${APP_VERSION_SHORT}\",\"cloudOrigin\":\"" + EscapeJson(_cloudOrigin) + "\"}";
+                File.WriteAllText(_configPath, updatedCfg, Encoding.UTF8);
+              }
+            } catch {}
             WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
               Encoding.UTF8.GetBytes("{\"ok\":true,\"cloudOrigin\":\"" + EscapeJson(_cloudOrigin) + "\"}"), "no-store", false);
           } else {
@@ -2765,18 +3668,26 @@ public class AMHLocalUiServer {
                     try { File.Delete(_dbFilePath); } catch {}
                   }
                   File.Move(tmpPath, _dbFilePath);
-                  // Throttled daily rolling local disk backup (at most once every 15 minutes; keeps last 14 days)
+                  // Throttled daily rolling compressed (.json.gz) local disk backup (max once per 15 min; keeps last 14 days, preserves _PINNED_)
                   try {
-                    string dailyPath = Path.Combine(_backupsDir, "amh-" + DateTime.Now.ToString("yyyy-MM-dd") + ".json");
+                    string dailyPath = Path.Combine(_backupsDir, "amh-" + DateTime.Now.ToString("yyyy-MM-dd") + ".json.gz");
                     DateTime utcNow = DateTime.UtcNow;
                     if (!File.Exists(dailyPath) || (utcNow - _lastDailyBackupUtc).TotalMinutes >= 15.0) {
-                      File.WriteAllBytes(dailyPath, bodyBytes);
+                      using (var fsOut = File.Create(dailyPath))
+                      using (var gz = new GZipStream(fsOut, CompressionMode.Compress)) {
+                        gz.Write(bodyBytes, 0, bodyBytes.Length);
+                      }
                       _lastDailyBackupUtc = utcNow;
-                      var existing = Directory.GetFiles(_backupsDir, "amh-*.json");
-                      if (existing.Length > 14) {
-                        Array.Sort(existing, StringComparer.OrdinalIgnoreCase);
-                        for (int bi = 0; bi < existing.Length - 14; bi++) {
-                          try { File.Delete(existing[bi]); } catch {}
+                      var existingList = new List<string>();
+                      foreach (var f in Directory.GetFiles(_backupsDir, "amh-*.json.gz")) {
+                        if (Path.GetFileName(f).IndexOf("_PINNED_", StringComparison.OrdinalIgnoreCase) < 0) {
+                          existingList.Add(f);
+                        }
+                      }
+                      if (existingList.Count > 14) {
+                        existingList.Sort(StringComparer.OrdinalIgnoreCase);
+                        for (int bi = 0; bi < existingList.Count - 14; bi++) {
+                          try { File.Delete(existingList[bi]); } catch {}
                         }
                       }
                     }
@@ -2934,13 +3845,27 @@ public class AMHLocalUiServer {
       return;
     }
     try {
+      bool isSseTarget =
+        rawTarget.StartsWith("/api/sync/events", StringComparison.OrdinalIgnoreCase) ||
+        rawTarget.StartsWith("/api/relay/events", StringComparison.OrdinalIgnoreCase) ||
+        Regex.IsMatch(headerText, @"(?im)^Accept:\s*[^\r\n]*text/event-stream");
+
       var req = (HttpWebRequest)WebRequest.Create(_cloudOrigin + rawTarget);
       req.Method = method;
+      req.AllowAutoRedirect = false;
       req.ServicePoint.Expect100Continue = false;
-      req.Timeout = 75000;
-      req.ReadWriteTimeout = 75000;
+      req.Timeout = isSseTarget ? 600000 : 75000;
+      req.ReadWriteTimeout = isSseTarget ? 600000 : 75000;
+      if (isSseTarget) {
+        req.AllowWriteStreamBuffering = false;
+      } else {
+        req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+        req.Headers["Accept-Encoding"] = "gzip, deflate";
+      }
       var ctMatch = Regex.Match(headerText, @"(?im)^Content-Type:\s*([^\r\n]+)");
       if (ctMatch.Success) req.ContentType = ctMatch.Groups[1].Value.Trim();
+      var ceMatch = Regex.Match(headerText, @"(?im)^Content-Encoding:\s*([^\r\n]+)");
+      if (ceMatch.Success) req.Headers["Content-Encoding"] = ceMatch.Groups[1].Value.Trim();
       var authMatch = Regex.Match(headerText, @"(?im)^Authorization:\s*([^\r\n]+)");
       if (authMatch.Success) req.Headers["Authorization"] = authMatch.Groups[1].Value.Trim();
       var refreshMatch = Regex.Match(headerText, @"(?im)^X-AMH-Refresh-Token:\s*([^\r\n]+)");
@@ -2949,8 +3874,12 @@ public class AMHLocalUiServer {
       if (pollSecretMatch.Success) req.Headers["X-AMH-Poll-Secret"] = pollSecretMatch.Groups[1].Value.Trim();
       var uidMatch = Regex.Match(headerText, @"(?im)^X-AMH-UID:\s*([^\r\n]+)");
       if (uidMatch.Success) req.Headers["X-AMH-UID"] = uidMatch.Groups[1].Value.Trim();
+      var lastEvtMatch = Regex.Match(headerText, @"(?im)^Last-Event-ID:\s*([^\r\n]+)");
+      if (lastEvtMatch.Success) req.Headers["Last-Event-ID"] = lastEvtMatch.Groups[1].Value.Trim();
       var originMatch = Regex.Match(headerText, @"(?im)^Origin:\s*([^\r\n]+)");
       if (originMatch.Success) req.Headers["Origin"] = originMatch.Groups[1].Value.Trim();
+      var acceptMatch = Regex.Match(headerText, @"(?im)^Accept:\s*([^\r\n]+)");
+      if (acceptMatch.Success) req.Accept = acceptMatch.Groups[1].Value.Trim();
 
       if ((method == "POST" || method == "PUT" || method == "PATCH") && reqBody != null && reqBody.Length > 0) {
         req.ContentLength = reqBody.Length;
@@ -2972,11 +3901,63 @@ public class AMHLocalUiServer {
       }
 
       using (resp)
-      using (var respStream = resp.GetResponseStream())
-      using (var outMs = new MemoryStream()) {
-        if (respStream != null) respStream.CopyTo(outMs);
+      using (var respStream = resp.GetResponseStream()) {
+        int respCode = (int)resp.StatusCode;
+        if (respCode >= 300 && respCode < 400) {
+          string loc = resp.Headers["Location"] ?? "";
+          bool isAuthGateRedirect =
+            loc.IndexOf("__cookie_check", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            loc.IndexOf("applet-auth-bridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            loc.IndexOf("accounts.google.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            loc.IndexOf("aistudio.google.com", StringComparison.OrdinalIgnoreCase) >= 0;
+          string gateMsg = isAuthGateRedirect
+            ? "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}"
+            : "{\"ok\":false,\"error\":\"تم توجيه طلب الخادم السحابي إلى صفحة غير متوقعة — يرجى التحقق من رابط النشر العام.\"}";
+          WriteBytes(stream, 502, "Bad Gateway", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(gateMsg), "no-store", false);
+          return;
+        }
         string respCt = string.IsNullOrEmpty(resp.ContentType) ? "application/json; charset=utf-8" : resp.ContentType;
-        WriteBytes(stream, (int)resp.StatusCode, resp.StatusDescription ?? "OK", respCt, outMs.ToArray(), "no-store", false);
+        if (respCode == 200 && (isSseTarget || respCt.IndexOf("text/event-stream", StringComparison.OrdinalIgnoreCase) >= 0)) {
+          string sseHdr = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: " + (respCt.IndexOf("text/event-stream", StringComparison.OrdinalIgnoreCase) >= 0 ? respCt : "text/event-stream; charset=utf-8") + "\r\n" +
+            "Cache-Control: no-cache, no-transform\r\n" +
+            "X-Accel-Buffering: no\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, Last-Event-ID, X-Requested-With\r\n" +
+            "Access-Control-Allow-Private-Network: true\r\n" +
+            "Connection: close\r\n\r\n";
+          byte[] sseHdrBytes = Encoding.ASCII.GetBytes(sseHdr);
+          stream.Write(sseHdrBytes, 0, sseHdrBytes.Length);
+          stream.Flush();
+          if (respStream != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while (_running && (n = respStream.Read(buf, 0, buf.Length)) > 0) {
+              stream.Write(buf, 0, n);
+              stream.Flush();
+            }
+          }
+          return;
+        }
+        using (var outMs = new MemoryStream()) {
+          if (respStream != null) respStream.CopyTo(outMs);
+          byte[] outBytes = outMs.ToArray();
+          if (rawTarget.StartsWith("/api/whatsapp/", StringComparison.OrdinalIgnoreCase)) {
+            string bodyPreview = outBytes.Length > 0
+              ? Encoding.UTF8.GetString(outBytes, 0, Math.Min(outBytes.Length, 1024))
+              : "";
+            if (respCt.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                bodyPreview.IndexOf("__cookie_check", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                bodyPreview.IndexOf("applet-auth-bridge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                bodyPreview.IndexOf("<!doctype html", StringComparison.OrdinalIgnoreCase) >= 0) {
+              string htmlGateErr = "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}";
+              WriteBytes(stream, 502, "Bad Gateway", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(htmlGateErr), "no-store", false);
+              return;
+            }
+          }
+          WriteBytes(stream, respCode, resp.StatusDescription ?? "OK", respCt, outBytes, "no-store", false);
+        }
       }
     } catch {
       byte[] err = Encoding.UTF8.GetBytes("{\"ok\":false,\"offline\":true,\"error\":\"تعذر الاتصال بالخادم السحابي — يعمل البرنامج محلياً بكامل شاشاته.\"}");
@@ -2991,7 +3972,7 @@ public class AMHLocalUiServer {
       "Cache-Control: " + cacheControl + "\r\n" +
       "Access-Control-Allow-Origin: *\r\n" +
       "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
-      "Access-Control-Allow-Headers: Content-Type, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, X-Requested-With\r\n" +
+      "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, Last-Event-ID, X-Requested-With\r\n" +
       "Access-Control-Allow-Private-Network: true\r\n" +
       "Connection: close\r\n\r\n";
     byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
@@ -3027,6 +4008,7 @@ $DataDir = Join-Path $InstallDir "data"
 $BackupsDir = Join-Path $DataDir "backups"
 $LocalUrl = "${LOCAL_EMBEDDED_APP_URL}"
 
+function Invoke-AmhSingleInstanceLaunch {
 # 0. Self-healing folders & app-config.json check
 if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Force -Path $DataDir | Out-Null }
 if (-not (Test-Path $BackupsDir)) { New-Item -ItemType Directory -Force -Path $BackupsDir | Out-Null }
@@ -3066,7 +4048,53 @@ function Test-LocalUiReady {
   }
 }
 
-if (-not (Test-LocalUiReady)) {
+function Focus-ExistingAmhWindow {
+  try {
+    $f = Invoke-RestMethod -Uri "http://127.0.0.1:${LOCAL_UI_PORT}/__amh_focus_app" -TimeoutSec 2
+    if ($null -ne $f -and $f.focused -eq $true) { return $true }
+  } catch {}
+  # Fallback: detect any already-running Chromium window using our dedicated AMH profile dir
+  try {
+    $amhProcs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'" -ErrorAction SilentlyContinue |
+      Where-Object {
+        $_.CommandLine -and
+        $_.CommandLine -notmatch '--type=' -and
+        ($_.CommandLine -like '*AMH-Accounting\\Data\\WebView2*' -or $_.CommandLine -like '*AMH-Edge-Direct*' -or $_.CommandLine -like "*--app=$LocalUrl*")
+      }
+    if ($amhProcs) {
+      Add-Type -Namespace AmhSingle -Name Win32 -MemberDefinition @'
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hWnd);
+'@ -ErrorAction SilentlyContinue
+      foreach ($mp in $amhProcs) {
+        try {
+          $pObj = Get-Process -Id $mp.ProcessId -ErrorAction Stop
+          if ($pObj.MainWindowHandle -ne [System.IntPtr]::Zero) {
+            if ([AmhSingle.Win32]::IsIconic($pObj.MainWindowHandle)) {
+              [AmhSingle.Win32]::ShowWindow($pObj.MainWindowHandle, 9) | Out-Null
+            } else {
+              [AmhSingle.Win32]::ShowWindow($pObj.MainWindowHandle, 5) | Out-Null
+            }
+            [AmhSingle.Win32]::SetForegroundWindow($pObj.MainWindowHandle) | Out-Null
+            return $true
+          }
+        } catch {}
+      }
+      # Process is actively running even if window handle is still initializing — prevent duplicate spawn
+      return $true
+    }
+  } catch {}
+  return $false
+}
+
+$serverWasReady = Test-LocalUiReady
+if ($serverWasReady) {
+  # Strict Single-Instance Guard: if an AMH window is already running, bring it to foreground & exit immediately
+  if (Focus-ExistingAmhWindow) {
+    return
+  }
+} else {
   # Show sleek Dark-Gold native splash window only while booting the local server
   $splash = $null
   try {
@@ -3075,8 +4103,8 @@ if (-not (Test-LocalUiReady)) {
     $splash = New-Object System.Windows.Forms.Form
     $splash.FormBorderStyle = "None"
     $splash.StartPosition = "CenterScreen"
-    $splash.Size = New-Object System.Drawing.Size(420, 142)
-    $splash.BackColor = [System.Drawing.Color]::FromArgb(17, 18, 20)
+    $splash.Size = New-Object System.Drawing.Size(432, 152)
+    $splash.BackColor = [System.Drawing.Color]::FromArgb(11, 13, 17)
     $splash.TopMost = $true
     $splash.RightToLeft = [System.Windows.Forms.RightToLeft]::Yes
     $splash.RightToLeftLayout = $true
@@ -3084,30 +4112,30 @@ if (-not (Test-LocalUiReady)) {
     $borderTop = New-Object System.Windows.Forms.Panel
     $borderTop.Dock = "Top"
     $borderTop.Height = 3
-    $borderTop.BackColor = [System.Drawing.Color]::FromArgb(217, 178, 59)
+    $borderTop.BackColor = [System.Drawing.Color]::FromArgb(212, 175, 55)
     $splash.Controls.Add($borderTop)
 
     $lblS1 = New-Object System.Windows.Forms.Label
     $lblS1.Text = "نظام AMH للمحاسبة والمستودعات — v${APP_VERSION_SHORT}"
-    $lblS1.Font = New-Object System.Drawing.Font("Tahoma", 11.2, [System.Drawing.FontStyle]::Bold)
-    $lblS1.ForeColor = [System.Drawing.Color]::FromArgb(244, 216, 123)
-    $lblS1.Location = New-Object System.Drawing.Point(18, 24)
-    $lblS1.Size = New-Object System.Drawing.Size(384, 28)
+    $lblS1.Font = New-Object System.Drawing.Font("Tahoma", 11.4, [System.Drawing.FontStyle]::Bold)
+    $lblS1.ForeColor = [System.Drawing.Color]::FromArgb(229, 193, 88)
+    $lblS1.Location = New-Object System.Drawing.Point(20, 24)
+    $lblS1.Size = New-Object System.Drawing.Size(392, 28)
     $splash.Controls.Add($lblS1)
 
     $lblS2 = New-Object System.Windows.Forms.Label
     $lblS2.Text = "جارٍ تشغيل الخادم المحلي، جسر الطباعة، والربط السحابي..."
     $lblS2.Font = New-Object System.Drawing.Font("Tahoma", 8.8)
-    $lblS2.ForeColor = [System.Drawing.Color]::FromArgb(176, 182, 194)
-    $lblS2.Location = New-Object System.Drawing.Point(18, 62)
-    $lblS2.Size = New-Object System.Drawing.Size(384, 24)
+    $lblS2.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+    $lblS2.Location = New-Object System.Drawing.Point(20, 62)
+    $lblS2.Size = New-Object System.Drawing.Size(392, 24)
     $splash.Controls.Add($lblS2)
 
     $pbSplash = New-Object System.Windows.Forms.ProgressBar
     $pbSplash.Style = "Marquee"
-    $pbSplash.MarqueeAnimationSpeed = 24
-    $pbSplash.Location = New-Object System.Drawing.Point(18, 98)
-    $pbSplash.Size = New-Object System.Drawing.Size(384, 14)
+    $pbSplash.MarqueeAnimationSpeed = 20
+    $pbSplash.Location = New-Object System.Drawing.Point(20, 102)
+    $pbSplash.Size = New-Object System.Drawing.Size(392, 12)
     $splash.Controls.Add($pbSplash)
 
     $splash.Show()
@@ -3130,6 +4158,10 @@ if (-not (Test-LocalUiReady)) {
   }
   if ($splash) {
     try { $splash.Close(); $splash.Dispose() } catch {}
+  }
+  # Double-check after booting server that another instance didn't already open a window
+  if (Focus-ExistingAmhWindow) {
+    return
   }
 }
 
@@ -3168,11 +4200,73 @@ if (-not $browserExe) {
 # Windows print dialog instead of silently failing into "Microsoft Print to PDF"!
 # Also disables background timer throttling so WhatsApp mirroring, auto-sync & daily backups stay live!
 if ($browserExe) {
-  $profileDir = Join-Path $env:LOCALAPPDATA "AMH-Edge-Direct"
-  $argsStr = '--disable-features=BlockInsecurePrivateNetworkRequests --disable-background-timer-throttling --disable-renderer-backgrounding --window-size=1366,860 --start-maximized --user-data-dir="' + $profileDir + '" --app="' + $LocalUrl + '"'
+  $newProfileDir = Join-Path $env:LOCALAPPDATA "AMH-Accounting\\Data\\WebView2"
+  $legacyProfileDir = Join-Path $env:LOCALAPPDATA "AMH-Edge-Direct"
+  # Zero-data-loss: reuse legacy profile only if it already has user data and the new unified folder does not yet
+  if ((Test-Path (Join-Path $legacyProfileDir "Default")) -and -not (Test-Path (Join-Path $newProfileDir "Default"))) {
+    $profileDir = $legacyProfileDir
+  } else {
+    $profileDir = $newProfileDir
+    if (-not (Test-Path $profileDir)) { try { New-Item -ItemType Directory -Force -Path $profileDir | Out-Null } catch {} }
+  }
+  $winW = 1280
+  $winH = 760
+  $winX = 0
+  $winY = 0
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    if ($wa -and $wa.Width -gt 640 -and $wa.Height -gt 480) {
+      $winX = $wa.Left
+      $winY = $wa.Top
+      $winW = $wa.Width
+      $winH = $wa.Height
+    }
+  } catch {}
+  $argsStr = '--disable-features=BlockInsecurePrivateNetworkRequests --disable-background-timer-throttling --disable-renderer-backgrounding --enable-gpu-rasterization --ignore-gpu-blocklist --no-first-run --no-default-browser-check --disable-infobars --start-maximized --window-position=' + $winX + ',' + $winY + ' --window-size=' + $winW + ',' + $winH + ' --user-data-dir="' + $profileDir + '" --app="' + $LocalUrl + '"'
   Start-Process -FilePath $browserExe -ArgumentList $argsStr
+  # Wait while holding launch mutex until window mounts & frameless styling applies so rapid double-clicks serialize cleanly
+  for ($wi = 0; $wi -lt 24; $wi++) {
+    Start-Sleep -Milliseconds 220
+    try {
+      $wr = Invoke-RestMethod -Uri ("http://127.0.0.1:${LOCAL_UI_PORT}/__amh_window/apply-frameless") -Method Post -TimeoutSec 2 -ErrorAction Stop
+      if ($wr -and $wr.frameless -eq $true) { break }
+    } catch {}
+  }
 } else {
-  Start-Process $LocalUrl
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show("يتطلب تشغيل البرنامج المستقل وجود Microsoft Edge WebView2 أو Edge/Chrome. يرجى تثبيت WebView2 Runtime ثم إعادة تشغيل البرنامج.", "AMH للمحاسبة", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+  } catch {}
+}
+}
+
+# Cross-process named Mutex ensures only ONE AMH instance can launch or run concurrently
+$launchMutex = $null
+$mutexAcquired = $false
+try {
+  $createdNew = $false
+  $launchMutex = New-Object System.Threading.Mutex($true, "Local\\AMH_Accounting_Launch_Mutex", [ref]$createdNew)
+  $mutexAcquired = $createdNew
+  if (-not $mutexAcquired) {
+    $mutexAcquired = $launchMutex.WaitOne(15000)
+  }
+} catch [System.Threading.AbandonedMutexException] {
+  $mutexAcquired = $true
+} catch {}
+
+try {
+  if ($mutexAcquired -or $null -eq $launchMutex) {
+    Invoke-AmhSingleInstanceLaunch
+  } else {
+    # Another launch is actively opening — try focusing existing window once without spawning a duplicate
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:${LOCAL_UI_PORT}/__amh_focus_app" -TimeoutSec 2 | Out-Null } catch {}
+  }
+} finally {
+  if ($launchMutex) {
+    if ($mutexAcquired) { try { $launchMutex.ReleaseMutex() } catch {} }
+    try { $launchMutex.Dispose() } catch {}
+  }
 }
 `;
 

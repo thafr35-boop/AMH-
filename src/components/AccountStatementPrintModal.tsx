@@ -47,6 +47,7 @@ import {
   WorkspaceSettings,
 } from '../types/amh';
 import {
+  computeAllPartiesMultiCurrencyMap,
   computePartyMultiCurrencyStatement,
   CurrencyBalanceSummary,
   formatMultiCurrencyBalancesInline,
@@ -54,6 +55,7 @@ import {
   isAnyCashboxAccountCode,
   isCreditReturnInvoice,
   isMainCashboxCode,
+  isPureCreditInvoiceZeroPaid,
   SUPPORTED_CURRENCIES,
 } from '../lib/multiCurrencyStatement';
 import { BrandLogo } from './BrandLogo';
@@ -196,12 +198,20 @@ export function AccountStatementPrintModal({
 
   useEffect(() => {
     document.body.classList.add('amh-modal-print');
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
     return () => {
+      window.removeEventListener('keydown', handleEsc);
       if (document.querySelectorAll('.amh-print-portal').length <= 1) {
         document.body.classList.remove('amh-modal-print');
       }
     };
-  }, []);
+  }, [onClose]);
 
   const handleSelectDetailMode = (next: StatementDetailMode) => {
     setDetailMode(next);
@@ -246,26 +256,42 @@ export function AccountStatementPrintModal({
     [leafAccounts]
   );
 
+  const partyBalancesMap = useMemo(
+    () =>
+      computeAllPartiesMultiCurrencyMap(activeParties, invoices, activeVouchers, settings, {
+        includeDetails: false,
+      }),
+    [activeParties, invoices, activeVouchers, settings]
+  );
+
   const partyOptions = useMemo(
     () =>
-      activeParties.map((p) => ({
-        value: p.id,
-        label: p.name,
-        subLabel: [
-          p.partyType === 'supplier'
-            ? 'مورد'
-            : p.partyType === 'both'
-            ? 'عميل ومورد'
-            : 'عميل',
-          p.category || 'عام',
-          p.phone || '',
-        ]
-          .filter(Boolean)
-          .join(' · '),
-        meta: formatMoney(p.balance, settings.baseCurrency),
-        keywords: `${p.name} ${p.phone || ''} ${p.category || ''} ${p.accountCode || ''}`,
-      })),
-    [activeParties, settings.baseCurrency]
+      activeParties.map((p) => {
+        const summaries = partyBalancesMap.get(p.id)?.currencySummaries || [];
+        const activeNonZero = summaries.filter((s) => Math.abs(s.closingBalance) > 0.009);
+        const metaText =
+          activeNonZero.length > 0
+            ? formatMultiCurrencyBalancesInline(activeNonZero)
+            : formatMoney(0, settings.baseCurrency);
+        return {
+          value: p.id,
+          label: p.name,
+          subLabel: [
+            p.partyType === 'supplier'
+              ? 'مورد'
+              : p.partyType === 'both'
+              ? 'عميل ومورد'
+              : 'عميل',
+            p.category || 'عام',
+            p.phone || '',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          meta: metaText,
+          keywords: `${p.name} ${p.phone || ''} ${p.category || ''} ${p.accountCode || ''}`,
+        };
+      }),
+    [activeParties, partyBalancesMap, settings.baseCurrency]
   );
 
   // Build Ledger Statement per Chart Account (Unmixed Multi-Currency per movement!)
@@ -314,7 +340,9 @@ export function AccountStatementPrintModal({
             : undefined;
         const baseMoveCur: CurrencyCode = linkedInv?.currency || v.currency || accCur;
 
-        const isCreditReturnVoucher = Boolean(linkedInv && isCreditReturnInvoice(linkedInv));
+        const isCreditReturnVoucher = Boolean(
+          linkedInv && (isCreditReturnInvoice(linkedInv) || isPureCreditInvoiceZeroPaid(linkedInv))
+        );
 
         for (let lIdx = 0; lIdx < (v.lines || []).length; lIdx++) {
           const line = v.lines[lIdx];

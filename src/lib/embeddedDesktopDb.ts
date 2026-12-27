@@ -544,16 +544,67 @@ async function readFromDesktopDisk(): Promise<EmbeddedDbSnapshot | null> {
   }
 }
 
+function flushDesktopDiskForUnload(snapshot: EmbeddedDbSnapshot): void {
+  if (!isRunningOnLocalDesktopServer()) return;
+  try {
+    const json = JSON.stringify(snapshot);
+    const byteLen =
+      typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(json).byteLength
+        : json.length;
+    if (byteLen <= 55_000) {
+      void fetch('/__amh_db/save', {
+        method: 'POST',
+        mode: 'same-origin',
+        headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+        body: json,
+        keepalive: true,
+      }).catch(() => {});
+      return;
+    }
+    if (typeof XMLHttpRequest !== 'undefined') {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/__amh_db/save', false);
+        xhr.setRequestHeader('Content-Type', 'application/json;charset=UTF-8');
+        xhr.send(json);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          return;
+        }
+      } catch {
+        // Fall through to sendBeacon / fetch
+      }
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([json], { type: 'application/json;charset=UTF-8' });
+      if (navigator.sendBeacon('/__amh_db/save', blob)) {
+        return;
+      }
+    }
+    void fetch('/__amh_db/save', {
+      method: 'POST',
+      mode: 'same-origin',
+      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+      body: json,
+    }).catch(() => {});
+  } catch {
+    // IndexedDB already holds the durable copy
+  }
+}
+
 async function writeToDesktopDisk(snapshot: EmbeddedDbSnapshot): Promise<void> {
   if (!isRunningOnLocalDesktopServer()) return;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 2500);
+  const timer = window.setTimeout(() => controller.abort(), 4500);
   try {
+    const json = JSON.stringify(snapshot);
+    const canKeepAlive = json.length <= 55_000;
     await fetch('/__amh_db/save', {
       method: 'POST',
       mode: 'same-origin',
       headers: { 'Content-Type': 'application/json;charset=UTF-8' },
-      body: JSON.stringify(snapshot),
+      body: json,
+      ...(canKeepAlive ? { keepalive: true } : {}),
       signal: controller.signal,
     });
   } catch {
@@ -668,9 +719,22 @@ function schedulePersist(immediate = false): void {
 
 if (typeof window !== 'undefined') {
   const flushOnUnload = () => {
-    if (idbSaveTimer !== null || diskSaveTimer !== null || idbWriteInFlight !== null) {
-      schedulePersist(true);
+    if (idbSaveTimer !== null || diskSaveTimer !== null || idbWriteInFlight !== null || lastDiskSavedUpdatedAt !== memoryDb.updatedAt) {
+      if (idbSaveTimer !== null) {
+        window.clearTimeout(idbSaveTimer);
+        idbSaveTimer = null;
+      }
+      if (diskSaveTimer !== null) {
+        window.clearTimeout(diskSaveTimer);
+        diskSaveTimer = null;
+      }
+      void runCoalescedIdbWrite();
+      flushDesktopDiskForUnload(memoryDb);
+      lastDiskSavedUpdatedAt = memoryDb.updatedAt;
     }
+  };
+  (window as unknown as { __amhFlushDbForClose?: () => void }).__amhFlushDbForClose = () => {
+    flushOnUnload();
   };
   window.addEventListener('pagehide', flushOnUnload);
   window.addEventListener('beforeunload', flushOnUnload);
@@ -904,6 +968,11 @@ function recordTombstoneInternal(
 function clearTombstoneInternal(uid: string, col: EmbeddedCollectionName, id: string): void {
   if (!uid || !id || !memoryDb.deletedTombstones?.[uid]) return;
   delete memoryDb.deletedTombstones[uid][`${col}/${id}`];
+}
+
+export function clearDeletedTombstone(uid: string, col: EmbeddedCollectionName, id: string): void {
+  clearTombstoneInternal(uid, col, id);
+  schedulePersist();
 }
 
 export function getDeletedTombstonesList(uid: string): DeletedTombstoneEntry[] {
@@ -1957,6 +2026,232 @@ export async function replaceAllCollectionsFromComputerSnapshot(params: {
   notifyListeners(true);
   await runCoalescedIdbWrite();
   return { counts };
+}
+
+function extractRecordUpdatedMs(rec?: Record<string, unknown> | null): number {
+  if (!rec) return 0;
+  const raw = rec.updatedAt;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { toMillis?: () => number; seconds?: number };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        return Number(obj.toMillis()) || 0;
+      } catch {
+        return 0;
+      }
+    }
+    if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+      return obj.seconds * 1000;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Non-Destructive Smart Merge Sync (PC -> Mobile):
+ * - Preserves ALL existing local Mobile records (never wipes any collection bucket).
+ * - Adds new records from PC by unique `id`.
+ * - Updates existing records when the incoming PC version is newer (or equal `updatedAt`/`rev`).
+ * - Preserves Mobile-local `customReminders` & `debtReminderIncludeAmount` if local party is newer.
+ * - Preserves Mobile-created vouchers (`sourceDevice === 'mobile'`) if local edit is newer.
+ * - Applies explicit `isDeleted: true` tombstones (`deletedIds`) ONLY for those specific IDs.
+ * - Deduplicates `accounts` by code (preferring non-zero balance over 0-balance placeholders).
+ */
+export async function mergeAllCollectionsFromComputerSnapshot(params: {
+  uid: string;
+  collections: Partial<
+    Record<EmbeddedCollectionName, Array<{ id: string; data: Record<string, unknown> }>>
+  >;
+  deletedIds?: Partial<Record<EmbeddedCollectionName, string[]>>;
+  settings?: Record<string, unknown> | null;
+}): Promise<{ counts: Record<string, number>; added: number; updated: number; deleted: number }> {
+  await hydrateEmbeddedDesktopDb();
+  const { uid, collections, deletedIds, settings } = params;
+  const counts: Record<string, number> = {};
+  let added = 0;
+  let updated = 0;
+  let deleted = 0;
+
+  const targetCols: EmbeddedCollectionName[] = [
+    'accounts',
+    'parties',
+    'products',
+    'imeis',
+    'invoices',
+    'repairs',
+    'installments',
+    'vouchers',
+    'auditLogs',
+    'shiftCloses',
+    'quotations',
+    'trashItems',
+  ];
+
+  for (const col of targetCols) {
+    const bucket = memoryDb.collections[col];
+    const colDeletes = deletedIds?.[col];
+    if (Array.isArray(colDeletes) && colDeletes.length > 0) {
+      for (const delId of colDeletes) {
+        if (delId && bucket[delId]) {
+          delete bucket[delId];
+          deleted += 1;
+        }
+      }
+    }
+
+    const incomingList = collections[col] || [];
+    for (const item of incomingList) {
+      if (!item?.id || !item.data) continue;
+      if (item.data.isDeleted === true) {
+        if (bucket[item.id]) {
+          delete bucket[item.id];
+          deleted += 1;
+        }
+        continue;
+      }
+
+      const sanitized = (sanitizeValue(item.data) || {}) as Record<string, unknown>;
+      const existing = bucket[item.id];
+      const incomingRecord: Record<string, unknown> = {
+        ...sanitized,
+        id: item.id,
+        ownerId: uid,
+        isDeleted: false,
+      };
+
+      if (!existing) {
+        // Keep `accounts` deduplicated by code
+        if (col === 'accounts' && incomingRecord.code) {
+          const codeKey = String(incomingRecord.code).trim();
+          const existingSameCode = Object.entries(bucket).find(
+            ([, doc]) => String(doc.ownerId || uid) === uid && String(doc.code || '').trim() === codeKey
+          );
+          if (existingSameCode) {
+            const [prevId, prevDoc] = existingSameCode;
+            const prevBal = Math.abs(Number(prevDoc.balance) || 0);
+            const curBal = Math.abs(Number(incomingRecord.balance) || 0);
+            if (curBal >= prevBal) {
+              if (prevId !== item.id) delete bucket[prevId];
+              bucket[item.id] = incomingRecord;
+              updated += 1;
+            }
+            continue;
+          }
+        }
+        bucket[item.id] = incomingRecord;
+        added += 1;
+        continue;
+      }
+
+      const existingMs = extractRecordUpdatedMs(existing);
+      const incomingMs = extractRecordUpdatedMs(incomingRecord);
+      const existingRev = Number(existing.rev) || 0;
+      const incomingRev = Number(incomingRecord.rev) || 0;
+
+      // Never overwrite a newer Mobile-created/edited voucher with an older PC copy
+      if (
+        col === 'vouchers' &&
+        existing.sourceDevice === 'mobile' &&
+        existingMs > 0 &&
+        incomingMs > 0 &&
+        existingMs > incomingMs
+      ) {
+        continue;
+      }
+
+      const shouldApplyIncoming =
+        incomingMs >= existingMs ||
+        (incomingMs === 0 && existingMs === 0) ||
+        incomingRev > existingRev;
+
+      if (shouldApplyIncoming) {
+        if (col === 'parties') {
+          const localHasCustomReminders =
+            Array.isArray(existing.customReminders) && existing.customReminders.length > 0;
+          const incomingHasCustomReminders = Array.isArray(incomingRecord.customReminders);
+          const mergedParty: Record<string, unknown> = { ...incomingRecord };
+          if (localHasCustomReminders && (!incomingHasCustomReminders || existingMs > incomingMs)) {
+            mergedParty.customReminders = existing.customReminders;
+          }
+          if (
+            typeof existing.debtReminderIncludeAmount === 'boolean' &&
+            (typeof incomingRecord.debtReminderIncludeAmount !== 'boolean' || existingMs > incomingMs)
+          ) {
+            mergedParty.debtReminderIncludeAmount = existing.debtReminderIncludeAmount;
+          }
+          if (existingMs > incomingMs) {
+            if (typeof existing.debtReminderEnabled === 'boolean') {
+              mergedParty.debtReminderEnabled = existing.debtReminderEnabled;
+            }
+            if (typeof existing.debtReminderFrequency === 'string') {
+              mergedParty.debtReminderFrequency = existing.debtReminderFrequency;
+            }
+            if (typeof existing.nextReminderDate === 'string') {
+              mergedParty.nextReminderDate = existing.nextReminderDate;
+            }
+            if (typeof existing.debtReminderNote === 'string') {
+              mergedParty.debtReminderNote = existing.debtReminderNote;
+            }
+          }
+          bucket[item.id] = mergedParty;
+        } else {
+          bucket[item.id] = incomingRecord;
+        }
+        updated += 1;
+      } else if (col === 'parties') {
+        // Incoming is older overall, but keep phone's fields untouched
+        continue;
+      }
+    }
+
+    counts[col] = Object.values(bucket).filter((doc) => {
+      const docOwner = String(doc.ownerId || '');
+      return (!docOwner || docOwner === uid) && doc.isDeleted !== true;
+    }).length;
+  }
+
+  // Merge settings safely — preserve fresher autoSchedule by updatedAtMs
+  if (settings && typeof settings === 'object') {
+    const existingSettings = memoryDb.collections.settings[uid] || {};
+    const sanitizedSettings = (sanitizeValue(settings) || {}) as Record<string, unknown>;
+    const existingAuto =
+      existingSettings.autoSchedule && typeof existingSettings.autoSchedule === 'object'
+        ? (existingSettings.autoSchedule as Record<string, unknown>)
+        : null;
+    const incomingAuto =
+      sanitizedSettings.autoSchedule && typeof sanitizedSettings.autoSchedule === 'object'
+        ? (sanitizedSettings.autoSchedule as Record<string, unknown>)
+        : null;
+    let mergedAuto = incomingAuto || existingAuto;
+    if (existingAuto && incomingAuto) {
+      const existingAutoMs = Number(existingAuto.updatedAtMs) || 0;
+      const incomingAutoMs = Number(incomingAuto.updatedAtMs) || 0;
+      mergedAuto = existingAutoMs > incomingAutoMs ? existingAuto : incomingAuto;
+    }
+    memoryDb.collections.settings[uid] = {
+      ...existingSettings,
+      ...sanitizedSettings,
+      ...(mergedAuto ? { autoSchedule: mergedAuto } : {}),
+      id: uid,
+      ownerId: uid,
+    };
+    counts.settings = 1;
+  } else {
+    counts.settings = memoryDb.collections.settings[uid] ? 1 : 0;
+  }
+
+  workspaceReadCache.delete(uid);
+  memoryDb.updatedAt = Date.now();
+  bumpAllCollectionVersions();
+  schedulePersist();
+  notifyListeners(true);
+  await runCoalescedIdbWrite();
+  return { counts, added, updated, deleted };
 }
 
 const safeStr = (val: unknown, fallback = ''): string => {

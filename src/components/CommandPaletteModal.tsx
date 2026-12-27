@@ -131,7 +131,7 @@ export function CommandPaletteModal({
         subtitle: 'تحصيل مبلغ من عميل',
         badge: 'F9',
         icon: 'voucher',
-        keywords: 'سند قبض له تحصيل receipt f9',
+        keywords: 'سند قبض له تحصيل receipt f9 f3',
       },
       {
         id: 'new_payment',
@@ -139,7 +139,15 @@ export function CommandPaletteModal({
         subtitle: 'صرف مبلغ لمورد أو مصروف',
         badge: 'F10',
         icon: 'voucher',
-        keywords: 'سند صرف عليه مصروف payment f10',
+        keywords: 'سند صرف عليه مصروف payment f10 f4',
+      },
+      {
+        id: 'open_statement',
+        title: 'كشف الحساب التفصيلي',
+        subtitle: 'عرض كشف حساب عميل أو مورد أو صندوق بجميع العملات',
+        badge: 'F8',
+        icon: 'invoice',
+        keywords: 'كشف حساب عميل مورد statement f8 f5',
       },
       {
         id: 'open_cashbox_close',
@@ -152,10 +160,10 @@ export function CommandPaletteModal({
       {
         id: 'open_audit',
         title: 'مدقق المطابقة الذاتي',
-        subtitle: 'فحص سلامة الأرصدة والصناديق والمخزون',
+        subtitle: 'فحص سلامة الأرصدة والصناديق والمخزون بدقة 0.00',
         badge: 'تدقيق',
         icon: 'audit',
-        keywords: 'مدقق مطابقة فحص توازن audit',
+        keywords: 'مدقق مطابقة فحص توازن audit 0.00',
       },
     ];
 
@@ -211,7 +219,7 @@ export function CommandPaletteModal({
           icon: 'party',
           onSelect: () => {
             onClose();
-            onQuickAction('open_statement');
+            onNavigate('statement');
           },
         });
       }
@@ -328,12 +336,12 @@ export function CommandPaletteModal({
 
   return (
     <div
-      className="fixed inset-0 z-[70] bg-slate-950/70 flex items-start justify-center pt-[10vh] px-4 amh-backdrop-fade"
+      className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-[3px] flex items-start justify-center pt-[10vh] px-4 amh-backdrop-fade"
       dir="rtl"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl bg-[#181A1E] border border-[#D9B23B]/45 rounded-2xl shadow-2xl overflow-hidden text-[#F8F9FA] amh-disclosure-in"
+        className="w-full max-w-2xl bg-[#12161F] border border-[#D4AF37]/40 rounded-2xl shadow-2xl overflow-hidden text-[#F8F9FA] amh-popover-enter"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === 'Escape') {
@@ -351,8 +359,8 @@ export function CommandPaletteModal({
           }
         }}
       >
-        <div className="px-4 py-3 border-b border-white/10 flex items-center gap-3">
-          <Search className="w-5 h-5 text-[#D9B23B] shrink-0" />
+        <div className="px-4 py-3 border-b border-white/[0.08] flex items-center gap-3 bg-[#171C28]/70">
+          <Search className="w-5 h-5 text-[#E5C158] shrink-0" />
           <input
             ref={inputRef}
             type="text"
@@ -426,12 +434,12 @@ export function CommandPaletteModal({
           )}
         </div>
 
-        <div className="px-4 py-2 border-t border-white/10 bg-[#121417] flex items-center justify-between text-[10.5px] text-slate-400">
+        <div className="px-4 py-2 border-t border-white/[0.08] bg-[#0B0D11] flex items-center justify-between text-[10.5px] text-slate-400">
           <span className="inline-flex items-center gap-2">
-            <Calculator className="w-3.5 h-3.5 text-[#D9B23B]" />
-            استخدم الأسهم ↑↓ للتنقل و Enter للفتح السريع
+            <Calculator className="w-3.5 h-3.5 text-[#D4AF37]" />
+            استخدم الأسهم ↑↓ للتنقل و Enter للفتح السريع و Esc للإغلاق
           </span>
-          <span className="font-mono" dir="ltr">
+          <span className="font-mono-num px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-[#E5C158]" dir="ltr">
             Ctrl + K
           </span>
         </div>

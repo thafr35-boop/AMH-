@@ -50,6 +50,7 @@ import {
   type SyncSafetyTelemetry,
 } from '../lib/syncEngine';
 import {
+  canMutateVouchersOnMobile,
   isPhoneReadOnlyMode,
   notifyPhoneReadOnlyBlocked,
   PHONE_READ_ONLY_MESSAGE,
@@ -93,6 +94,7 @@ import {
 import {
   adoptOtherOwnerRecordsIntoCurrentUid,
   beginEmbeddedDbBatch,
+  clearDeletedTombstone,
   clearPendingCloudOps,
   type EmbeddedBatchOp,
   type EmbeddedCollectionName,
@@ -112,6 +114,7 @@ import {
   localDeleteDoc,
   localSetDoc,
   localUpdateDoc,
+  mergeAllCollectionsFromComputerSnapshot,
   mergeRemoteCollectionIntoPrimaryDb,
   readEmbeddedWorkspaceData,
   reloadEmbeddedDesktopDbFromDisk,
@@ -135,14 +138,18 @@ import {
 import {
   clearStoredRelayOutbox,
   enqueueRelayPush,
+  flushMobileReminderSettingsOutbox,
   flushMobileVoucherOutbox,
   flushRelayOutbox,
   flushRelayOutboxDetailed,
+  getMobileVoucherOutboxCount,
   getStoredRelaySeq,
   pullRelaySince,
+  pushAutoSendSettingsToRelay,
   pushMobileVoucherToRelay,
   pushRelayAuthoritativeSnapshot,
   pushRelaySnapshotChunked,
+  queueMobileReminderSettingsPatch,
   scheduleRelayAck,
   setActiveBalanceChecksum,
   setStoredRelaySeq,
@@ -257,6 +264,7 @@ let activeLocalFirstUid: string | null = null;
 let activeCloudSyncEnabled = false;
 let activeSyncPlatform = 'web';
 let lastDiskChangeSignalAt = 0;
+let manualSyncInFlight = false;
 
 export function getLastLocalDataMutationMs(): number {
   return lastDiskChangeSignalAt;
@@ -264,6 +272,7 @@ export function getLastLocalDataMutationMs(): number {
 
 function canPushDirectToCloud(): boolean {
   if (isPhoneReadOnlyMode()) return false;
+  if (!manualSyncInFlight) return false;
   if (!activeLocalFirstUid || !activeCloudSyncEnabled) return false;
   if (isFirestoreQuotaPaused()) return false;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
@@ -273,6 +282,7 @@ function canPushDirectToCloud(): boolean {
 
 function canPushToRelay(): boolean {
   if (isPhoneReadOnlyMode()) return false;
+  if (!manualSyncInFlight) return false;
   if (!activeLocalFirstUid) return false;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   if (!auth.currentUser || auth.currentUser.uid !== activeLocalFirstUid) return false;
@@ -822,18 +832,51 @@ function writeBatch(firestore: typeof db) {
       const enqueuedAtMs = enqueuePendingCloudOps(uidSnapshot, touched, { silent: false });
       if (!canPushDirectToCloud()) return;
 
+      const commitCloudOpsChunked = async (): Promise<'synced' | 'quota' | 'deferred' | 'offline' | 'error'> => {
+        if (cloudBatchStageFailed) return 'error';
+        if (cloudOps.length <= 450) {
+          return runCloudWriteWithTimeout(cloudBatch.commit(), 8000, () => {
+            if (touchedPaths.length > 0) {
+              clearPendingCloudOps(uidSnapshot, touchedPaths, enqueuedAtMs);
+              if (touchedPaths.some(isBusinessCollectionPath)) {
+                pushCloudSyncStampNow(uidSnapshot, hadDelete);
+              }
+            }
+          });
+        }
+        for (let i = 0; i < cloudOps.length; i += 450) {
+          const chunk = cloudOps.slice(i, i + 450);
+          const chunkBatch = rawWriteBatch(firestore);
+          for (const op of chunk) {
+            if (op.type === 'delete') {
+              chunkBatch.delete(op.ref as Parameters<typeof chunkBatch.delete>[0]);
+            } else if (op.type === 'set') {
+              if (op.opts) {
+                chunkBatch.set(op.ref as Parameters<typeof chunkBatch.set>[0], op.data || {}, op.opts);
+              } else {
+                chunkBatch.set(op.ref as Parameters<typeof chunkBatch.set>[0], op.data || {});
+              }
+            } else if (op.type === 'update' && op.data && Object.keys(op.data).length > 0) {
+              chunkBatch.update(op.ref as Parameters<typeof chunkBatch.update>[0], op.data);
+            }
+          }
+          const chunkOutcome = await runCloudWriteWithTimeout(chunkBatch.commit(), 8000);
+          if (chunkOutcome !== 'synced') {
+            return chunkOutcome;
+          }
+        }
+        if (touchedPaths.length > 0) {
+          clearPendingCloudOps(uidSnapshot, touchedPaths, enqueuedAtMs);
+          if (touchedPaths.some(isBusinessCollectionPath)) {
+            pushCloudSyncStampNow(uidSnapshot, hadDelete);
+          }
+        }
+        return 'synced';
+      };
+
       // Dispatch Firestore commit immediately in background so slow connections or SDK backoff never stall the user interface
       void (async () => {
-        const outcome = cloudBatchStageFailed
-          ? ('error' as const)
-          : await runCloudWriteWithTimeout(cloudBatch.commit(), 8000, () => {
-              if (touchedPaths.length > 0) {
-                clearPendingCloudOps(uidSnapshot, touchedPaths, enqueuedAtMs);
-                if (touchedPaths.some(isBusinessCollectionPath)) {
-                  pushCloudSyncStampNow(uidSnapshot, hadDelete);
-                }
-              }
-            });
+        const outcome = await commitCloudOpsChunked();
 
         if (outcome === 'synced') {
           clearPendingCloudOps(uidSnapshot, touchedPaths, enqueuedAtMs);
@@ -1288,9 +1331,11 @@ export function useAmhData(
   const relayCollectionSeedSigRef = useRef<Map<string, string>>(new Map());
   const relayForcedSnapSeqRef = useRef<number>(-1);
   const lastPcAuthoritativeReplaceSigRef = useRef<string>('');
+  const lastPcSnapPullSigRef = useRef<string>('');
   const lastMobileChecksumHealRef = useRef<string>('');
   const lastMobileHealAttemptMsRef = useRef<number>(0);
   const lastPeerMismatchHealMsRef = useRef<number>(0);
+  const lastCountProbeMsRef = useRef<number>(0);
   const lastWakeSyncMsRef = useRef<number>(0);
   const [lastSyncedAt, setLastSyncedAt] = useState<string>(() => {
     if (typeof window !== 'undefined' && uid) {
@@ -1413,9 +1458,9 @@ export function useAmhData(
         };
       } else if (deviceRole === 'mobile_secondary') {
         const opsSummary =
-          pushed > 0 || pulled > 0
-            ? ` (تم رفع ${pushed} واستلام ${pulled} سجل)`
-            : ' (جميع البيانات متطابقة)';
+          pulled > 0
+            ? ` (تم استلام ${pulled} سجل وتحديث الأرصدة)`
+            : ' (جميع البيانات متطابقة مع آخر نسخة)';
         const conflictNote =
           conflicts > 0 ? ` · تم حل ${conflicts} تضارب رقمي تلقائياً` : '';
 
@@ -1424,10 +1469,10 @@ export function useAmhData(
             id: nowId,
             status: 'synced_with_pc',
             title: 'تمت المزامنة مع الكمبيوتر بنجاح ✓',
-            detail: `${pcName} متصل ومحدّث الآن${opsSummary}${conflictNote}`,
+            detail: `${pcName} متصل ومحدّث الآن${opsSummary}${conflictNote} — وضع العرض فقط`,
             pcOnline: true,
             pcDeviceName: pcName,
-            pushedCount: pushed,
+            pushedCount: 0,
             pulledCount: pulled,
             conflictsResolved: conflicts,
             at: nowStamp,
@@ -1440,11 +1485,11 @@ export function useAmhData(
           result = {
             id: nowId,
             status: 'queued_for_pc',
-            title: 'تم الحفظ في الخادم — الكمبيوتر غير مفتوح حالياً',
-            detail: `تم رفع بيانات الهاتف بأمان${opsSummary}${conflictNote}، وستصل للكمبيوتر تلقائياً فور فتح البرنامج${lastSeenNote}.`,
+            title: 'تم التحديث من الخادم — الكمبيوتر غير مفتوح حالياً',
+            detail: `تم جلب آخر نسخة محفوظة من الخادم${opsSummary}${conflictNote} (الهاتف للعرض فقط)${lastSeenNote}.`,
             pcOnline: false,
             pcDeviceName: pcName,
-            pushedCount: pushed,
+            pushedCount: 0,
             pulledCount: pulled,
             conflictsResolved: conflicts,
             at: nowStamp,
@@ -1562,11 +1607,8 @@ export function useAmhData(
       if (paused) {
         setSyncError(null);
       } else if (wasPaused) {
-        // Daily quota reset automatically — wake up cloud sync immediately without requiring app reload
+        // Manual sync only: reset retry counter without triggering automatic background sync
         pendingRetryAttemptRef.current = 0;
-        window.setTimeout(() => {
-          void runDeltaSyncRef.current?.({ force: false, allowQuotaRetry: false });
-        }, 400);
       }
     });
   }, []);
@@ -2552,43 +2594,98 @@ export function useAmhData(
   }, [recordSyncFailure, deviceRole, currentDevice.platform]);
 
   const applyRelayDeltaEvent = useCallback(
-    async (targetUid: string, ev: SyncRelayDeltaEvent) => {
-      if (!targetUid) return;
+    async (targetUid: string, ev: SyncRelayDeltaEvent): Promise<number> => {
+      if (!targetUid) return 0;
+      const evPlat = String(ev.sourcePlatform || '').toLowerCase();
+      const isFromMobilePlatform =
+        evPlat === 'apk' ||
+        evPlat === 'ios' ||
+        evPlat === 'mobile' ||
+        evPlat === 'android' ||
+        evPlat === 'mobile_web' ||
+        evPlat === 'pwa_mobile';
+      const isMobileVoucherData = String(ev.data?.sourceDevice || '').toLowerCase() === 'mobile';
+      const isFromMobile = isFromMobilePlatform || isMobileVoucherData;
       const isMobileVoucherUpsert =
         ev.collection === 'vouchers' &&
         ev.op === 'upsert' &&
         !ev.isDeleted &&
         ev.data?.isDeleted !== true &&
         Boolean(ev.data) &&
-        (ev.data?.sourceDevice === 'mobile' ||
-          ev.sourcePlatform === 'apk' ||
-          ev.sourcePlatform === 'ios' ||
-          ev.sourcePlatform === 'mobile');
+        isFromMobile;
+      const isPcPeerEvent = !isFromMobile;
 
-      // STRICT AUTHORITY: Computer (pc_primary) ONLY merges incoming Mobile voucher upserts
-      // (never overwrites other collections and never accepts deletes from Mobile).
-      if (deviceRole === 'pc_primary' && !isMobileVoucherUpsert) return;
+      // STRICT AUTHORITY:
+      // - Computer (pc_primary: Web & Windows EXE) accepts incoming Mobile voucher upserts
+      //   AND upserts/deletes pushed by OTHER pc_primary peers (Web <-> EXE).
+      // - Non-voucher writes and deletes from Mobile remain strictly blocked.
+      if (deviceRole === 'pc_primary' && !isMobileVoucherUpsert && !isPcPeerEvent) return 0;
+
+      let changedCount = 0;
 
       if (ev.collection === 'autotext') {
         if (ev.op === 'upsert' && ev.data) {
-          applyRemoteAutoTextSyncBundle(ev.data);
+          if (applyRemoteAutoTextSyncBundle(ev.data)) {
+            changedCount = 1;
+          }
         }
         if (ev.seq > getStoredRelaySeq(targetUid)) {
           setStoredRelaySeq(targetUid, ev.seq);
         }
-        return;
+        return changedCount;
       }
 
       const validCol =
         ev.collection === 'settings' ||
         (DELTA_SYNC_COLLECTIONS as readonly string[]).includes(ev.collection);
-      if (!validCol) return;
+      if (!validCol) return 0;
+
+      const prefs = getSyncSafetyPreferences();
 
       if (ev.op === 'delete' || ev.isDeleted || ev.data?.isDeleted === true) {
-        await localDeleteDoc(`${ev.collection}/${ev.docId}`);
+        if (ev.collection === 'settings') return 0;
+        const deletedAtIso =
+          ev.deletedAt ||
+          (typeof ev.data?.deletedAt === 'string' && ev.data.deletedAt) ||
+          new Date(ev.updatedAtMs || Date.now()).toISOString();
+        const mergeDelRes = await mergeRemoteCollectionIntoPrimaryDb(
+          targetUid,
+          ev.collection as EmbeddedCollectionName,
+          [
+            {
+              id: ev.docId,
+              data: {
+                id: ev.docId,
+                isDeleted: true,
+                deletedAt: deletedAtIso,
+                updatedAt: deletedAtIso,
+              },
+            },
+          ],
+          0,
+          false,
+          {
+            antiWipeGuard: prefs.antiWipeGuard,
+            timestampConflictGuard: prefs.timestampConflictGuard,
+            deviceRole,
+            pcPrimaryAuthority: deviceRole === 'pc_primary' ? false : prefs.pcPrimaryAuthority,
+            skipWatermarkUpdate: true,
+          }
+        );
+        changedCount = mergeDelRes.removed;
       } else if (ev.data) {
-        const prefs = getSyncSafetyPreferences();
-        await mergeRemoteCollectionIntoPrimaryDb(
+        let shouldIgnoreLocalDelete = deviceRole === 'pc_primary' && isPcPeerEvent;
+        if (ev.collection === 'parties' && !ev.data.isDeleted) {
+          const snapChk = readEmbeddedWorkspaceData(targetUid);
+          const isExplicitlyTrashed = (snapChk.trashItems || []).some(
+            (t) => String(t.entityType || '') === 'party' && String(t.originalId || '').trim() === ev.docId
+          );
+          if (!isExplicitlyTrashed) {
+            clearDeletedTombstone(targetUid, 'parties', ev.docId);
+            shouldIgnoreLocalDelete = false;
+          }
+        }
+        const mergeRes = await mergeRemoteCollectionIntoPrimaryDb(
           targetUid,
           ev.collection as EmbeddedCollectionName,
           [{ id: ev.docId, data: ev.data }],
@@ -2601,9 +2698,10 @@ export function useAmhData(
             pcPrimaryAuthority: deviceRole === 'pc_primary' ? false : prefs.pcPrimaryAuthority,
             skipWatermarkUpdate: true,
             enqueueMergedForCloud: false,
-            ignoreLocallyDeleted: false,
+            ignoreLocallyDeleted: shouldIgnoreLocalDelete,
           }
         );
+        changedCount = mergeRes.upserted;
         if (ev.collection === 'settings') {
           const autoJson = (ev.data.autoSchedule as { autoTextStateJson?: unknown } | undefined)
             ?.autoTextStateJson;
@@ -2650,8 +2748,9 @@ export function useAmhData(
           : `مزامنة فورية مباشر (${ev.collection}) ✓`
       );
       recordSyncSuccess(0);
+      return changedCount;
     },
-    [deviceRole, currentDevice.platform, recordSyncSuccess]
+    [deviceRole, currentDevice.platform, recordSyncSuccess, normalizeWorkspaceSettings]
   );
 
   const collectPcAuthoritativeDeleteOps = useCallback(
@@ -2678,10 +2777,18 @@ export function useAmhData(
         account: 'accounts',
         quotation: 'quotations',
       };
+      const confirmedTrashPartyIds = new Set(
+        (snap.trashItems || [])
+          .filter((t) => String(t.entityType || '') === 'party')
+          .map((t) => String(t.originalId || '').trim())
+          .filter(Boolean)
+      );
       const dedup = new Map<string, SyncRelayOp>();
       for (const entry of getDeletedTombstonesList(targetUid)) {
         const liveSet = colLists[entry.col];
         if (!liveSet || liveSet.has(entry.id)) continue;
+        // Never propagate unconfirmed party tombstones back as deletes (prevents accidental/dedup deletion loops)
+        if (entry.col === 'parties' && !confirmedTrashPartyIds.has(entry.id)) continue;
         dedup.set(`${entry.col}/${entry.id}`, {
           collection: entry.col,
           docId: entry.id,
@@ -2721,8 +2828,8 @@ export function useAmhData(
         bypassSeedMarker?: boolean;
         authoritativeReplace?: boolean;
       }
-    ): Promise<{ pushedCount: number; peerSummary?: RelayPeerSummary }> => {
-      if (!targetUid) return { pushedCount: 0 };
+    ): Promise<{ ok: boolean; pushedCount: number; peerSummary?: RelayPeerSummary; error?: string }> => {
+      if (!targetUid) return { ok: true, pushedCount: 0 };
       const snap = readEmbeddedWorkspaceData(targetUid);
       const hasLocalBusinessDocs =
         snap.accounts.length > 0 ||
@@ -2739,7 +2846,7 @@ export function useAmhData(
         relaySeededUidRef.current === seedMarker &&
         !options?.remoteCounts
       ) {
-        return { pushedCount: 0 };
+        return { ok: true, pushedCount: 0 };
       }
 
       const remoteCounts = options?.remoteCounts;
@@ -2859,7 +2966,7 @@ export function useAmhData(
         }
       }
 
-      if (ops.length === 0) return { pushedCount: 0 };
+      if (ops.length === 0) return { ok: true, pushedCount: 0 };
 
       if (deviceRole === 'pc_primary') {
         const chk = computeBalanceChecksum(
@@ -2886,8 +2993,10 @@ export function useAmhData(
         }
       }
       return {
+        ok: seedRes.ok,
         pushedCount: seedRes.pushedCount,
         peerSummary: seedRes.peerSummary,
+        ...(seedRes.error ? { error: seedRes.error } : {}),
       };
     },
     [currentDevice.platform, deviceRole, collectPcAuthoritativeDeleteOps]
@@ -2961,9 +3070,11 @@ export function useAmhData(
         setLocalBalanceChecksum(preChk);
       }
 
-      // Flush queued offline Mobile vouchers BEFORE pulling so edits survive offline/quota pauses
+      // Flush queued offline Mobile vouchers AND debt sending/reminder timings BEFORE pulling
+      // so all mobile edits survive offline/quota pauses and reach PC on every sync.
       if (deviceRole === 'mobile_secondary') {
         await flushMobileVoucherOutbox(targetUid);
+        await flushMobileReminderSettingsOutbox(targetUid);
       }
 
       const pushRes = await flushRelayOutboxDetailed(targetUid, currentDevice.platform);
@@ -2986,6 +3097,7 @@ export function useAmhData(
         Boolean(options?.allowDisasterRestore)
       );
       if (!pullRes || !pullRes.ok) {
+        setRelayConnected(false);
         return {
           ok: false,
           appliedCount: 0,
@@ -3001,29 +3113,24 @@ export function useAmhData(
         updatePeerSummary(pullRes.peerSummary);
       }
 
-      // On PC (Master), merge any incoming Mobile voucher delta FIRST so checksum checks never overwrite it
-      if (deviceRole === 'pc_primary' && pullRes.mode === 'delta' && Array.isArray(pullRes.events)) {
-        const incomingMobileVouchers = pullRes.events.filter(
-          (ev) =>
-            ev.collection === 'vouchers' &&
-            ev.op === 'upsert' &&
-            !ev.isDeleted &&
-            ev.data?.isDeleted !== true &&
-            Boolean(ev.data) &&
-            (ev.data?.sourceDevice === 'mobile' ||
-              ev.sourcePlatform === 'apk' ||
-              ev.sourcePlatform === 'ios' ||
-              ev.sourcePlatform === 'mobile')
-        );
-        if (incomingMobileVouchers.length > 0) {
-          beginEmbeddedDbBatch();
-          try {
-            for (const ev of incomingMobileVouchers) {
-              await applyRelayDeltaEvent(targetUid, ev);
+      let pcPreAppliedCount = 0;
+
+      // On PC (Web & Windows EXE), merge incoming Relay deltas (mobile vouchers + other pc_primary peers)
+      // FIRST so checksum checks never overwrite newer Web-created customers/invoices/vouchers!
+      if (deviceRole === 'pc_primary' && pullRes.mode === 'delta' && Array.isArray(pullRes.events) && pullRes.events.length > 0) {
+        beginEmbeddedDbBatch();
+        try {
+          for (const ev of pullRes.events) {
+            if (options?.skipCollections?.has(ev.collection)) {
+              if (ev.seq > getStoredRelaySeq(targetUid)) {
+                setStoredRelaySeq(targetUid, ev.seq);
+              }
+              continue;
             }
-          } finally {
-            endEmbeddedDbBatch(true);
+            pcPreAppliedCount += await applyRelayDeltaEvent(targetUid, ev);
           }
+        } finally {
+          endEmbeddedDbBatch(true);
         }
       }
 
@@ -3033,10 +3140,10 @@ export function useAmhData(
         relaySeededUidRef.current = null;
         relayCollectionSeedSigRef.current.clear();
         relayForcedSnapSeqRef.current = -1;
+        lastPcSnapPullSigRef.current = '';
       }
 
       const remoteCounts = pullRes.peerSummary?.collectionCounts;
-      const localSnapNow = readEmbeddedWorkspaceData(targetUid);
       const relayTrackedCols = [
         'accounts',
         'parties',
@@ -3048,6 +3155,217 @@ export function useAmhData(
         'vouchers',
         'quotations',
       ] as const;
+
+      // If another pc_primary peer (e.g. Web) pushed additional customers/transactions while EXE was closed
+      // or lagged past delta ring buffer, non-destructively pull & merge Relay's snapshot FIRST before checking
+      // whether EXE needs to seed/replace Relay downward!
+      const preCheckSnap = readEmbeddedWorkspaceData(targetUid);
+      const preRemoteCountsSig = remoteCounts
+        ? relayTrackedCols.map((c) => `${c}:${Number(remoteCounts[c]) || 0}`).join('|')
+        : '';
+      const preRemoteChk = pullRes.peerSummary?.balanceChecksum || '';
+      const pcPreSnapSig = `${preRemoteChk}:${pullRes.latestSeq}:${preRemoteCountsSig}`;
+      const preLocalChk =
+        deviceRole === 'pc_primary'
+          ? computeBalanceChecksum(
+              preCheckSnap.accounts,
+              preCheckSnap.parties,
+              preCheckSnap.invoices,
+              preCheckSnap.vouchers,
+              normalizeWorkspaceSettings(preCheckSnap.settings || null, targetUid)
+            )
+          : '';
+      const pcHasRemoteCountExcess =
+        deviceRole === 'pc_primary' &&
+        Boolean(pullRes.peerSummary?.hasBusinessData) &&
+        Boolean(remoteCounts) &&
+        relayTrackedCols.some((col) => {
+          const localArr = (preCheckSnap as unknown as Record<string, unknown[]>)[col];
+          const localLen = Array.isArray(localArr) ? localArr.length : 0;
+          return (Number(remoteCounts?.[col]) || 0) > localLen;
+        });
+      const pcHasUnpulledPeerDiff =
+        deviceRole === 'pc_primary' &&
+        Boolean(pullRes.peerSummary?.hasBusinessData) &&
+        ((pullRes.latestSeq > sinceSeq && pullRes.mode === 'noop') ||
+          Boolean(preRemoteChk && preLocalChk && preRemoteChk !== preLocalChk && pullRes.latestSeq > sinceSeq) ||
+          pcHasRemoteCountExcess) &&
+        lastPcSnapPullSigRef.current !== pcPreSnapSig;
+
+      const pcCoreMissingPre =
+        deviceRole === 'pc_primary' &&
+        (preCheckSnap.parties?.length || 0) === 0 &&
+        (preCheckSnap.invoices?.length || 0) === 0 &&
+        (preCheckSnap.vouchers?.length || 0) === 0 &&
+        (preCheckSnap.products?.length || 0) === 0 &&
+        Boolean(pullRes.peerSummary?.hasBusinessData);
+
+      let effectivePullRes = pullRes;
+      let pcSnapshotPulledOk = false;
+      const pcSnapshotMergeSkipped = new Set<string>();
+      if (
+        deviceRole === 'pc_primary' &&
+        (pcCoreMissingPre || options?.allowDisasterRestore || pcHasUnpulledPeerDiff || effectivePullRes.mode === 'snapshot') &&
+        pullRes.peerSummary?.hasBusinessData
+      ) {
+        if (effectivePullRes.mode !== 'snapshot') {
+          const pcSnapRes = await pullRelaySince(
+            targetUid,
+            0,
+            sinceSeq,
+            true,
+            Boolean(options?.allowDisasterRestore || pcCoreMissingPre)
+          );
+          if (pcSnapRes && pcSnapRes.ok && pcSnapRes.mode === 'snapshot') {
+            effectivePullRes = pcSnapRes;
+            if (pcSnapRes.peerSummary) {
+              updatePeerSummary(pcSnapRes.peerSummary);
+            }
+          }
+        }
+        if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
+          pcSnapshotPulledOk = true;
+          lastPcSnapPullSigRef.current = pcPreSnapSig;
+          const prefs = getSyncSafetyPreferences();
+          const pcProtectedPaths = new Set<string>();
+          const pcConfirmedTrashPaths = new Set<string>();
+          const entityToColMap: Record<string, string> = {
+            invoice: 'invoices',
+            voucher: 'vouchers',
+            party: 'parties',
+            product: 'products',
+            repair: 'repairs',
+            installment: 'installments',
+            account: 'accounts',
+            quotation: 'quotations',
+          };
+          for (const t of preCheckSnap.trashItems || []) {
+            const c = entityToColMap[String(t.entityType || '')];
+            const oid = String(t.originalId || '').trim();
+            if (c && oid) pcConfirmedTrashPaths.add(`${c}/${oid}`);
+          }
+          for (const dOp of collectPcAuthoritativeDeleteOps(targetUid, preCheckSnap)) {
+            pcProtectedPaths.add(`${dOp.collection}/${dOp.docId}`);
+          }
+          beginEmbeddedDbBatch();
+          try {
+            for (const [col, items] of Object.entries(effectivePullRes.collections)) {
+              if (options?.skipCollections?.has(col)) continue;
+              if (col === 'autotext') {
+                for (const item of items) {
+                  if (item.op === 'upsert' && item.data) {
+                    if (applyRemoteAutoTextSyncBundle(item.data)) {
+                      pcPreAppliedCount += 1;
+                    }
+                  }
+                }
+                continue;
+              }
+              const validCol =
+                col === 'settings' || (DELTA_SYNC_COLLECTIONS as readonly string[]).includes(col);
+              if (!validCol) continue;
+
+              const deletes = items.filter(
+                (i) => i.op === 'delete' || i.isDeleted === true || i.data?.isDeleted === true
+              );
+              if (deletes.length > 0 && col !== 'settings') {
+                const delDocs = deletes.map((d) => ({
+                  id: d.id,
+                  data: {
+                    id: d.id,
+                    isDeleted: true,
+                    deletedAt: d.deletedAt || new Date(d.updatedAtMs || Date.now()).toISOString(),
+                    updatedAt: d.deletedAt || new Date(d.updatedAtMs || Date.now()).toISOString(),
+                  },
+                }));
+                const delRes = await mergeRemoteCollectionIntoPrimaryDb(
+                  targetUid,
+                  col as EmbeddedCollectionName,
+                  delDocs,
+                  0,
+                  false,
+                  {
+                    antiWipeGuard: prefs.antiWipeGuard,
+                    timestampConflictGuard: prefs.timestampConflictGuard,
+                    deviceRole,
+                    pcPrimaryAuthority: false,
+                    skipWatermarkUpdate: true,
+                  }
+                );
+                pcPreAppliedCount += delRes.removed;
+              }
+
+              const upserts = items
+                .filter((i) => {
+                  if (i.op !== 'upsert' || i.isDeleted || !i.data || i.data.isDeleted === true) {
+                    return false;
+                  }
+                  const p = `${col}/${i.id}`;
+                  if (pcProtectedPaths.has(p)) {
+                    pcSnapshotMergeSkipped.add(p);
+                    return false;
+                  }
+                  return true;
+                })
+                .map((i) => {
+                  // Recover live parties from Web/Relay that were only blocked by an unconfirmed stale local tombstone
+                  if (col === 'parties' && !pcConfirmedTrashPaths.has(`parties/${i.id}`)) {
+                    clearDeletedTombstone(targetUid, 'parties', i.id);
+                  }
+                  return { id: i.id, data: i.data };
+                });
+
+              if (upserts.length > 0) {
+                const mergeRes = await mergeRemoteCollectionIntoPrimaryDb(
+                  targetUid,
+                  col as EmbeddedCollectionName,
+                  upserts,
+                  0,
+                  false,
+                  {
+                    antiWipeGuard: prefs.antiWipeGuard,
+                    timestampConflictGuard: prefs.timestampConflictGuard,
+                    deviceRole,
+                    pcPrimaryAuthority: false,
+                    skipWatermarkUpdate: true,
+                    enqueueMergedForCloud: false,
+                    ignoreLocallyDeleted: col !== 'parties',
+                  }
+                );
+                pcPreAppliedCount += mergeRes.upserted;
+                for (const p of mergeRes.ignoredDeletedPaths) {
+                  if (pcConfirmedTrashPaths.has(p)) {
+                    pcSnapshotMergeSkipped.add(p);
+                  }
+                }
+                if (col === 'settings') {
+                  for (const u of upserts) {
+                    const autoJson = (
+                      u.data.autoSchedule as { autoTextStateJson?: unknown } | undefined
+                    )?.autoTextStateJson;
+                    if (typeof autoJson === 'string' && autoJson.trim()) {
+                      applyRemoteAutoTextSyncBundle(autoJson);
+                    }
+                  }
+                }
+              }
+            }
+          } finally {
+            endEmbeddedDbBatch(true);
+          }
+          const confirmedDeletePushPaths = Array.from(pcSnapshotMergeSkipped).filter((p) =>
+            pcConfirmedTrashPaths.has(p)
+          );
+          if (confirmedDeletePushPaths.length > 0) {
+            pushPathsToRelay(
+              targetUid,
+              confirmedDeletePushPaths.map((p) => ({ path: p, type: 'delete' as const }))
+            );
+          }
+        }
+      }
+
+      const localSnapNow = readEmbeddedWorkspaceData(targetUid);
 
       const pcDeleteOpsPendingSeed =
         deviceRole === 'pc_primary'
@@ -3099,58 +3417,87 @@ export function useAmhData(
         setLocalBalanceChecksum(localBalanceChkNow);
       }
 
-      const pcHasLaggingRelayCol =
+      const effectiveCounts = effectivePullRes.peerSummary?.collectionCounts || remoteCounts;
+
+      const pcHasCountMismatch =
         deviceRole === 'pc_primary' &&
-        remoteCounts !== undefined &&
+        effectiveCounts !== undefined &&
         (relayTrackedCols.some((col) => {
           const localArr = (localSnapNow as unknown as Record<string, unknown[]>)[col];
-          return (
-            Array.isArray(localArr) &&
-            (localArr.length !== (Number(remoteCounts[col]) || 0) ||
-              pcHasUpdatedEditToSeed(col, localArr))
-          );
+          return Array.isArray(localArr) && localArr.length !== (Number(effectiveCounts[col]) || 0);
         }) ||
-          pcHasUnsentDeleteSeed ||
-          (Boolean(localSnapNow.settings) && (Number(remoteCounts.settings) || 0) === 0));
+          (Boolean(localSnapNow.settings) && (Number(effectiveCounts.settings) || 0) === 0));
 
-      const remotePeerChk = pullRes.peerSummary?.balanceChecksum || '';
+      const pcHasLaggingRelayCol =
+        deviceRole === 'pc_primary' &&
+        effectiveCounts !== undefined &&
+        (pcHasCountMismatch ||
+          relayTrackedCols.some((col) => {
+            const localArr = (localSnapNow as unknown as Record<string, unknown[]>)[col];
+            return Array.isArray(localArr) && pcHasUpdatedEditToSeed(col, localArr);
+          }) ||
+          pcHasUnsentDeleteSeed);
+
+      const remotePeerChk = effectivePullRes.peerSummary?.balanceChecksum || pullRes.peerSummary?.balanceChecksum || '';
       const pcHasBusinessLocally =
         localSnapNow.accounts.length > 0 ||
         localSnapNow.parties.length > 0 ||
         localSnapNow.invoices.length > 0 ||
         localSnapNow.vouchers.length > 0;
-      const pcChecksumSig = `${localBalanceChkNow}:${remotePeerChk}:${pullRes.latestSeq}`;
+      const pcChecksumSig = `${localBalanceChkNow}:${remotePeerChk}:${effectivePullRes.latestSeq}`;
       const pcNeedsChecksumReplace =
         deviceRole === 'pc_primary' &&
         pcHasBusinessLocally &&
-        Boolean(pullRes.peerSummary?.hasBusinessData) &&
+        Boolean(effectivePullRes.peerSummary?.hasBusinessData) &&
         remotePeerChk !== localBalanceChkNow &&
-        lastPcAuthoritativeReplaceSigRef.current !== pcChecksumSig;
+        lastPcAuthoritativeReplaceSigRef.current !== pcChecksumSig &&
+        (!pcHasRemoteCountExcess || pcSnapshotPulledOk);
+
+      const shouldAuthoritativeReplace =
+        pcNeedsChecksumReplace ||
+        (pcHasCountMismatch &&
+          pcHasBusinessLocally &&
+          (!pcHasRemoteCountExcess || pcSnapshotPulledOk));
 
       const relayMissingBusinessData =
-        pullRes.peerSummary?.hasBusinessData === false ||
-        (pullRes.peerSummary?.businessDocsCount !== undefined &&
-          pullRes.peerSummary.businessDocsCount === 0);
+        effectivePullRes.peerSummary?.hasBusinessData === false ||
+        (effectivePullRes.peerSummary?.businessDocsCount !== undefined &&
+          effectivePullRes.peerSummary.businessDocsCount === 0);
       const shouldSeedBusinessData =
-        pullRes.latestSeq === 0 ||
+        effectivePullRes.latestSeq === 0 ||
         (deviceRole === 'pc_primary' &&
           (relayMissingBusinessData || pcHasLaggingRelayCol || pcNeedsChecksumReplace));
 
       let seededRelayPushed = 0;
       if (shouldSeedBusinessData) {
-        if (pcNeedsChecksumReplace) {
-          lastPcAuthoritativeReplaceSigRef.current = pcChecksumSig;
-        }
-        const wasServerReset = pullRes.latestSeq === 0 && (pullRes.rev ?? pullRes.serverRev ?? 0) === 0;
+        const wasServerReset = effectivePullRes.latestSeq === 0 && (effectivePullRes.rev ?? effectivePullRes.serverRev ?? 0) === 0;
         const seedOut = await seedRelayWithLocalSnapshotIfEmpty(targetUid, {
-          remoteCounts,
-          forceAll: wasServerReset || pcNeedsChecksumReplace,
-          bypassSeedMarker: (wasServerReset || pcNeedsChecksumReplace) && deviceRole === 'pc_primary',
-          authoritativeReplace: pcNeedsChecksumReplace,
+          remoteCounts: effectiveCounts,
+          forceAll: wasServerReset || shouldAuthoritativeReplace,
+          bypassSeedMarker: (wasServerReset || shouldAuthoritativeReplace) && deviceRole === 'pc_primary',
+          authoritativeReplace: shouldAuthoritativeReplace,
         });
         seededRelayPushed = seedOut.pushedCount;
         if (seedOut.peerSummary) {
           updatePeerSummary(seedOut.peerSummary);
+        }
+        if (!seedOut.ok) {
+          if (pcNeedsChecksumReplace) {
+            lastPcAuthoritativeReplaceSigRef.current = '';
+          }
+          setRelayConnected(false);
+          return {
+            ok: false,
+            appliedCount: pcPreAppliedCount,
+            pushedCount: pushRes.pushedCount + seededRelayPushed,
+            skippedCount: pushRes.skippedCount,
+            conflictSkippedCount: pushRes.conflictSkippedCount,
+            peerSummary: seedOut.peerSummary || effectivePullRes.peerSummary || peerSummaryRef.current,
+            error: seedOut.error || 'تعذر رفع جميع بيانات الكمبيوتر إلى خادم المزامنة',
+          };
+        }
+        if (pcNeedsChecksumReplace) {
+          lastPcAuthoritativeReplaceSigRef.current = pcChecksumSig;
         }
         if (deviceRole === 'pc_primary' && typeof window !== 'undefined') {
           try {
@@ -3166,7 +3513,7 @@ export function useAmhData(
                     if (ms > maxMs) maxMs = ms;
                   }
                 }
-                nextDigest[col] = `${localArr.length}:${maxMs}:${Number(remoteCounts?.[col] ?? localArr.length)}`;
+                nextDigest[col] = `${localArr.length}:${maxMs}:${Number(effectiveCounts?.[col] ?? localArr.length)}`;
               }
             }
             window.localStorage.setItem(persistedPcDigestKey, JSON.stringify(nextDigest));
@@ -3175,6 +3522,7 @@ export function useAmhData(
           }
         }
         if (wasServerReset && seededRelayPushed > 0) {
+          setRelayConnected(true);
           if (deviceRole === 'pc_primary') {
             setLastGuardNotice('تمت إعادة تنشيط الخادم تلقائياً من الكمبيوتر');
             setLastGuardAt(formatSyncTimestamp(new Date()));
@@ -3182,47 +3530,50 @@ export function useAmhData(
           }
           return {
             ok: true,
-            appliedCount: 0,
+            appliedCount: pcPreAppliedCount,
             pushedCount: pushRes.pushedCount + seededRelayPushed,
             skippedCount: pushRes.skippedCount,
             conflictSkippedCount: pushRes.conflictSkippedCount,
-            peerSummary: seedOut.peerSummary || pullRes.peerSummary || peerSummaryRef.current,
+            peerSummary: seedOut.peerSummary || effectivePullRes.peerSummary || peerSummaryRef.current,
           };
         }
       }
 
-      // STRICT ONE-WAY SYNC AUTHORITY:
-      // - Phone (mobile_secondary) pulls from PC Relay.
-      // - Computer (pc_primary) ONLY pulls if the local PC DB is completely empty (disaster restore)
-      //   or the caller explicitly passed allowDisasterRestore: true. Otherwise PC pushes/rehydrates ONLY.
-      let effectivePullRes = pullRes;
-      const coreMissingLocally =
-        (localSnapNow.parties?.length || 0) === 0 &&
-        (localSnapNow.invoices?.length || 0) === 0 &&
-        (localSnapNow.vouchers?.length || 0) === 0 &&
-        (localSnapNow.products?.length || 0) === 0 &&
-        Boolean(pullRes.peerSummary?.hasBusinessData);
-      if (
-        deviceRole === 'pc_primary' &&
-        !coreMissingLocally &&
-        !options?.allowDisasterRestore
-      ) {
-        if (pullRes.latestSeq > sinceSeq) {
-          setStoredRelaySeq(targetUid, pullRes.latestSeq);
+      if (deviceRole === 'pc_primary') {
+        if (effectivePullRes.latestSeq > (serverResetBehindClient ? 0 : sinceSeq)) {
+          setStoredRelaySeq(targetUid, effectivePullRes.latestSeq);
+          const ackPull = await pullRelaySince(
+            targetUid,
+            effectivePullRes.latestSeq,
+            effectivePullRes.latestSeq
+          );
+          if (ackPull?.peerSummary) {
+            updatePeerSummary(ackPull.peerSummary);
+          }
+        }
+        setRelayConnected(true);
+        if (pcPreAppliedCount > 0 || seededRelayPushed > 0 || options?.notifyOnUpdate) {
+          recordSyncSuccess(0, { notify: false, pushedCount: pushRes.pushedCount + seededRelayPushed });
+          if (pcPreAppliedCount > 0) {
+            setLastSyncSummary(`تحديث لحظي عبر الخادم المباشر (${pcPreAppliedCount}) ✓`);
+          }
         }
         return {
           ok: true,
-          appliedCount: 0,
+          appliedCount: pcPreAppliedCount,
           pushedCount: pushRes.pushedCount + seededRelayPushed,
           skippedCount: pushRes.skippedCount,
           conflictSkippedCount: pushRes.conflictSkippedCount,
-          peerSummary: pullRes.peerSummary || peerSummaryRef.current,
+          peerSummary: effectivePullRes.peerSummary || peerSummaryRef.current,
         };
       }
-      const allowAutoSnapCatchUp =
-        deviceRole === 'mobile_secondary' ||
-        coreMissingLocally ||
-        Boolean(options?.allowDisasterRestore);
+      const coreMissingLocally =
+        (preCheckSnap.parties?.length || 0) === 0 &&
+        (preCheckSnap.invoices?.length || 0) === 0 &&
+        (preCheckSnap.vouchers?.length || 0) === 0 &&
+        (preCheckSnap.products?.length || 0) === 0 &&
+        Boolean(pullRes.peerSummary?.hasBusinessData);
+      const allowAutoSnapCatchUp = true;
       const remoteCountsSig = remoteCounts
         ? relayTrackedCols.map((c) => `${c}:${Number(remoteCounts[c]) || 0}`).join('|')
         : '';
@@ -3235,14 +3586,11 @@ export function useAmhData(
             const localArr = (localSnapNow as unknown as Record<string, unknown[]>)[col];
             const localLen = Array.isArray(localArr) ? localArr.length : 0;
             const remLen = Number(remoteCounts[col]) || 0;
-            return deviceRole === 'mobile_secondary'
-              ? Boolean(pullRes.peerSummary?.hasBusinessData) && remLen !== localLen
-              : remLen > localLen;
+            return Boolean(pullRes.peerSummary?.hasBusinessData) && remLen !== localLen;
           })
       );
       const mobileChecksumDrifted = Boolean(
-        deviceRole === 'mobile_secondary' &&
-          pullRes.peerSummary?.hasBusinessData &&
+        pullRes.peerSummary?.hasBusinessData &&
           remotePeerChk &&
           localBalanceChkNow &&
           remotePeerChk !== localBalanceChkNow &&
@@ -3349,16 +3697,20 @@ export function useAmhData(
         }
       }
       if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
+        const readOnlyPhone = isPhoneReadOnlyMode();
+        const hasUnsyncedLocalMobileChanges =
+          getPendingCloudOpsCount(targetUid) > 0 || getMobileVoucherOutboxCount(targetUid) > 0;
         const canVerbatimReplaceOnMobile =
           deviceRole === 'mobile_secondary' &&
           (!options?.skipCollections || options.skipCollections.size === 0) &&
-          (isPhoneReadOnlyMode() || getPendingCloudOpsCount(targetUid) === 0);
+          !hasUnsyncedLocalMobileChanges;
 
         let handledMobileVerbatim = false;
         if (canVerbatimReplaceOnMobile) {
           const incomingCols: Partial<
             Record<EmbeddedCollectionName, Array<{ id: string; data: Record<string, unknown> }>>
           > = {};
+          const incomingDeletedIds: Partial<Record<EmbeddedCollectionName, string[]>> = {};
           let incomingSettings: Record<string, unknown> | null = null;
           let totalIncomingBiz = 0;
 
@@ -3377,6 +3729,10 @@ export function useAmhData(
                 (i) => i.op === 'upsert' && !i.isDeleted && i.data && i.data.isDeleted !== true
               )
               .map((i) => ({ id: i.id, data: i.data }));
+            const deletedRows = items
+              .filter((i) => i.op === 'delete' || i.isDeleted === true || i.data?.isDeleted === true)
+              .map((i) => i.id)
+              .filter(Boolean);
             if (col === 'settings') {
               if (activeRows.length > 0) {
                 incomingSettings = activeRows[activeRows.length - 1].data;
@@ -3384,19 +3740,48 @@ export function useAmhData(
               continue;
             }
             if ((DELTA_SYNC_COLLECTIONS as readonly string[]).includes(col)) {
-              incomingCols[col as EmbeddedCollectionName] = activeRows;
-              if (['accounts', 'parties', 'products', 'invoices', 'vouchers', 'repairs'].includes(col)) {
+              const typedCol = col as EmbeddedCollectionName;
+              incomingCols[typedCol] = activeRows;
+              if (deletedRows.length > 0) {
+                incomingDeletedIds[typedCol] = deletedRows;
+              }
+              // Exclude `accounts` (default chart of accounts) so a partial/empty snapshot never wipes local APK data
+              if (['parties', 'products', 'invoices', 'vouchers', 'repairs'].includes(col)) {
                 totalIncomingBiz += activeRows.length;
               }
             }
           }
 
-          if (totalIncomingBiz > 0) {
-            const { counts } = await replaceAllCollectionsFromComputerSnapshot({
+          const localBizCount =
+            (localSnapNow.parties?.length || 0) +
+            (localSnapNow.products?.length || 0) +
+            (localSnapNow.invoices?.length || 0) +
+            (localSnapNow.vouchers?.length || 0) +
+            (localSnapNow.repairs?.length || 0);
+
+          if (totalIncomingBiz > 0 || localBizCount === 0) {
+            if (totalIncomingBiz === 0) {
+              // Do not merge when incoming snapshot has zero core business records
+              handledMobileVerbatim = false;
+            } else {
+            // Non-destructive smart merge: preserves existing phone records, local customReminders,
+            // and pending mobile vouchers; adds new PC records, updates newer ones, applies explicit tombstones only.
+            const { counts } = await mergeAllCollectionsFromComputerSnapshot({
               uid: targetUid,
               collections: incomingCols,
+              deletedIds: incomingDeletedIds,
               settings: incomingSettings,
             });
+            if (readOnlyPhone) {
+              const stalePending = getPendingCloudOps(targetUid);
+              if (stalePending.length > 0) {
+                clearPendingCloudOps(
+                  targetUid,
+                  stalePending.map((op) => op.path)
+                );
+              }
+              clearStoredRelayOutbox(targetUid);
+            }
             if (incomingSettings) {
               const autoJson = (incomingSettings.autoSchedule as { autoTextStateJson?: unknown } | undefined)
                 ?.autoTextStateJson;
@@ -3415,18 +3800,11 @@ export function useAmhData(
             setLocalBalanceChecksum(healedChk);
             appliedCount = Object.values(counts).reduce((sum, n) => sum + (Number(n) || 0), 0);
             handledMobileVerbatim = true;
+            }
           }
         }
 
         if (!handledMobileVerbatim) {
-          const pcIgnoredDeletesToPurge: string[] = [];
-          const pcTrashProtectedPaths = new Set<string>();
-          if (deviceRole === 'pc_primary') {
-            for (const dOp of collectPcAuthoritativeDeleteOps(targetUid, localSnapNow)) {
-              pcTrashProtectedPaths.add(`${dOp.collection}/${dOp.docId}`);
-            }
-          }
-
           beginEmbeddedDbBatch();
           try {
           for (const [col, items] of Object.entries(effectivePullRes.collections)) {
@@ -3455,7 +3833,7 @@ export function useAmhData(
               }
             }
 
-            const rawUpserts = items
+            const upserts = items
               .filter(
                 (i) =>
                   i.op === 'upsert' &&
@@ -3464,17 +3842,6 @@ export function useAmhData(
                   i.data.isDeleted !== true
               )
               .map((i) => ({ id: i.id, data: i.data }));
-            const upserts =
-              deviceRole === 'pc_primary'
-                ? rawUpserts.filter((u) => {
-                    const p = `${col}/${u.id}`;
-                    if (pcTrashProtectedPaths.has(p)) {
-                      pcIgnoredDeletesToPurge.push(p);
-                      return false;
-                    }
-                    return true;
-                  })
-                : rawUpserts;
 
             if (upserts.length > 0) {
               const mergeRes = await mergeRemoteCollectionIntoPrimaryDb(
@@ -3488,16 +3855,13 @@ export function useAmhData(
                   timestampConflictGuard: prefs.timestampConflictGuard,
                   deviceRole,
                   pcPrimaryAuthority: prefs.pcPrimaryAuthority,
-                  forceCloudAuthoritative: deviceRole === 'mobile_secondary',
+                  forceCloudAuthoritative: true,
                   skipWatermarkUpdate: true,
-                  enqueueMergedForCloud: deviceRole === 'pc_primary',
-                  ignoreLocallyDeleted: deviceRole === 'pc_primary',
+                  enqueueMergedForCloud: false,
+                  ignoreLocallyDeleted: false,
                 }
               );
               appliedCount += mergeRes.upserted;
-              if (deviceRole === 'pc_primary' && mergeRes.ignoredDeletedPaths.length > 0) {
-                pcIgnoredDeletesToPurge.push(...mergeRes.ignoredDeletedPaths);
-              }
               if (col === 'settings') {
                 for (const u of upserts) {
                   const autoJson = (
@@ -3512,15 +3876,6 @@ export function useAmhData(
           }
           } finally {
             endEmbeddedDbBatch(true);
-          }
-
-          // Heal Relay if it still held stale upserts for records that PC deleted/trashed
-          if (deviceRole === 'pc_primary' && pcIgnoredDeletesToPurge.length > 0) {
-            const uniquePurge = Array.from(new Set(pcIgnoredDeletesToPurge));
-            pushPathsToRelay(
-              targetUid,
-              uniquePurge.map((p) => ({ path: p, type: 'delete' as const }))
-            );
           }
 
           // On Mobile, prune any leftover zombie records whose deletion is confirmed in trashItems
@@ -3572,6 +3927,7 @@ export function useAmhData(
           updatePeerSummary(ackPull.peerSummary);
         }
       }
+      setRelayConnected(true);
       if (appliedCount > 0 || options?.notifyOnUpdate) {
         recordSyncSuccess(0, { notify: false, pushedCount: pushRes.pushedCount + seededRelayPushed });
         if (appliedCount > 0) {
@@ -3702,7 +4058,12 @@ export function useAmhData(
             lastCheckedAt: formatSyncTimestamp(new Date()),
             appVersion: LATEST_APP_VERSION,
           });
+          setRelayConnected(relayRes.ok);
           if (relayRes.ok) {
+            recordSyncSuccess(Date.now() - startedWallMs, {
+              notify: false,
+              pushedCount: quotaRelayPushed + relayRes.pushedCount,
+            });
             setSyncError(null);
             setLastSyncSummary(
               deviceRole === 'mobile_secondary'
@@ -3736,6 +4097,7 @@ export function useAmhData(
 
       const startedWallMs = Date.now();
       deltaSyncRunningRef.current = true;
+      manualSyncInFlight = true;
       setSyncingNow(true);
       setSyncStartedAt(startedWallMs);
       if (options?.force) setSyncError(null);
@@ -3790,7 +4152,12 @@ export function useAmhData(
               lastCheckedAt: formatSyncTimestamp(new Date()),
               appVersion: LATEST_APP_VERSION,
             });
+            setRelayConnected(fallbackRelay.ok);
             if (fallbackRelay.ok) {
+              recordSyncSuccess(Date.now() - startedWallMs, {
+                notify: false,
+                pushedCount: fallbackRelayPushed + fallbackRelay.pushedCount,
+              });
               setSyncError(null);
               setLastSyncSummary(
                 'تم جلب وتحديث البيانات عبر الخادم المباشر ⚡ — Firestore متوقف مؤقتاً بسبب الحصة اليومية'
@@ -3852,6 +4219,21 @@ export function useAmhData(
               // Ignore storage quota errors
             }
           }
+        }
+
+        // Read-only Phone/APK never pushes local mutations upward; clear any stale pre-lock queue
+        // so frozen pendingSyncQueue entries never block authoritative PC balance updates.
+        if (isPhoneReadOnlyMode()) {
+          const staleMobileOps = getPendingCloudOps(uid);
+          if (staleMobileOps.length > 0) {
+            clearPendingCloudOps(
+              uid,
+              staleMobileOps.map((op) => op.path)
+            );
+          }
+          clearStoredRelayOutbox(uid);
+          setPendingSyncCount(0);
+          setHasPendingWrites(false);
         }
 
         // 2. Push pending local edits to Relay & Firestore FIRST — capped at 15s so a slow/flaky
@@ -4026,11 +4408,16 @@ export function useAmhData(
           (isSessionFirstSync && (!persistedSyncStamp || !remoteStamp));
         const mismatchedCols = new Set<EmbeddedCollectionName>();
         const precheckedCounts = new Map<EmbeddedCollectionName, number>();
+        const periodicCountProbeDue =
+          deviceRole === 'pc_primary' &&
+          Date.now() - lastCountProbeMsRef.current >= 90_000;
         if (
           !isFirestoreQuotaPaused() &&
-          ((Boolean(options?.force) && !options?.fastDelta) ||
-            (isSessionFirstSync && deviceRole === 'pc_primary'))
+          (Boolean(options?.force) ||
+            (isSessionFirstSync && deviceRole === 'pc_primary') ||
+            periodicCountProbeDue)
         ) {
+          lastCountProbeMsRef.current = Date.now();
           const probeCols: EmbeddedCollectionName[] = [
             'accounts',
             'parties',
@@ -4446,7 +4833,8 @@ export function useAmhData(
         if (cloudRemovedPaths.length > 0 && deviceRole === 'pc_primary') {
           pushPathsToRelay(
             uid,
-            Array.from(new Set(cloudRemovedPaths)).map((p) => ({ path: p, type: 'delete' as const }))
+            Array.from(new Set(cloudRemovedPaths)).map((p) => ({ path: p, type: 'delete' as const })),
+            { force: true }
           );
         }
 
@@ -4651,34 +5039,48 @@ export function useAmhData(
               }
             }
           }
-        } else if (options?.force) {
-          const quotaMsg =
-            'تم إيقاف المزامنة السحابية مؤقتاً بسبب بلوغ الحد اليومي (Firestore Quota) وتعذر الوصول للخادم المباشر.';
+        } else {
+          setRelayConnected(initialRelayRes.ok);
           if (initialRelayRes.ok) {
+            recordSyncSuccess(Date.now() - startedWallMs, {
+              notify: false,
+              pushedCount: totalPushed,
+            });
             setSyncError(null);
             setLastSyncSummary(
               'تمت المزامنة عبر الخادم المباشر ⚡ — Firestore متوقف مؤقتاً بسبب الحصة اليومية'
             );
           }
-          emitComputerSyncOutcome({
-            ok: initialRelayRes.ok,
-            errorReason: initialRelayRes.ok
-              ? undefined
-              : initialRelayRes.error
-              ? `${quotaMsg} (${initialRelayRes.error})`
-              : quotaMsg,
-            pushedCount: totalPushed,
-            pulledCount: totalPulled,
-            conflictsResolved: resolvedConflictsCount,
-            summaryOverride: initialRelayRes.peerSummary,
-            notifyToast: true,
-          });
+          if (options?.force) {
+            const quotaMsg =
+              'تم إيقاف المزامنة السحابية مؤقتاً بسبب بلوغ الحد اليومي (Firestore Quota) وتعذر الوصول للخادم المباشر.';
+            emitComputerSyncOutcome({
+              ok: initialRelayRes.ok,
+              errorReason: initialRelayRes.ok
+                ? undefined
+                : initialRelayRes.error
+                ? `${quotaMsg} (${initialRelayRes.error})`
+                : quotaMsg,
+              pushedCount: totalPushed,
+              pulledCount: totalPulled,
+              conflictsResolved: resolvedConflictsCount,
+              summaryOverride: initialRelayRes.peerSummary,
+              notifyToast: true,
+            });
+          }
         }
       } catch (err) {
         if (isQuotaExceededError(err)) {
           markFirestoreQuotaPaused();
           await recoverFromFirestoreLocalCache(uid);
           const relayRes = await runRelayPullSync(uid, { notifyOnUpdate: false });
+          setRelayConnected(relayRes.ok);
+          if (relayRes.ok) {
+            recordSyncSuccess(Date.now() - startedWallMs, {
+              notify: false,
+              pushedCount: relayRes.pushedCount,
+            });
+          }
           if (options?.force) {
             emitComputerSyncOutcome({
               ok: relayRes.ok,
@@ -4721,6 +5123,7 @@ export function useAmhData(
         }
       } finally {
         deltaSyncRunningRef.current = false;
+        manualSyncInFlight = false;
         setSyncingNow(false);
         setSyncStartedAt(null);
         setLoading(false);
@@ -4754,39 +5157,10 @@ export function useAmhData(
     ]
   );
 
-  // Startup Sync Gate: runs calmly on app open (30s cooldown on Phone, 60s on PC; immediately pulls Relay even if Firestore quota paused!)
+  // Manual Sync Only: automatic startup sync disabled — sync runs strictly when pressing the Sync button.
   useEffect(() => {
-    if (!uid || !isCloudAuthenticated) return;
-    const timer = window.setTimeout(() => {
-      const currentSnap = readEmbeddedWorkspaceData(uid);
-      const missingCore =
-        currentSnap.products.length === 0 &&
-        currentSnap.parties.length === 0 &&
-        currentSnap.invoices.length === 0;
-      if (isFirestoreQuotaPaused()) {
-        if (missingCore) {
-          void recoverFromFirestoreLocalCache(uid, { mergeMissingDocs: true });
-        }
-        void runRelayPullSync(uid, { notifyOnUpdate: false });
-        return;
-      }
-      let lastRunMs = 0;
-      try {
-        lastRunMs = Number(window.localStorage.getItem(getLastSyncRunStorageKey(uid)) || 0) || 0;
-      } catch {
-        lastRunMs = 0;
-      }
-      const startupCooldownMs = deviceRole === 'mobile_secondary' ? 30_000 : 60_000;
-      const startupCheckDue = lastRunMs === 0 || Date.now() - lastRunMs >= startupCooldownMs;
-      if (!missingCore && !startupCheckDue) {
-        void runRelayPullSync(uid, { notifyOnUpdate: false });
-        return;
-      }
-      lastAutoDeltaCheckMsRef.current = Date.now();
-      void runDeltaSync({ force: missingCore, fastDelta: !missingCore, allowQuotaRetry: false });
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [uid, isCloudAuthenticated, deviceRole, runDeltaSync, recoverFromFirestoreLocalCache, runRelayPullSync]);
+    // intentionally no-op to prevent automatic background sync on launch
+  }, [uid, isCloudAuthenticated, deviceRole]);
 
   // Cloud-Only Mode: removed heavy secondary AMH_Local_UI_Mirror_v1 serialization to eliminate UI lag.
 
@@ -5542,13 +5916,17 @@ export function useAmhData(
       input: Omit<Product, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
     ): Promise<Product | null> => {
       if (!uid) return null;
+      if (!activeLocalFirstUid) {
+        activeLocalFirstUid = uid;
+      }
       const id = makeId('prd');
+      const nowTs = { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 };
       const payload = {
         ownerId: uid,
         sku: clampStr(input.sku || `SKU-${Date.now().toString().slice(-5)}`, 64),
         barcode: clampStr(input.barcode, 64),
         name: clampStr(toUpperEnglishProductName(input.name), 160),
-        category: input.category,
+        category: input.category || 'accessory',
         brand: clampStr(input.brand, 80),
         warehouse: normalizeWarehouseCode(input.warehouse),
         unit: clampStr(input.unit || 'قطعة', 32),
@@ -5570,6 +5948,8 @@ export function useAmhData(
         const createdProd = {
           id,
           ...payload,
+          createdAt: nowTs,
+          updatedAt: nowTs,
         } as Product;
         latestProductsRef.current = [
           ...latestProductsRef.current.filter((p) => p.id !== id),
@@ -5834,11 +6214,19 @@ export function useAmhData(
 
       const currentProducts = latestProductsRef.current.length > 0 ? latestProductsRef.current : products;
 
+      const MAX_INVOICE_ITEMS = 150;
+      const cappedInputItems = input.items.slice(0, MAX_INVOICE_ITEMS);
+      const resolveLineQty = (it: InvoiceItem): number => {
+        if (it.imei && String(it.imei).trim().length >= 4) return 1;
+        const n = Number(it.qty);
+        return Number.isFinite(n) && n > 0 ? roundExact(Math.max(0.001, n), 4) : 1;
+      };
+
       const subtotal = Number(
-        input.items
+        cappedInputItems
           .reduce(
             (sum, it) =>
-              sum + Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.unitPrice) || 0),
+              sum + resolveLineQty(it) * Math.max(0, Number(it.unitPrice) || 0),
             0
           )
           .toFixed(2)
@@ -5883,8 +6271,8 @@ export function useAmhData(
       const basePaid = convertToBase(paidAmount, exchangeRate);
       const baseRemaining = Number(Math.max(0, baseTotal - basePaid).toFixed(2));
 
-      const cleanItems = input.items.slice(0, 50).map((it) => {
-        const safeQty = Math.max(1, Number(it.qty) || 1);
+      const cleanItems = cappedInputItems.map((it) => {
+        const safeQty = resolveLineQty(it);
         const safeUnitPrice = Math.max(0, Number(it.unitPrice) || 0);
         const prod = currentProducts.find((p) => p.id === it.productId);
         const rawCost = Math.max(0, Number(it.costPrice) || 0);
@@ -5968,7 +6356,7 @@ export function useAmhData(
               : item.qty;
           invoiceStockDeltaMap.set(
             prod.id,
-            Number(((invoiceStockDeltaMap.get(prod.id) || 0) + delta).toFixed(2))
+            roundExact((invoiceStockDeltaMap.get(prod.id) || 0) + delta, 4)
           );
           if (input.invoiceType === 'purchase' && item.qty > 0) {
             const prevAgg = invoicePurchaseAggMap.get(prod.id) || {
@@ -5985,10 +6373,13 @@ export function useAmhData(
         }
 
         if (item.imei && item.imei.trim().length >= 4) {
+          const imeiClean = item.imei.trim();
           const existingImei = imeis.find(
-            (r) => r.imei === item.imei?.trim() || (item.imeiId && r.id === item.imeiId)
+            (r) =>
+              (r as { isDeleted?: boolean }).isDeleted !== true &&
+              (r.imei === imeiClean || (item.imeiId && r.id === item.imeiId))
           );
-          if (input.invoiceType === 'sale' && existingImei) {
+          if (input.invoiceType === 'sale' && existingImei && existingImei.status !== 'sold') {
             const warrantyMonths = prod?.warrantyMonths ?? 12;
             batch.update(doc(db, 'imeis', existingImei.id), {
               status: 'sold',
@@ -6005,31 +6396,57 @@ export function useAmhData(
               notes: `مرتجع فاتورة ${invoiceNo}`,
               updatedAt: now,
             });
-          } else if (input.invoiceType === 'purchase' && !existingImei) {
-            const newImeiId = makeId('imei');
-            batch.set(doc(db, 'imeis', newImeiId), {
-              ownerId: uid,
-              imei: clampStr(item.imei, 40),
-              imei2: '',
-              productId: item.productId,
-              productName: clampStr(item.name, 160),
-              brand: clampStr(prod?.brand, 80),
-              color: '',
-              storage: '',
-              status: 'in_stock',
-              supplierName: clampStr(input.partyName, 120),
-              purchaseInvoiceNo: invoiceNo,
-              purchaseDate: date,
-              purchasePrice: convertToBase(item.unitPrice * netPurchaseFactor, exchangeRate),
-              customerName: '',
-              saleInvoiceNo: '',
-              saleDate: '',
-              salePrice: 0,
-              warrantyExpiry: '',
-              notes: `مسجل آلياً عبر فاتورة شراء ${invoiceNo}`,
-              createdAt: now,
+          } else if (
+            input.invoiceType === 'purchase_return' &&
+            existingImei &&
+            existingImei.status === 'in_stock'
+          ) {
+            batch.update(doc(db, 'imeis', existingImei.id), {
+              status: 'returned',
+              notes: `مرتجع مشتريات ${invoiceNo}`,
               updatedAt: now,
             });
+          } else if (input.invoiceType === 'purchase') {
+            if (!existingImei) {
+              const newImeiId = makeId('imei');
+              batch.set(doc(db, 'imeis', newImeiId), {
+                ownerId: uid,
+                imei: clampStr(imeiClean, 40),
+                imei2: '',
+                productId: item.productId,
+                productName: clampStr(item.name, 160),
+                brand: clampStr(prod?.brand, 80),
+                color: '',
+                storage: '',
+                status: 'in_stock',
+                supplierName: clampStr(input.partyName, 120),
+                purchaseInvoiceNo: invoiceNo,
+                purchaseDate: date,
+                purchasePrice: convertToBase(item.unitPrice * netPurchaseFactor, exchangeRate),
+                customerName: '',
+                saleInvoiceNo: '',
+                saleDate: '',
+                salePrice: 0,
+                warrantyExpiry: '',
+                notes: `مسجل آلياً عبر فاتورة شراء ${invoiceNo}`,
+                createdAt: now,
+                updatedAt: now,
+              });
+            } else if (existingImei.status === 'returned') {
+              batch.update(doc(db, 'imeis', existingImei.id), {
+                status: 'in_stock',
+                supplierName: clampStr(input.partyName, 120),
+                purchaseInvoiceNo: invoiceNo,
+                purchaseDate: date,
+                purchasePrice: convertToBase(item.unitPrice * netPurchaseFactor, exchangeRate),
+                customerName: '',
+                saleInvoiceNo: '',
+                saleDate: '',
+                salePrice: 0,
+                notes: `إعادة توريد عبر فاتورة شراء ${invoiceNo}`,
+                updatedAt: now,
+              });
+            }
           }
         }
       }
@@ -6465,7 +6882,7 @@ export function useAmhData(
               if (stockDelta === 0 && nextCost === undefined && !nextPrice) return p;
               return {
                 ...p,
-                stockQty: Number((Number(p.stockQty || 0) + stockDelta).toFixed(2)),
+                stockQty: roundExact(Number(p.stockQty || 0) + stockDelta, 4),
                 ...(nextCost !== undefined ? { costPrice: nextCost } : {}),
                 ...(nextPrice ? { [nextPrice.field]: nextPrice.value, updatedAt: updatedAtLocal } : {}),
               };
@@ -6628,11 +7045,19 @@ export function useAmhData(
 
       const currentProducts = latestProductsRef.current.length > 0 ? latestProductsRef.current : products;
 
+      const MAX_INVOICE_ITEMS = 150;
+      const cappedEditItems = input.items.slice(0, MAX_INVOICE_ITEMS);
+      const resolveEditLineQty = (it: InvoiceItem): number => {
+        if (it.imei && String(it.imei).trim().length >= 4) return 1;
+        const n = Number(it.qty);
+        return Number.isFinite(n) && n > 0 ? roundExact(Math.max(0.001, n), 4) : 1;
+      };
+
       const subtotal = Number(
-        input.items
+        cappedEditItems
           .reduce(
             (sum, it) =>
-              sum + Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.unitPrice) || 0),
+              sum + resolveEditLineQty(it) * Math.max(0, Number(it.unitPrice) || 0),
             0
           )
           .toFixed(2)
@@ -6670,8 +7095,8 @@ export function useAmhData(
           : rawPaidEdit;
       const remainingAmount = Number(Math.max(0, total - paidAmount).toFixed(2));
 
-      const cleanItems = input.items.slice(0, 50).map((it) => {
-        const safeQty = Math.max(1, Number(it.qty) || 1);
+      const cleanItems = cappedEditItems.map((it) => {
+        const safeQty = resolveEditLineQty(it);
         const safeUnitPrice = Math.max(0, Number(it.unitPrice) || 0);
         const prod = currentProducts.find((p) => p.id === it.productId);
         const rawCost = Math.max(0, Number(it.costPrice) || 0);
@@ -6713,6 +7138,8 @@ export function useAmhData(
         cashbox: resolvedCashbox,
         currency: invoiceCurrency,
         exchangeRate,
+        exchangeRateAtTime: exchangeRate,
+        exchangeRatesSnapshot: getEffectiveRates(activeSettings),
         items: cleanItems,
         subtotal,
         discount,
@@ -6746,7 +7173,7 @@ export function useAmhData(
         // Reversing old item subtracts (oldSign * oldItem.qty)
         stockDeltaMap.set(
           oldItem.productId,
-          (stockDeltaMap.get(oldItem.productId) || 0) - oldSign * Number(oldItem.qty || 0)
+          roundExact((stockDeltaMap.get(oldItem.productId) || 0) - oldSign * Number(oldItem.qty || 0), 4)
         );
       }
       const newSign =
@@ -6756,8 +7183,123 @@ export function useAmhData(
         affectedProductIds.add(newItem.productId);
         stockDeltaMap.set(
           newItem.productId,
-          (stockDeltaMap.get(newItem.productId) || 0) + newSign * Number(newItem.qty || 0)
+          roundExact((stockDeltaMap.get(newItem.productId) || 0) + newSign * Number(newItem.qty || 0), 4)
         );
+      }
+
+      // 1b. Reconcile IMEI status transitions across old vs new invoice items
+      const findActiveImeiRecord = (imeiStr: string, imeiId?: string) =>
+        imeis.find(
+          (r) =>
+            (r as { isDeleted?: boolean }).isDeleted !== true &&
+            (r.imei === imeiStr || (imeiId && r.id === imeiId))
+        );
+      const oldImeiMap = new Map<string, InvoiceItem>();
+      for (const oldIt of existingInvoice.items || []) {
+        const key = String(oldIt.imei || '').trim().toLowerCase();
+        if (key.length >= 4) oldImeiMap.set(key, oldIt);
+      }
+      const newImeiMap = new Map<string, InvoiceItem>();
+      for (const newIt of cleanItems) {
+        const key = String(newIt.imei || '').trim().toLowerCase();
+        if (key.length >= 4) newImeiMap.set(key, newIt);
+      }
+      for (const [imeiKey, oldIt] of oldImeiMap.entries()) {
+        if (newImeiMap.has(imeiKey) && existingInvoice.invoiceType === input.invoiceType) continue;
+        const existingImei = findActiveImeiRecord(String(oldIt.imei || '').trim(), oldIt.imeiId);
+        if (!existingImei) continue;
+        if (existingInvoice.invoiceType === 'sale' && existingImei.status === 'sold') {
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'in_stock',
+            customerName: '',
+            saleInvoiceNo: '',
+            saleDate: '',
+            salePrice: 0,
+            warrantyExpiry: '',
+            updatedAt: now,
+          });
+        } else if (existingInvoice.invoiceType === 'sale_return' && existingImei.status === 'returned') {
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'sold',
+            notes: '',
+            updatedAt: now,
+          });
+        } else if (existingInvoice.invoiceType === 'purchase_return' && existingImei.status === 'returned') {
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'in_stock',
+            notes: '',
+            updatedAt: now,
+          });
+        } else if (
+          existingInvoice.invoiceType === 'purchase' &&
+          (existingImei.purchaseInvoiceNo === existingInvoice.invoiceNo ||
+            (existingInvoice.originalNo && existingImei.purchaseInvoiceNo === existingInvoice.originalNo)) &&
+          existingImei.status === 'in_stock'
+        ) {
+          batch.delete(doc(db, 'imeis', existingImei.id));
+        }
+      }
+      const editNetPurchaseFactor = subtotal > 0 ? taxable / subtotal : 1;
+      for (const [imeiKey, newIt] of newImeiMap.entries()) {
+        const imeiClean = String(newIt.imei || '').trim();
+        const existingImei = findActiveImeiRecord(imeiClean, newIt.imeiId);
+        const prod = currentProducts.find((p) => p.id === newIt.productId);
+        const wasSameInOld = oldImeiMap.has(imeiKey) && existingInvoice.invoiceType === input.invoiceType;
+        if (input.invoiceType === 'sale' && existingImei) {
+          if (!wasSameInOld && existingImei.status === 'sold') continue;
+          const warrantyMonths = prod?.warrantyMonths ?? 12;
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'sold',
+            customerName: clampStr(input.partyName, 120),
+            saleInvoiceNo: existingInvoice.invoiceNo,
+            saleDate: date,
+            salePrice: convertToBase(newIt.unitPrice, exchangeRate),
+            warrantyExpiry: addMonthsISO(date, warrantyMonths),
+            updatedAt: now,
+          });
+        } else if (input.invoiceType === 'sale_return' && existingImei && !wasSameInOld) {
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'returned',
+            notes: `مرتجع فاتورة ${existingInvoice.invoiceNo}`,
+            updatedAt: now,
+          });
+        } else if (
+          input.invoiceType === 'purchase_return' &&
+          existingImei &&
+          !wasSameInOld &&
+          existingImei.status === 'in_stock'
+        ) {
+          batch.update(doc(db, 'imeis', existingImei.id), {
+            status: 'returned',
+            notes: `مرتجع مشتريات ${existingInvoice.invoiceNo}`,
+            updatedAt: now,
+          });
+        } else if (input.invoiceType === 'purchase' && !existingImei && !wasSameInOld) {
+          const newImeiId = makeId('imei');
+          batch.set(doc(db, 'imeis', newImeiId), {
+            ownerId: uid,
+            imei: clampStr(imeiClean, 40),
+            imei2: '',
+            productId: newIt.productId,
+            productName: clampStr(newIt.name, 160),
+            brand: clampStr(prod?.brand, 80),
+            color: '',
+            storage: '',
+            status: 'in_stock',
+            supplierName: clampStr(input.partyName, 120),
+            purchaseInvoiceNo: existingInvoice.invoiceNo,
+            purchaseDate: date,
+            purchasePrice: convertToBase(newIt.unitPrice * editNetPurchaseFactor, exchangeRate),
+            customerName: '',
+            saleInvoiceNo: '',
+            saleDate: '',
+            salePrice: 0,
+            warrantyExpiry: '',
+            notes: `مسجل آلياً عبر تعديل فاتورة شراء ${existingInvoice.invoiceNo}`,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       }
 
       const involvesPurchaseCost =
@@ -6822,7 +7364,7 @@ export function useAmhData(
         if (involvesPurchaseCost) {
           const simulatedProd: Product = {
             ...prod,
-            stockQty: Number((Number(prod.stockQty || 0) + netDelta).toFixed(2)),
+            stockQty: roundExact(Number(prod.stockQty || 0) + netDelta, 4),
           };
           const replay = computeProductWeightedAverageFromHistory(
             simulatedProd,
@@ -7244,7 +7786,7 @@ export function useAmhData(
               if (delta === 0 && nextCost === undefined && !nextPrice) return p;
               return {
                 ...p,
-                stockQty: Number((Number(p.stockQty || 0) + delta).toFixed(2)),
+                stockQty: roundExact(Number(p.stockQty || 0) + delta, 4),
                 ...(nextCost !== undefined ? { costPrice: nextCost } : {}),
                 ...(nextPrice ? { [nextPrice.field]: nextPrice.value, updatedAt: updatedAtLocal } : {}),
               };
@@ -7291,6 +7833,7 @@ export function useAmhData(
       uid,
       invoices,
       products,
+      imeis,
       parties,
       vouchers,
       activeSettings,
@@ -7343,7 +7886,7 @@ export function useAmhData(
         if (invoice.invoiceType === 'purchase') {
           const simulatedProd: Product = {
             ...prod,
-            stockQty: Math.max(0, Number((safeNum(prod.stockQty, 0) + delta).toFixed(2))),
+            stockQty: roundExact(safeNum(prod.stockQty, 0) + delta, 4),
           };
           const replay = computeProductWeightedAverageFromHistory(
             simulatedProd,
@@ -9356,6 +9899,99 @@ export function useAmhData(
         clean.nextSmsReminderDate = clampStr(patch.nextSmsReminderDate, 32);
       if (patch.lastSmsSentAt !== undefined)
         clean.lastSmsSentAt = clampStr(patch.lastSmsSentAt, 40);
+      if (patch.debtReminderIncludeAmount !== undefined)
+        clean.debtReminderIncludeAmount = Boolean(patch.debtReminderIncludeAmount);
+      if (patch.customReminders !== undefined) {
+        clean.customReminders = Array.isArray(patch.customReminders)
+          ? patch.customReminders.slice(0, 50)
+          : [];
+      }
+
+      // Allow Mobile APK to edit debt sending/reminder timings & custom reminders
+      // even when Read-Only mode is active for invoices/inventory/balances!
+      const REMINDER_ONLY_KEYS = new Set([
+        'updatedAt',
+        'debtReminderEnabled',
+        'debtReminderFrequency',
+        'debtReminderChannel',
+        'debtNotifyStaff',
+        'nextReminderDate',
+        'lastReminderSentAt',
+        'debtReminderNote',
+        'smsReminderEnabled',
+        'smsReminderFrequency',
+        'smsReminderSimSlot',
+        'nextSmsReminderDate',
+        'lastSmsSentAt',
+        'debtReminderIncludeAmount',
+        'customReminders',
+      ]);
+      const isReminderOnlyPatch = Object.keys(clean).every((k) => REMINDER_ONLY_KEYS.has(k));
+
+      if (isPhoneReadOnlyMode() && isReminderOnlyPatch) {
+        const nowMs = Date.now();
+        const plainPatch: Record<string, unknown> = {
+          ...clean,
+          updatedAt: new Date(nowMs).toISOString(),
+        };
+        await localUpdateDoc(`parties/${id}`, plainPatch);
+        const relayPartyPatch = {
+          id,
+          ...(patch.debtReminderEnabled !== undefined
+            ? { debtReminderEnabled: Boolean(patch.debtReminderEnabled) }
+            : {}),
+          ...(patch.debtReminderIncludeAmount !== undefined
+            ? { debtReminderIncludeAmount: Boolean(patch.debtReminderIncludeAmount) }
+            : {}),
+          ...(patch.debtReminderFrequency !== undefined
+            ? { debtReminderFrequency: String(patch.debtReminderFrequency) }
+            : {}),
+          ...(patch.debtReminderChannel !== undefined
+            ? { debtReminderChannel: String(patch.debtReminderChannel) }
+            : {}),
+          ...(patch.debtNotifyStaff !== undefined
+            ? { debtNotifyStaff: Boolean(patch.debtNotifyStaff) }
+            : {}),
+          ...(patch.nextReminderDate !== undefined
+            ? { nextReminderDate: clampStr(patch.nextReminderDate, 32) }
+            : {}),
+          ...(patch.lastReminderSentAt !== undefined
+            ? { lastReminderSentAt: clampStr(patch.lastReminderSentAt, 40) }
+            : {}),
+          ...(patch.debtReminderNote !== undefined
+            ? { debtReminderNote: clampStr(patch.debtReminderNote, 300) }
+            : {}),
+          ...(patch.smsReminderEnabled !== undefined
+            ? { smsReminderEnabled: Boolean(patch.smsReminderEnabled) }
+            : {}),
+          ...(patch.smsReminderFrequency !== undefined
+            ? { smsReminderFrequency: String(patch.smsReminderFrequency) }
+            : {}),
+          ...(patch.smsReminderSimSlot !== undefined
+            ? { smsReminderSimSlot: String(patch.smsReminderSimSlot) }
+            : {}),
+          ...(patch.nextSmsReminderDate !== undefined
+            ? { nextSmsReminderDate: clampStr(patch.nextSmsReminderDate, 32) }
+            : {}),
+          ...(patch.lastSmsSentAt !== undefined
+            ? { lastSmsSentAt: clampStr(patch.lastSmsSentAt, 40) }
+            : {}),
+          ...(patch.customReminders !== undefined
+            ? { customReminders: clean.customReminders as unknown[] }
+            : {}),
+          updatedAtMs: nowMs,
+        };
+        queueMobileReminderSettingsPatch(uid, {
+          partyUpdate: relayPartyPatch,
+          updatedAtMs: nowMs,
+        });
+        void pushAutoSendSettingsToRelay(uid, {
+          partyUpdates: [relayPartyPatch],
+          updatedAtMs: nowMs,
+        });
+        return;
+      }
+
       try {
         await updateDoc(doc(db, 'parties', id), clean);
         if (
@@ -10028,40 +10664,6 @@ export function useAmhData(
         updatedAt: now,
       };
 
-      // Controlled Mobile Voucher Entry (v2.46.0): save strictly `vouchers/${id}` locally
-      // and sync via quota-proof `/api/relay/mobile-voucher-upsert` (never blocked on Firestore quota).
-      if (isPhoneReadOnlyMode()) {
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const mobileVoucherPayload = {
-          ...voucherPayload,
-          id,
-          sourceDevice: 'mobile' as const,
-          mobileEditedAt: nowIso,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        await localCommitBatch([
-          {
-            type: 'set',
-            path: `vouchers/${id}`,
-            data: sanitizePlainValueForCloud(mobileVoucherPayload) as Record<string, unknown>,
-            merge: false,
-          },
-        ]);
-        markLocalDataChanged();
-        broadcastCrossTabSyncSignal(uid, 'local_write');
-        void pushMobileVoucherToRelay(uid, mobileVoucherPayload as unknown as Record<string, unknown>, {
-          platform: currentDevice.platform,
-          updatedAtMs: nowMs,
-        }).then((res) => {
-          if (res.peerSummary) updatePeerSummary(res.peerSummary);
-        });
-        return mobileVoucherPayload as unknown as Voucher;
-      }
-
-      batch.set(doc(db, 'vouchers', id), voucherPayload);
-
       // Aggregate accounting effect per unique account code (prevents overwrite when multiple rows share an account)
       const accDeltas: Record<string, number> = {};
       for (const line of normalizedLines) {
@@ -10070,16 +10672,6 @@ export function useAmhData(
         const isDebitNormal = acc.type === 'asset' || acc.type === 'expense';
         const effect = isDebitNormal ? line.debit - line.credit : line.credit - line.debit;
         accDeltas[line.accountCode] = Number(((accDeltas[line.accountCode] || 0) + effect).toFixed(2));
-      }
-      for (const [code, delta] of Object.entries(accDeltas)) {
-        if (Math.abs(delta) < 0.005) continue;
-        const acc = findAccountByCode(code);
-        if (acc) {
-          batch.update(doc(db, 'accounts', acc.id), {
-            balance: atomicIncrement(delta),
-            updatedAt: now,
-          });
-        }
       }
 
       // Settle party balances in base currency (per-line partyId/partyName for multi-row vouchers, with legacy fallback)
@@ -10099,22 +10691,76 @@ export function useAmhData(
           Number(((linePartyDeltas.get(matched.id) || 0) + signedEffect).toFixed(2))
         );
       }
-
-      if (hasLineParty) {
-        for (const [pId, delta] of linePartyDeltas.entries()) {
-          if (Math.abs(delta) < 0.005) continue;
-          const party = parties.find((p) => p.id === pId);
-          if (party) {
-            batch.update(doc(db, 'parties', party.id), {
-              balance: atomicIncrement(delta),
-              updatedAt: now,
-            });
-          }
-        }
-      } else if (input.partyId && (input.voucherType === 'receipt' || input.voucherType === 'payment')) {
+      if (!hasLineParty && input.partyId && (input.voucherType === 'receipt' || input.voucherType === 'payment')) {
         const party = parties.find((p) => p.id === input.partyId);
         if (party) {
           const delta = input.voucherType === 'receipt' ? -totalDebitBase : totalDebitBase;
+          if (Math.abs(delta) >= 0.005) {
+            linePartyDeltas.set(party.id, Number(delta.toFixed(2)));
+          }
+        }
+      }
+
+      // Guarded Mobile Voucher Create: persist locally & queue into Relay /api/relay/mobile-voucher-upsert (ZERO Firestore quota writes)
+      if (isPhoneReadOnlyMode()) {
+        if (!canMutateVouchersOnMobile()) {
+          notifyPhoneReadOnlyBlocked();
+          throw new Error(PHONE_READ_ONLY_MESSAGE);
+        }
+        const nowIso = new Date().toISOString();
+        const mobileDoc: Record<string, unknown> = {
+          ...voucherPayload,
+          id,
+          sourceDevice: 'mobile',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const mobileLocalOps: EmbeddedBatchOp[] = [
+          { type: 'set', path: `vouchers/${id}`, data: mobileDoc },
+        ];
+        for (const [code, delta] of Object.entries(accDeltas)) {
+          if (Math.abs(delta) < 0.005) continue;
+          const acc = findAccountByCode(code);
+          if (acc) {
+            mobileLocalOps.push({
+              type: 'update',
+              path: `accounts/${acc.id}`,
+              data: { balance: atomicIncrement(delta), updatedAt: nowIso },
+            });
+          }
+        }
+        for (const [pId, delta] of linePartyDeltas.entries()) {
+          if (Math.abs(delta) < 0.005) continue;
+          mobileLocalOps.push({
+            type: 'update',
+            path: `parties/${pId}`,
+            data: { balance: atomicIncrement(delta), updatedAt: nowIso },
+          });
+        }
+        await localCommitBatch(mobileLocalOps);
+        markLocalDataChanged();
+        const createdMobileVoucher = mobileDoc as unknown as Voucher;
+        void pushMobileVoucherToRelay(uid, mobileDoc, { platform: currentDevice.platform });
+        return createdMobileVoucher;
+      }
+
+      batch.set(doc(db, 'vouchers', id), voucherPayload);
+
+      for (const [code, delta] of Object.entries(accDeltas)) {
+        if (Math.abs(delta) < 0.005) continue;
+        const acc = findAccountByCode(code);
+        if (acc) {
+          batch.update(doc(db, 'accounts', acc.id), {
+            balance: atomicIncrement(delta),
+            updatedAt: now,
+          });
+        }
+      }
+
+      for (const [pId, delta] of linePartyDeltas.entries()) {
+        if (Math.abs(delta) < 0.005) continue;
+        const party = parties.find((p) => p.id === pId);
+        if (party) {
           batch.update(doc(db, 'parties', party.id), {
             balance: atomicIncrement(delta),
             updatedAt: now,
@@ -10277,43 +10923,6 @@ export function useAmhData(
         updatedAt: now,
       };
 
-      // Controlled Mobile Voucher Edit (v2.46.0): update strictly `vouchers/${id}` locally
-      // and push via quota-proof `/api/relay/mobile-voucher-upsert`.
-      if (isPhoneReadOnlyMode()) {
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const updatedMobileVoucher = {
-          ...existingVoucher,
-          ...updatePatch,
-          id: existingVoucher.id,
-          ownerId: uid,
-          sourceDevice: 'mobile' as const,
-          mobileEditedAt: nowIso,
-          updatedAt: nowIso,
-          isDeleted: false,
-        };
-        await localCommitBatch([
-          {
-            type: 'set',
-            path: `vouchers/${existingVoucher.id}`,
-            data: sanitizePlainValueForCloud(updatedMobileVoucher) as Record<string, unknown>,
-            merge: true,
-          },
-        ]);
-        markLocalDataChanged();
-        broadcastCrossTabSyncSignal(uid, 'local_write');
-        void pushMobileVoucherToRelay(
-          uid,
-          updatedMobileVoucher as unknown as Record<string, unknown>,
-          { platform: currentDevice.platform, updatedAtMs: nowMs }
-        ).then((res) => {
-          if (res.peerSummary) updatePeerSummary(res.peerSummary);
-        });
-        return updatedMobileVoucher as unknown as Voucher;
-      }
-
-      batch.update(doc(db, 'vouchers', existingVoucher.id), updatePatch);
-
       // Reconcile net accounting deltas: -oldLines + newLines
       const netAccDeltas: Record<string, number> = {};
       const accumLine = (line: VoucherLine, sign: 1 | -1) => {
@@ -10329,17 +10938,6 @@ export function useAmhData(
       };
       for (const oldL of existingVoucher.lines || []) accumLine(oldL, -1);
       for (const newL of normalizedLines) accumLine(newL, 1);
-
-      for (const [code, delta] of Object.entries(netAccDeltas)) {
-        if (Math.abs(delta) < 0.005) continue;
-        const acc = findAccountByCode(code);
-        if (acc) {
-          batch.update(doc(db, 'accounts', acc.id), {
-            balance: atomicIncrement(delta),
-            updatedAt: now,
-          });
-        }
-      }
 
       // Reconcile party balances (supports multi-party per-line vouchers and legacy single-party vouchers)
       const partyDeltas = new Map<string, number>();
@@ -10404,6 +11002,68 @@ export function useAmhData(
         }
       }
 
+      // Guarded Mobile Voucher Edit: commit locally + push to Relay outbox (ZERO Firestore writes)
+      if (isPhoneReadOnlyMode()) {
+        if (!canMutateVouchersOnMobile()) {
+          notifyPhoneReadOnlyBlocked();
+          throw new Error(PHONE_READ_ONLY_MESSAGE);
+        }
+        const nowIso = new Date().toISOString();
+        const mobilePatch: Record<string, unknown> = {
+          ...updatePatch,
+          sourceDevice: 'mobile',
+          updatedAt: nowIso,
+        };
+        const mobileLocalOps: EmbeddedBatchOp[] = [
+          { type: 'update', path: `vouchers/${existingVoucher.id}`, data: mobilePatch },
+        ];
+        for (const [code, delta] of Object.entries(netAccDeltas)) {
+          if (Math.abs(delta) < 0.005) continue;
+          const acc = findAccountByCode(code);
+          if (acc) {
+            mobileLocalOps.push({
+              type: 'update',
+              path: `accounts/${acc.id}`,
+              data: { balance: atomicIncrement(delta), updatedAt: nowIso },
+            });
+          }
+        }
+        for (const [pId, delta] of partyDeltas.entries()) {
+          if (Math.abs(delta) < 0.005) continue;
+          mobileLocalOps.push({
+            type: 'update',
+            path: `parties/${pId}`,
+            data: { balance: atomicIncrement(delta), updatedAt: nowIso },
+          });
+        }
+        await localCommitBatch(mobileLocalOps);
+        markLocalDataChanged();
+        const updatedMobileVoucher: Voucher = {
+          ...existingVoucher,
+          ...updatePatch,
+          updatedAt: nowIso,
+        };
+        void pushMobileVoucherToRelay(
+          uid,
+          updatedMobileVoucher as unknown as Record<string, unknown>,
+          { platform: currentDevice.platform }
+        );
+        return updatedMobileVoucher;
+      }
+
+      batch.update(doc(db, 'vouchers', existingVoucher.id), updatePatch);
+
+      for (const [code, delta] of Object.entries(netAccDeltas)) {
+        if (Math.abs(delta) < 0.005) continue;
+        const acc = findAccountByCode(code);
+        if (acc) {
+          batch.update(doc(db, 'accounts', acc.id), {
+            balance: atomicIncrement(delta),
+            updatedAt: now,
+          });
+        }
+      }
+
       for (const [pId, delta] of partyDeltas.entries()) {
         if (Math.abs(delta) < 0.005) continue;
         const party = parties.find((p) => p.id === pId);
@@ -10446,7 +11106,7 @@ export function useAmhData(
         return null;
       }
     },
-    [uid, activeSettings, findAccountByCode, parties, recordAuditLog]
+    [uid, activeSettings, findAccountByCode, parties, recordAuditLog, currentDevice.platform, operatorLabel]
   );
 
   const setAccountOpeningBalances = useCallback(
@@ -12682,6 +13342,41 @@ export function useAmhData(
         return true;
       });
       if (!hasEffectiveChange) return;
+
+      // Allow Mobile APK to edit debt auto-send schedule timings (`autoSchedule`)
+      // even when Read-Only mode is active for invoices/inventory/balances!
+      const isScheduleOnlySettingsPatch = patchEntries.every(
+        ([k]) => k === 'autoSchedule' || k === 'whatsappDebtReminderTemplate'
+      );
+      if (isPhoneReadOnlyMode() && isScheduleOnlySettingsPatch) {
+        const nowMs = Date.now();
+        const normAuto = normalizeAutoScheduleSettings({
+          ...(activeSettings.autoSchedule || {}),
+          ...(patch.autoSchedule || {}),
+          updatedAtMs: nowMs,
+        });
+        const localPatch: Record<string, unknown> = {
+          autoSchedule: normAuto,
+          updatedAt: new Date(nowMs).toISOString(),
+        };
+        if (patch.whatsappDebtReminderTemplate !== undefined) {
+          localPatch.whatsappDebtReminderTemplate = clampStr(
+            patch.whatsappDebtReminderTemplate,
+            1500
+          );
+        }
+        await localSetDoc(`settings/${uid}`, localPatch, true);
+        queueMobileReminderSettingsPatch(uid, {
+          autoSchedule: normAuto as unknown as Record<string, unknown>,
+          updatedAtMs: nowMs,
+        });
+        void pushAutoSendSettingsToRelay(uid, {
+          autoSchedule: normAuto as unknown as Record<string, unknown>,
+          updatedAtMs: nowMs,
+        });
+        return;
+      }
+
       const merged: WorkspaceSettings = {
         ...activeSettings,
         ...patch,
@@ -12947,6 +13642,7 @@ export function useAmhData(
       if (stuckMs < 15_000) return;
       // Auto-release stale sync lock when user taps Sync again after 15+ seconds
       deltaSyncRunningRef.current = false;
+      manualSyncInFlight = false;
       setSyncingNow(false);
       setSyncStartedAt(null);
     }
@@ -13443,237 +14139,42 @@ export function useAmhData(
     [activeSettings.syncedDevices, saveSettings]
   );
 
-  // ULTRA-FAST REAL-TIME PHONE ↔ COMPUTER PUSH SIGNAL:
-  // Watches ONLY 1 single document (settings/{uid}) — 0 idle reads, 1 read per remote mutation!
-  // On Mobile, cleanly pauses when backgrounded (visibilitychange) and resumes immediately when visible.
+  // Manual Sync Only: automatic Firestore settings/{uid} listener disabled.
   useEffect(() => {
-    if (!uid || !isCloudAuthenticated || !isOnline || !isPageVisible || quotaExceeded) {
-      setRealtimeConnected(false);
-      return;
-    }
-    let disposed = false;
-    let firstSnap = true;
-    let debounceTimer: number | null = null;
-    const settingsRef = doc(db, 'settings', uid);
-    const unsub = onSnapshot(
-      settingsRef,
-      (snap) => {
-        if (disposed) return;
-        setRealtimeConnected(true);
-        realtimeRetryAttemptRef.current = 0;
-        const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
-        const remoteStamp = String(data?.lastCloudSyncAt || '');
-        if (!remoteStamp) return;
-        const selfStamp = lastSelfCloudStampByUid.get(uid) || '';
-        const prevKnown =
-          lastRemoteSettingsStampRef.current ||
-          (typeof window !== 'undefined'
-            ? window.localStorage.getItem(`amh_last_remote_sync_stamp_${uid}`) || ''
-            : '');
-        if (firstSnap) {
-          firstSnap = false;
-          if (remoteStamp === selfStamp || (prevKnown && remoteStamp === prevKnown)) return;
-        } else if (remoteStamp === prevKnown || remoteStamp === selfStamp) {
-          return;
-        }
-        if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-        debounceTimer = window.setTimeout(() => {
-          if (disposed || deltaSyncRunningRef.current || isFirestoreQuotaPaused()) return;
-          void runDeltaSyncRef.current?.({ force: false, fastDelta: true, allowQuotaRetry: false });
-        }, 700);
-      },
-      (err) => {
-        if (disposed) return;
-        setRealtimeConnected(false);
-        if (isQuotaExceededError(err)) {
-          markFirestoreQuotaPaused();
-        }
-      }
-    );
-    return () => {
-      disposed = true;
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      unsub();
-    };
+    setRealtimeConnected(false);
   }, [uid, isCloudAuthenticated, isOnline, isPageVisible, quotaExceeded]);
 
   const latestSettingsRef = useRef(activeSettings);
   latestSettingsRef.current = activeSettings;
 
-  // QUOTA-BYPASS INSTANT SSE SYNC STREAM + AUTOTEXT SYNC BRIDGE:
-  // Keeps Phone <-> PC <-> Web <-> Windows EXE synchronized in real time EVEN when Firestore daily quota is reached!
+  // Manual Sync Only: automatic SSE Relay event stream & catch-up disabled.
   useEffect(() => {
-    if (!uid || !isCloudAuthenticated || !isOnline || !isPageVisible) {
-      setRelayConnected(false);
-      return;
-    }
-    let disposed = false;
-    const sub = subscribeRelayEvents(uid, {
-      onConnectedChange: (connected) => {
-        if (!disposed) setRelayConnected(connected);
-      },
-      onPeerStatus: (summary) => {
-        if (disposed) return;
-        updatePeerSummary(summary);
-        if (
-          deviceRole === 'mobile_secondary' &&
-          summary?.hasBusinessData &&
-          summary.balanceChecksum &&
-          localBalanceChecksumRef.current &&
-          summary.balanceChecksum !== localBalanceChecksumRef.current
-        ) {
-          const nowPeerMs = Date.now();
-          if (nowPeerMs - lastPeerMismatchHealMsRef.current >= 12_000) {
-            lastPeerMismatchHealMsRef.current = nowPeerMs;
-            void runRelayPullSync(uid, { notifyOnUpdate: false, forceSnapshot: true });
-          }
-        }
-      },
-      onDeltaEvent: (ev) => {
-        if (!disposed) void applyRelayDeltaEvent(uid, ev);
-      },
-      onSyncPing: ({ latestSeq }) => {
-        if (disposed) return;
-        if (latestSeq > getStoredRelaySeq(uid)) {
-          void runRelayPullSync(uid, { notifyOnUpdate: false });
-        }
-      },
-    });
-    const catchupTimer = window.setTimeout(() => {
-      if (!disposed) void runRelayPullSync(uid, { notifyOnUpdate: false });
-    }, 1500);
-    return () => {
-      disposed = true;
-      window.clearTimeout(catchupTimer);
-      sub.close();
-    };
-  }, [uid, deviceRole, isCloudAuthenticated, isOnline, isPageVisible, updatePeerSummary, applyRelayDeltaEvent, runRelayPullSync]);
+    setRelayConnected(false);
+  }, [uid, deviceRole]);
 
-  // Calm Automatic Background Pending Queue Flush (10s -> 30s -> 90s -> 5m backoff)
-  // Ensures offline Phone/PC entries always upload automatically without manual clicks.
+  useEffect(() => {
+    if (!isCloudAuthenticated || !isOnline) {
+      setRelayConnected(false);
+    }
+  }, [isCloudAuthenticated, isOnline]);
+
   useEffect(() => {
     runDeltaSyncRef.current = runDeltaSync;
   }, [runDeltaSync]);
 
-  useEffect(() => {
-    if (
-      !uid ||
-      !isCloudAuthenticated ||
-      !isOnline ||
-      pendingSyncCount <= 0 ||
-      syncingNow
-    ) {
-      return;
-    }
-    const delays = [10_000, 30_000, 90_000, 300_000];
-    const delayMs = delays[Math.min(pendingRetryAttemptRef.current, delays.length - 1)];
-    const timer = window.setTimeout(() => {
-      if (deltaSyncRunningRef.current) return;
-      pendingRetryAttemptRef.current = Math.min(pendingRetryAttemptRef.current + 1, delays.length);
-      void flushPendingLocalQueueToCloud(uid).then((pushed) => {
-        const remaining = getPendingCloudOpsCount(uid);
-        setPendingSyncCount(remaining);
-        setHasPendingWrites(remaining > 0);
-        if (pushed > 0 && !isFirestoreQuotaPaused()) {
-          pushCloudSyncStampNow(uid, hasPendingDeleteStamp(uid));
-        }
-        if (remaining === 0) {
-          pendingRetryAttemptRef.current = 0;
-        }
-      });
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [
-    uid,
-    isCloudAuthenticated,
-    isOnline,
-    quotaExceeded,
-    pendingSyncCount,
-    syncingNow,
-    flushPendingLocalQueueToCloud,
-  ]);
-
-  // Reset retry backoff automatically whenever cloud authentication turns on cleanly
+  // Manual Sync Only: automatic background pending queue flush timer disabled.
   useEffect(() => {
     if (isCloudAuthenticated) {
       pendingRetryAttemptRef.current = 0;
     }
   }, [isCloudAuthenticated]);
 
-  // Periodic Background Sync + Relay Catch-Up:
-  // - Polls Relay every 25s (0 Firestore reads!) whenever SSE isn't connected or user enabled fast cadence
-  // - Runs Firestore delta check respecting settings.autoSyncIntervalSec (default 1 hour)
-  useEffect(() => {
-    if (!uid || !isCloudAuthenticated || !isOnline) {
-      return;
-    }
-    let tickCount = 0;
-    const pollMs = quotaExceeded || isFirestoreQuotaPaused() ? 10_000 : 25_000;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-        return;
-      }
-      tickCount += 1;
-      const quotaStopped = isFirestoreQuotaPaused();
-      const configuredSec = Number(latestSettingsRef.current?.autoSyncIntervalSec ?? 3600);
-      const fastMode = configuredSec > 0 && configuredSec <= 60;
-      if (quotaStopped || !relayConnected || fastMode || tickCount % 3 === 0) {
-        void runRelayPullSync(uid, { notifyOnUpdate: false });
-      }
-      if (quotaStopped || deltaSyncRunningRef.current) {
-        return;
-      }
-      const intervalMs =
-        configuredSec > 0 ? Math.max(60_000, configuredSec * 1000) : HOURLY_SYNC_INTERVAL_MS;
-      let lastRunMs = 0;
-      try {
-        lastRunMs = Number(window.localStorage.getItem(getLastSyncRunStorageKey(uid)) || 0) || 0;
-      } catch {
-        lastRunMs = 0;
-      }
-      if (lastRunMs > 0 && Date.now() - lastRunMs < intervalMs) {
-        return;
-      }
-      lastAutoDeltaCheckMsRef.current = Date.now();
-      void runDeltaSync({ force: false, fastDelta: true, allowQuotaRetry: false });
-    }, pollMs);
-    return () => window.clearInterval(timer);
-  }, [
-    uid,
-    isCloudAuthenticated,
-    isOnline,
-    relayConnected,
-    quotaExceeded,
-    runDeltaSync,
-    runRelayPullSync,
-  ]);
-
-  // Online/offline & app-resume sync trigger (zero-quota Relay catch-up + throttled Phone delta check)
+  // Online/offline & visibility tracking ONLY (no automatic background sync triggers).
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const triggerWakeCatchup = (reason: 'online' | 'visible') => {
-      if (!uid || !isCloudAuthenticated || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-        return;
-      }
-      const now = Date.now();
-      if (now - lastWakeSyncMsRef.current < 15_000) {
-        return;
-      }
-      lastWakeSyncMsRef.current = now;
-      void runRelayPullSync(uid, { notifyOnUpdate: false });
-      if (
-        !isFirestoreQuotaPaused() &&
-        !deltaSyncRunningRef.current &&
-        (reason === 'online' || deviceRole === 'mobile_secondary' || now - lastAutoDeltaCheckMsRef.current > 90_000)
-      ) {
-        lastAutoDeltaCheckMsRef.current = now;
-        void runDeltaSyncRef.current?.({ force: false, fastDelta: true, allowQuotaRetry: false });
-      }
-    };
     const onOnline = () => {
       setIsOnline(true);
       pendingRetryAttemptRef.current = 0;
-      triggerWakeCatchup('online');
     };
     const onOffline = () => {
       setIsOnline(false);
@@ -13682,9 +14183,6 @@ export function useAmhData(
     const updateVisibility = () => {
       const visibleNow = typeof document === 'undefined' || document.visibilityState !== 'hidden';
       setIsPageVisible(visibleNow);
-      if (visibleNow) {
-        triggerWakeCatchup('visible');
-      }
     };
     const handlePageHide = () => {
       setIsPageVisible(false);
@@ -13703,7 +14201,7 @@ export function useAmhData(
       window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', updateVisibility);
     };
-  }, [uid, isCloudAuthenticated, deviceRole, runRelayPullSync]);
+  }, [uid, isCloudAuthenticated, deviceRole]);
 
   // Apply real Firestore network state based on auto-sync toggle for this platform
   useEffect(() => {
@@ -13722,26 +14220,19 @@ export function useAmhData(
     }
     deviceRegisteredRef.current = true;
 
-    const params =
-      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-    const forceAutoSyncFromLink = params?.get('autosync') === '1';
-
-    if (typeof navigator !== 'undefined' && !navigator.onLine && !forceAutoSyncFromLink) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return;
     }
 
     const heartbeatKey = `amh_device_heartbeat_${uid}_${currentDevice.deviceId}`;
     const lastBeat =
       typeof window !== 'undefined' ? Number(window.localStorage.getItem(heartbeatKey) || '0') : 0;
-    const needsEnableAutoSyncFlags =
-      forceAutoSyncFromLink &&
-      (!settings.autoSyncEnabled || !settings.autoSyncApk || !settings.autoSyncExe);
     const beatExpired = Date.now() - lastBeat >= 6 * 60 * 60 * 1000;
-    if (!needsEnableAutoSyncFlags && !beatExpired) {
+    if (!beatExpired) {
       return;
     }
 
-    if (forceAutoSyncFromLink || effectivePlatformAutoSync) {
+    if (effectivePlatformAutoSync) {
       try {
         window.localStorage.setItem(heartbeatKey, String(Date.now()));
       } catch {
@@ -13753,16 +14244,13 @@ export function useAmhData(
         ...currentDevice,
         appVersion: resolveLatestAppVersion(settings.appVersion),
         lastSyncedAt: nowStamp,
-        autoSyncEnabled: true,
+        autoSyncEnabled: false,
       };
       const nextDevices = [
         updatedDevice,
         ...existingDevices.filter((d) => d.deviceId !== currentDevice.deviceId),
       ].slice(0, 15);
       void saveSettings({
-        ...(needsEnableAutoSyncFlags
-          ? { autoSyncEnabled: true, autoSyncApk: true, autoSyncExe: true }
-          : {}),
         ...(!settings.lastCloudSyncAt ? { lastCloudSyncAt: nowStamp } : {}),
         syncedDevices: nextDevices,
       });
@@ -14287,7 +14775,8 @@ export function useAmhData(
         }
         if ((DELTA_SYNC_COLLECTIONS as readonly string[]).includes(col)) {
           incomingCols[col as EmbeddedCollectionName] = activeRows;
-          if (['accounts', 'parties', 'products', 'invoices', 'vouchers', 'repairs'].includes(col)) {
+          // Exclude `accounts` (default chart of accounts) so a partial/reset snapshot never wipes local APK data
+          if (['parties', 'products', 'invoices', 'vouchers', 'repairs'].includes(col)) {
             totalIncomingBusiness += activeRows.length;
           }
         }
@@ -14378,6 +14867,75 @@ export function useAmhData(
     recordSyncFailure,
   ]);
 
+  const reloadWorkspaceFromLocalDbAndReconcile = useCallback(async () => {
+    if (!uid) return;
+    const snap = readEmbeddedWorkspaceData(uid);
+    const normalizedSettings = normalizeWorkspaceSettings(snap.settings || null, uid);
+    const plan = computeReconciliationPlan(
+      snap.accounts,
+      snap.parties,
+      snap.invoices,
+      snap.vouchers,
+      snap.repairs,
+      normalizedSettings
+    );
+    const nowIso = new Date().toISOString();
+    const accPatchMap = new Map(plan.accountUpdates.map((u) => [u.id, u.newBalance]));
+    const partyPatchMap = new Map(plan.partyUpdates.map((u) => [u.id, u.newBalance]));
+    const healedAccounts =
+      accPatchMap.size > 0
+        ? snap.accounts.map((a) =>
+            accPatchMap.has(a.id) ? { ...a, balance: accPatchMap.get(a.id)!, updatedAt: nowIso } : a
+          )
+        : snap.accounts;
+    const healedParties =
+      partyPatchMap.size > 0
+        ? snap.parties.map((p) =>
+            partyPatchMap.has(p.id) ? { ...p, balance: partyPatchMap.get(p.id)!, updatedAt: nowIso } : p
+          )
+        : snap.parties;
+
+    if (accPatchMap.size > 0 || partyPatchMap.size > 0) {
+      const healOps: EmbeddedBatchOp[] = [
+        ...plan.accountUpdates.map(
+          (u): EmbeddedBatchOp => ({
+            type: 'update',
+            path: `accounts/${u.id}`,
+            data: { balance: u.newBalance, updatedAt: nowIso },
+          })
+        ),
+        ...plan.partyUpdates.map(
+          (u): EmbeddedBatchOp => ({
+            type: 'update',
+            path: `parties/${u.id}`,
+            data: { balance: u.newBalance, updatedAt: nowIso },
+          })
+        ),
+      ];
+      try {
+        await localCommitBatch(healOps);
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    setAccounts(healedAccounts);
+    setParties(healedParties);
+    setProducts(snap.products);
+    setImeis(snap.imeis);
+    setInvoices(snap.invoices);
+    setRepairs(snap.repairs);
+    setInstallments(snap.installments);
+    setVouchers(snap.vouchers);
+    setAuditLogs(snap.auditLogs || []);
+    setShiftCloses(snap.shiftCloses || []);
+    setQuotations(snap.quotations || []);
+    setTrashItems(snap.trashItems || []);
+    setSettings(normalizedSettings);
+    setLocalBalanceChecksum(plan.checksum);
+    setActiveBalanceChecksum(plan.checksum);
+  }, [uid]);
+
   return {
     accounts,
     parties,
@@ -14452,6 +15010,7 @@ export function useAmhData(
     forceFullCloudRecovery,
     adoptOtherLocalOwnerData,
     removeSyncedDevice,
+    reloadWorkspaceFromLocalDbAndReconcile,
     runSeedDemo,
     runSeedAccountsOnly,
     createProduct,

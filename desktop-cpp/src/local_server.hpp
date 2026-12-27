@@ -51,6 +51,17 @@ private:
   mutable std::mutex dbMutex_;
   long long lastDailyBackupMs_ = 0;
 
+  struct LocalAuthBridgeEntry {
+    std::string pollSecret;
+    long long expiresAtMs = 0;
+    bool ready = false;
+    std::string idToken;
+    std::string accessToken;
+    std::string email;
+  };
+  mutable std::mutex authBridgeMutex_;
+  std::unordered_map<std::string, LocalAuthBridgeEntry> authBridgeSessions_;
+
   std::atomic<bool> running_{false};
   std::atomic<bool> wsaReady_{false};
   SOCKET sockV4_ = INVALID_SOCKET;

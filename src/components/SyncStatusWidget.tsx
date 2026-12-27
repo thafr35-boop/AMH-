@@ -27,7 +27,11 @@ import type {
 } from '../hooks/useAmhData';
 import { getActiveRelayOriginLabel, isDevRelayOrigin, type RelayPeerSummary } from '../lib/realtimeSyncRelay';
 import { isPhoneReadOnlyMode } from '../lib/appMode';
-import type { GoogleBackupUploadResult } from '../hooks/useDailyBackup';
+import type {
+  BackupUploadProgressState,
+  GoogleBackupUploadResult,
+} from '../hooks/useDailyBackup';
+import { BackupUploadProgressCard } from './BackupUploadProgressCard';
 import { FIREBASE_QUOTA_UPGRADE_URL } from '../lib/firebase';
 import {
   getDeviceSyncRole,
@@ -87,6 +91,8 @@ interface Props {
     error?: string;
   }>;
   onUploadBackupToGoogle?: () => Promise<GoogleBackupUploadResult>;
+  backupUploadProgress?: BackupUploadProgressState | null;
+  onDismissBackupProgress?: () => void;
   latestPhoneCloudBackup?: CloudBackupManifest | null;
   latestAnyCloudBackup?: CloudBackupManifest | null;
   onRestoreCloudBackup?: (
@@ -120,6 +126,8 @@ export function SyncStatusWidget({
   onPushLocalDataNow,
   onWipePhoneAndPullFromPc,
   onUploadBackupToGoogle,
+  backupUploadProgress,
+  onDismissBackupProgress,
   latestPhoneCloudBackup,
   latestAnyCloudBackup,
   onRestoreCloudBackup,
@@ -1301,6 +1309,14 @@ export function SyncStatusWidget({
                           : 'رفع نسخة كاملة إلى حساب جوجل الآن'}
                       </span>
                     </button>
+                  )}
+
+                  {backupUploadProgress && (
+                    <BackupUploadProgressCard
+                      progress={backupUploadProgress}
+                      compact
+                      onDismiss={onDismissBackupProgress}
+                    />
                   )}
 
                   {quickRestoreTarget && onRestoreCloudBackup && (

@@ -181,8 +181,8 @@ export function mirrorOperationToSystemGroup(
       });
   };
 
-  // Let the customer's direct WhatsApp message dispatch first so group mirroring never races it
-  const delayMs = payload.sentToParty || payload.partyPhone ? 1200 : 250;
+  // Let the customer's direct WhatsApp message (and invoice image generation) dispatch first so group mirroring never races it
+  const delayMs = payload.sentToParty || payload.partyPhone ? 3800 : 250;
   if (typeof window !== 'undefined') {
     window.setTimeout(dispatchMirror, delayMs);
   } else {

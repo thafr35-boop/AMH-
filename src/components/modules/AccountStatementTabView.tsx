@@ -56,6 +56,7 @@ import {
   computeAllPartiesMultiCurrencyMap,
   computePartyMultiCurrencyStatement,
   isAnyCashboxAccountCode,
+  isCreditReturnInvoice,
   MultiCurrencyStatementRow,
 } from '../../lib/multiCurrencyStatement';
 import {
@@ -685,18 +686,76 @@ export function AccountStatementTabView({
     return true;
   }, [activeParty, activeAccount, scopeMode]);
 
+  const activeScopedParties = useMemo(
+    () => parties.filter((p) => p && (p as { isDeleted?: boolean }).isDeleted !== true),
+    [parties]
+  );
+
   const partyById = useMemo(() => {
     const map = new Map<string, Party>();
-    for (const p of parties) map.set(p.id, p);
+    for (const p of activeScopedParties) map.set(p.id, p);
     return map;
-  }, [parties]);
+  }, [activeScopedParties]);
+
+  const partyByNormName = useMemo(() => {
+    const map = new Map<string, Party>();
+    for (const p of activeScopedParties) {
+      const k = normalizeArabicText(p.name);
+      if (k && !map.has(k)) map.set(k, p);
+    }
+    return map;
+  }, [activeScopedParties]);
+
+  const scopedGroupOpeningByCur = useMemo(() => {
+    const out: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
+    if (scopeMode !== 'all_customers' && scopeMode !== 'all_suppliers') return out;
+    const targetParties = activeScopedParties.filter((p) =>
+      scopeMode === 'all_customers'
+        ? p.partyType !== 'supplier'
+        : p.partyType === 'supplier' || p.partyType === 'both'
+    );
+    const signFactor = scopeMode === 'all_suppliers' ? -1 : 1;
+    for (const p of targetParties) {
+      const stmt =
+        fromDate || toDate
+          ? computePartyMultiCurrencyStatement(p, invoices, vouchers, settings, {
+              fromDate,
+              toDate,
+              currencyFilter: 'ALL',
+              includeInvoiceDetails: false,
+              includeVoucherDetails: false,
+              allParties: activeScopedParties,
+            })
+          : partyBalancesMap.get(p.id);
+      if (!stmt) continue;
+      for (const s of stmt.currencySummaries || []) {
+        if (s.currency in out) {
+          out[s.currency] = roundDec(out[s.currency] + (Number(s.openingBalance) || 0) * signFactor);
+        }
+      }
+    }
+    return out;
+  }, [
+    scopeMode,
+    activeScopedParties,
+    fromDate,
+    toDate,
+    invoices,
+    vouchers,
+    settings,
+    partyBalancesMap,
+  ]);
 
   // Build unified normalized rows for the active scope
   const rawScopedRows = useMemo<StatementDisplayRow[]>(() => {
-    const convertCoreRow = (row: MultiCurrencyStatementRow, idx: number): StatementDisplayRow => {
+    const convertCoreRow = (
+      row: MultiCurrencyStatementRow,
+      idx: number,
+      partyNameOverride?: string
+    ): StatementDisplayRow => {
       const txTypes: TxTypeChip[] = [];
       let paymentKind: 'cash' | 'credit' | 'other' = 'other';
-      let accountLabel = activeParty?.name || activeAccount?.name || '—';
+      let accountLabel = partyNameOverride || activeParty?.name || activeAccount?.name || '—';
       let notes = '';
       let productIds: string[] = [];
       let itemDetailsText = '';
@@ -722,7 +781,7 @@ export function AccountStatementTabView({
         if (dn.includes('صيان') || v.sourceModule === 'repair') txTypes.push('maintenance');
         paymentKind = 'cash';
         const cbLabel = CASHBOX_LABELS[v.cashbox] || v.cashbox || '';
-        accountLabel = [v.partyName, cbLabel].filter(Boolean).join(' · ') || accountLabel;
+        accountLabel = [partyNameOverride || v.partyName, cbLabel].filter(Boolean).join(' · ') || accountLabel;
         notes = v.description || '';
       } else {
         const dn = normalizeArabicText(`${row.docTypeLabel} ${row.description}`);
@@ -732,7 +791,7 @@ export function AccountStatementTabView({
 
       const subText = (row.subItems || []).map((s) => `${s.label} ${s.detail} ${s.amountText || ''}`).join(' ');
       return {
-        key: row.id || `core-${row.docNo}-${idx}`,
+        key: `${partyNameOverride ? `${partyNameOverride}-` : ''}${row.id || `core-${row.docNo}`}-${idx}`,
         date: row.date,
         docNo: row.docNo,
         docTypeLabel: row.docTypeLabel,
@@ -758,7 +817,7 @@ export function AccountStatementTabView({
 
     // Single entity mode: use exact statement engine + attach matching repair cards if applicable
     if (singleEntityStatement) {
-      const list = singleEntityStatement.rows.map(convertCoreRow);
+      const list = singleEntityStatement.rows.map((r, i) => convertCoreRow(r, i));
       if (activeParty) {
         const existingTicketNos = new Set(list.map((r) => r.docNo));
         for (const rep of repairs) {
@@ -800,25 +859,95 @@ export function AccountStatementTabView({
       return list;
     }
 
+    // Group customer / supplier scopes: delegate each party to the exact core multi-currency statement engine
+    // so totals, voucher-line splits, FX conversions, and paidAmount deductions match Debts 1:1.
+    if (scopeMode === 'all_customers' || scopeMode === 'all_suppliers') {
+      const targetParties = activeScopedParties.filter((p) =>
+        scopeMode === 'all_customers'
+          ? p.partyType !== 'supplier'
+          : p.partyType === 'supplier' || p.partyType === 'both'
+      );
+      const list: StatementDisplayRow[] = [];
+      let rowCounter = 0;
+      for (const p of targetParties) {
+        const stmt = computePartyMultiCurrencyStatement(p, invoices, vouchers, settings, {
+          fromDate,
+          toDate,
+          currencyFilter,
+          includeInvoiceDetails: includeItemDetails,
+          includeVoucherDetails: true,
+          allParties: activeScopedParties,
+        });
+        for (const r of stmt.rows) {
+          list.push(convertCoreRow(r, rowCounter++, p.name));
+        }
+      }
+      if (scopeMode === 'all_customers') {
+        const existingTicketNos = new Set(list.map((r) => r.docNo));
+        for (const rep of repairs) {
+          if (!rep || (rep as { isDeleted?: boolean }).isDeleted === true) continue;
+          if (existingTicketNos.has(rep.ticketNo)) continue;
+          const rDate = extractRepairDate(rep);
+          if (fromDate && rDate < fromDate) continue;
+          if (toDate && rDate > toDate) continue;
+          const rCur = rep.currency || baseCur;
+          if (currencyFilter !== 'ALL' && rCur !== currencyFilter) continue;
+          const total = roundDec(rep.totalCost || 0);
+          const partsText = (rep.partsUsed || []).map((p) => `${p.name} ×${p.qty}`).join(' ، ');
+          list.push({
+            key: `rep-${rep.id}`,
+            date: rDate,
+            docNo: rep.ticketNo,
+            docTypeLabel: `ورقة صيانة — غير مرحّلة (${REPAIR_STATUS_LABELS[rep.status]})`,
+            txTypes: ['maintenance'],
+            paymentKind: (rep.remainingAmount || 0) > 0.01 ? 'credit' : 'cash',
+            accountLabel: rep.customerName,
+            description: `${rep.deviceModel} — ${rep.reportedFault}${
+              total > 0 ? ` (${formatMoney(total, rCur)})` : ''
+            }`,
+            itemDetailsText: partsText,
+            notes: rep.notes || rep.technicalDiagnosis || '',
+            debit: 0,
+            credit: 0,
+            runningBalance: 0,
+            currency: rCur,
+            linkedRepair: rep,
+            productIds: [],
+            searchBlob: normalizeArabicText(
+              `${rDate} ${rep.ticketNo} ${rep.customerName} ${rep.customerPhone || ''} ${rep.deviceModel} ${rep.imei || ''} ${rep.reportedFault} ${partsText} ${rep.notes || ''} ${total} ${rCur}`
+            ),
+          });
+        }
+      }
+      list.sort((a, b) => {
+        const dc = a.date.localeCompare(b.date);
+        if (dc !== 0) return dc;
+        return a.docNo.localeCompare(b.docNo);
+      });
+      const runningByCur: Record<string, number> = {
+        YER: scopedGroupOpeningByCur.YER || 0,
+        SAR: scopedGroupOpeningByCur.SAR || 0,
+        USD: scopedGroupOpeningByCur.USD || 0,
+      };
+      for (const row of list) {
+        const prev = runningByCur[row.currency] || 0;
+        const next = isDebitNormal ? prev + row.debit - row.credit : prev + row.credit - row.debit;
+        runningByCur[row.currency] = roundDec(next);
+        row.runningBalance = runningByCur[row.currency];
+      }
+      return list;
+    }
+
     // Multi / Global scopes
     const list: StatementDisplayRow[] = [];
 
     const includeInvoices =
       scopeMode === 'all_accounts' ||
-      scopeMode === 'all_customers' ||
-      scopeMode === 'all_suppliers' ||
       scopeMode === 'all_cashboxes';
 
     if (includeInvoices) {
       for (const inv of invoices) {
         if (!inv || inv.status === 'cancelled' || (inv as { isDeleted?: boolean }).isDeleted === true) continue;
-        const pObj = inv.partyId ? partyById.get(inv.partyId) : undefined;
-        const isSupplierInv =
-          inv.invoiceType === 'purchase' ||
-          inv.invoiceType === 'purchase_return' ||
-          pObj?.partyType === 'supplier';
-        if (scopeMode === 'all_customers' && isSupplierInv) continue;
-        if (scopeMode === 'all_suppliers' && !isSupplierInv) continue;
         if (scopeMode === 'all_cashboxes' && inv.paymentMethod === 'credit' && !(inv.paidAmount > 0)) continue;
 
         const d = (inv.date || '').slice(0, 10);
@@ -885,18 +1014,68 @@ export function AccountStatementTabView({
             `${d} ${inv.invoiceNo} ${INVOICE_TYPE_LABELS[inv.invoiceType]} ${inv.partyName} ${inv.partyPhone || ''} ${itemDetailsText} ${inv.notes || ''} ${amount} ${cur} ${isReturn ? 'مرتجع' : ''}`
           ),
         });
+
+        // Mirror computePartyMultiCurrencyStatement: deduct paidAmount on non-cashbox ledgers
+        const paidNative = roundDec(inv.paidAmount || 0);
+        if (scopeMode !== 'all_cashboxes' && paidNative > 0) {
+          const skipReturnCash =
+            (inv.invoiceType === 'sale_return' || inv.invoiceType === 'purchase_return') &&
+            isCreditReturnInvoice(inv);
+          if (!skipReturnCash) {
+            let paidDebit = 0;
+            let paidCredit = 0;
+            let paidDocNo = `${inv.invoiceNo}-سداد`;
+            let paidTypeLabel = 'دفعة فاتورة';
+            let paidDesc = `دفعة مسددة على فاتورة رقم ${inv.invoiceNo}`;
+            if (inv.invoiceType === 'sale') {
+              paidCredit = paidNative;
+              paidDesc = `دفعة مسددة على فاتورة مبيعات رقم ${inv.invoiceNo}`;
+            } else if (inv.invoiceType === 'sale_return') {
+              paidDebit = paidNative;
+              paidDocNo = `${inv.invoiceNo}-رد`;
+              paidTypeLabel = 'رد نقدي لمرتجع مبيعات';
+              paidDesc = `مبلغ مسترد للعميل عن المرتجع رقم ${inv.invoiceNo}`;
+            } else if (inv.invoiceType === 'purchase') {
+              paidDebit = paidNative;
+              paidTypeLabel = 'سداد فاتورة مشتريات';
+              paidDesc = `دفعة مسددة للمورد على فاتورة مشتريات رقم ${inv.invoiceNo}`;
+            } else if (inv.invoiceType === 'purchase_return') {
+              paidCredit = paidNative;
+              paidDocNo = `${inv.invoiceNo}-استرداد`;
+              paidTypeLabel = 'استرداد مرتجع مشتريات';
+              paidDesc = `استرداد نقدي من المورد عن المرتجع رقم ${inv.invoiceNo}`;
+            }
+            list.push({
+              key: `inv-${inv.id}-paid`,
+              date: d,
+              docNo: paidDocNo,
+              docTypeLabel: paidTypeLabel,
+              txTypes: inv.invoiceType === 'sale' ? ['sale', 'collections'] : [...txTypes],
+              paymentKind: 'cash',
+              accountLabel,
+              description: `${paidDesc} — ${inv.partyName}`,
+              itemDetailsText: '',
+              notes: inv.notes || '',
+              debit: paidDebit,
+              credit: paidCredit,
+              runningBalance: 0,
+              currency: cur,
+              linkedInvoice: inv,
+              productIds: [],
+              searchBlob: normalizeArabicText(
+                `${d} ${paidDocNo} ${paidTypeLabel} ${inv.partyName} ${paidDesc} ${paidNative} ${cur}`
+              ),
+            });
+          }
+        }
       }
     }
 
     // Vouchers
     for (const v of vouchers) {
       if (!v || v.status === 'reversed' || (v as { isDeleted?: boolean }).isDeleted === true) continue;
-      // Avoid duplicating pure auto-invoice journal vouchers in global invoice view
-      if (
-        (scopeMode === 'all_accounts' || scopeMode === 'all_customers' || scopeMode === 'all_suppliers') &&
-        v.sourceModule === 'invoice' &&
-        v.voucherType === 'journal'
-      ) {
+      // Avoid duplicating auto-generated invoice vouchers in global account statement
+      if (scopeMode === 'all_accounts' && v.sourceModule === 'invoice') {
         continue;
       }
 
@@ -905,10 +1084,6 @@ export function AccountStatementTabView({
       if (toDate && d > toDate) continue;
       const cur = v.currency || baseCur;
       if (currencyFilter !== 'ALL' && cur !== currencyFilter) continue;
-
-      const pObj = v.partyId ? partyById.get(v.partyId) : undefined;
-      if (scopeMode === 'all_customers' && pObj?.partyType === 'supplier') continue;
-      if (scopeMode === 'all_suppliers' && pObj?.partyType !== 'supplier') continue;
 
       const hasExpense = (v.lines || []).some((l) => isExpenseLine(l.accountCode, l.accountName));
       const hasEmployee = (v.lines || []).some((l) => isEmployeeLine(l.accountCode, l.accountName));
@@ -967,14 +1142,17 @@ export function AccountStatementTabView({
     }
 
     // Repair / Maintenance sheets
+    // Unposted repair cards in customer/all scopes are displayed as reference-only (debit: 0)
+    // so they never inflate debt balances ahead of Debt Collections / computePartyMultiCurrencyStatement.
     if (
       scopeMode === 'all_accounts' ||
-      scopeMode === 'all_customers' ||
       scopeMode === 'expenses_maintenance'
     ) {
+      const existingDocNos = new Set(list.map((r) => r.docNo));
       for (const rep of repairs) {
         if (!rep || (rep as { isDeleted?: boolean }).isDeleted === true) continue;
         if (scopeMode === 'expenses_maintenance' && expenseSubScope === 'employees') continue;
+        if (scopeMode !== 'expenses_maintenance' && existingDocNos.has(rep.ticketNo)) continue;
         const rDate = extractRepairDate(rep);
         if (fromDate && rDate < fromDate) continue;
         if (toDate && rDate > toDate) continue;
@@ -983,18 +1161,24 @@ export function AccountStatementTabView({
 
         const total = roundDec(rep.totalCost || 0);
         const partsText = (rep.partsUsed || []).map((p) => `${p.name} ×${p.qty}`).join(' ، ');
+        const postRepairDebit = scopeMode === 'expenses_maintenance' ? total : 0;
         list.push({
           key: `rep-${rep.id}`,
           date: rDate,
           docNo: rep.ticketNo,
-          docTypeLabel: `ورقة صيانة (${REPAIR_STATUS_LABELS[rep.status]})`,
+          docTypeLabel:
+            scopeMode === 'expenses_maintenance'
+              ? `ورقة صيانة (${REPAIR_STATUS_LABELS[rep.status]})`
+              : `ورقة صيانة — غير مرحّلة (${REPAIR_STATUS_LABELS[rep.status]})`,
           txTypes: ['maintenance'],
           paymentKind: (rep.remainingAmount || 0) > 0.01 ? 'credit' : 'cash',
           accountLabel: rep.customerName,
-          description: `${rep.deviceModel} — ${rep.reportedFault}`,
+          description: `${rep.deviceModel} — ${rep.reportedFault}${
+            scopeMode !== 'expenses_maintenance' && total > 0 ? ` (${formatMoney(total, rCur)})` : ''
+          }`,
           itemDetailsText: partsText,
           notes: rep.notes || rep.technicalDiagnosis || '',
-          debit: total,
+          debit: postRepairDebit,
           credit: 0,
           runningBalance: 0,
           currency: rCur,
@@ -1034,6 +1218,8 @@ export function AccountStatementTabView({
     repairs,
     parties,
     partyById,
+    partyByNormName,
+    scopedGroupOpeningByCur,
     fromDate,
     toDate,
     currencyFilter,
@@ -1127,6 +1313,32 @@ export function AccountStatementTabView({
       map.set(cur, existing);
     }
 
+    // Include exact multi-currency opening balances when viewing all customers or all suppliers
+    // without secondary item/payment/search filters so closingBalance matches Debt Collections 1:1.
+    if (
+      !singleEntityStatement &&
+      !hasSecondaryFilter &&
+      (scopeMode === 'all_customers' || scopeMode === 'all_suppliers')
+    ) {
+      for (const cur of ALL_CURRENCIES) {
+        if (currencyFilter !== 'ALL' && cur !== currencyFilter) continue;
+        const openVal = roundDec(scopedGroupOpeningByCur[cur] || 0);
+        if (Math.abs(openVal) > 0.009 || map.has(cur)) {
+          const existing =
+            map.get(cur) || {
+              currency: cur,
+              openingBalance: 0,
+              totalDebit: 0,
+              totalCredit: 0,
+              closingBalance: 0,
+              count: 0,
+            };
+          existing.openingBalance = openVal;
+          map.set(cur, existing);
+        }
+      }
+    }
+
     // Carry forward exact actual lifetime account closing balance when filters narrow rows
     if (singleEntityStatement && (hasSecondaryFilter || hasDateFilter)) {
       for (const s of lifetimeEntitySummaries || singleEntityStatement.currencySummaries || []) {
@@ -1163,6 +1375,8 @@ export function AccountStatementTabView({
     currencyFilter,
     baseCur,
     isDebitNormal,
+    scopeMode,
+    scopedGroupOpeningByCur,
   ]);
 
   // Pagination for fast smooth scrolling

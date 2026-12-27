@@ -29,7 +29,7 @@ function readAppVersion() {
   } catch {
     // fallback below
   }
-  return '2.46.0';
+  return '2.51.0';
 }
 
 function computeAndroidVersionCode(semver) {
@@ -44,7 +44,7 @@ async function isValidApkFile(filePath) {
   try {
     if (!fs.existsSync(filePath)) return false;
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size < 10_000) return false;
+    if (!stat.isFile() || stat.size < 150_000) return false;
     const buf = fs.readFileSync(filePath);
     const zip = await JSZip.loadAsync(buf);
     const hasManifest = Boolean(zip.files['AndroidManifest.xml']);
@@ -52,7 +52,12 @@ async function isValidApkFile(filePath) {
     const hasSig = Object.keys(zip.files).some(
       (k) => k.startsWith('META-INF/') && (k.endsWith('.RSA') || k.endsWith('.DSA') || k.endsWith('.EC'))
     );
-    return hasManifest && hasDex && hasSig;
+    const hasEmbeddedWebIndex = Boolean(zip.files['assets/public/index.html']);
+    const hasEmbeddedWebJs = Object.keys(zip.files).some(
+      (k) => k.startsWith('assets/public/assets/') && k.endsWith('.js')
+    );
+    // Reject legacy 41 KB thin WebView shells that lack bundled Capacitor web assets
+    return hasManifest && hasDex && hasSig && hasEmbeddedWebIndex && hasEmbeddedWebJs;
   } catch {
     return false;
   }
@@ -92,6 +97,7 @@ function buildMainActivityJava(packageName, isDebtCollector) {
   return `package ${packageName};
 
 import android.Manifest;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -101,7 +107,10 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
 import android.media.MediaScannerConnection;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -115,10 +124,15 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import org.json.JSONObject;
 import android.widget.Toast;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -134,6 +148,8 @@ import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     private static final int AMH_PERMISSION_REQ_CODE = ${reqCode};
+    private ValueCallback<Uri[]> mFilePathCallback;
+    private ActivityResultLauncher<Intent> mFileChooserLauncher;
 
     public class NativeSmsBridge {
         @JavascriptInterface
@@ -267,56 +283,171 @@ public class MainActivity extends BridgeActivity {
     }
 
     public class NativeNotifyBridge {
-        private static final String CHANNEL_ID = "amh_alerts";
+        private static final String CHANNEL_ID = "amh_call_reminders";
+        private static final String CHANNEL_NAME = "تذكيرات المكالمات والديون";
 
-        private void ensureChannel() {
+        public void ensureCallReminderChannel() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                if (nm == null) return;
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                     NotificationChannel channel = new NotificationChannel(
                         CHANNEL_ID,
-                        "AMH Alerts & Reminders",
+                        CHANNEL_NAME,
                         NotificationManager.IMPORTANCE_HIGH
                     );
-                    channel.setDescription("AMH Accounting & Debt Collection Notifications");
+                    channel.setDescription("تذكيرات المكالمات والمتابعات والديون مع صوت واهتزاز");
+                    channel.enableLights(true);
+                    channel.enableVibration(true);
+                    channel.setShowBadge(true);
+                    channel.setVibrationPattern(new long[]{0L, 250L, 120L, 250L, 120L, 300L});
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                    if (soundUri != null) {
+                        AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build();
+                        channel.setSound(soundUri, attrs);
+                    }
                     nm.createNotificationChannel(channel);
                 }
             }
         }
 
         @JavascriptInterface
-        public boolean showNotification(String title, String body, String tag) {
+        public boolean hasPermission() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            return nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N || nm.areNotificationsEnabled();
+        }
+
+        @JavascriptInterface
+        public boolean requestPermission() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                    ensureCallReminderChannel();
+                    return true;
+                }
+                runOnUiThread(() -> {
+                    try {
+                        ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            AMH_PERMISSION_REQ_CODE
+                        );
+                    } catch (Exception ignored) {
+                        // ignore permission dialog failure
+                    }
+                });
+                return false;
+            }
+            ensureCallReminderChannel();
+            return true;
+        }
+
+        private boolean postSystemNotification(int notifId, String title, String body, String phone, boolean isCall) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermission();
                     return false;
                 }
-                ensureChannel();
+                ensureCallReminderChannel();
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm == null) return false;
+
                 Intent launchIntent = new Intent(MainActivity.this, MainActivity.class);
                 launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                if (phone != null && !phone.trim().isEmpty()) {
+                    launchIntent.putExtra("amh_reminder_phone", phone.trim());
+                }
                 int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     piFlags |= PendingIntent.FLAG_IMMUTABLE;
                 }
-                PendingIntent pendingIntent = PendingIntent.getActivity(MainActivity.this, 0, launchIntent, piFlags);
-                String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "AMH";
-                String safeBody = body != null ? body : "";
-                int notifId = (tag != null && !tag.trim().isEmpty()) ? tag.hashCode() : (int) (System.currentTimeMillis() & 0x7fffffff);
+                PendingIntent openAppIntent = PendingIntent.getActivity(
+                    MainActivity.this,
+                    Math.abs(notifId),
+                    launchIntent,
+                    piFlags
+                );
+
+                String safeTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "AMH — تذكير";
+                String safeBody = (body != null && !body.trim().isEmpty()) ? body.trim() : safeTitle;
+                Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+
+                int smallIconRes = getResources().getIdentifier("ic_stat_amh", "drawable", getPackageName());
+                if (smallIconRes == 0) smallIconRes = getApplicationInfo().icon;
+                if (smallIconRes == 0) smallIconRes = android.R.drawable.stat_notify_more;
+
                 NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CHANNEL_ID)
-                    .setSmallIcon(getApplicationInfo().icon)
+                    .setSmallIcon(smallIconRes)
+                    .setColor(0xFFD9B23B)
                     .setContentTitle(safeTitle)
                     .setContentText(safeBody)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setPriority(isCall ? NotificationCompat.PRIORITY_MAX : NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(isCall ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_REMINDER)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setVibrate(new long[]{0L, 250L, 120L, 250L, 120L, 300L})
                     .setAutoCancel(true)
-                    .setContentIntent(pendingIntent);
+                    .setOnlyAlertOnce(false)
+                    .setNumber(1)
+                    .setContentIntent(openAppIntent);
+
+                try {
+                    if (getApplicationInfo().icon != 0) {
+                        builder.setLargeIcon(BitmapFactory.decodeResource(getResources(), getApplicationInfo().icon));
+                    }
+                } catch (Exception ignored) {
+                    // ignore adaptive icon decode error
+                }
+
+                if (soundUri != null) {
+                    builder.setSound(soundUri);
+                }
+
+                String cleanPhone = phone != null ? phone.replaceAll("[^0-9+]", "") : "";
+                if (!cleanPhone.isEmpty()) {
+                    Intent dialIntent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + cleanPhone));
+                    dialIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    PendingIntent dialPending = PendingIntent.getActivity(
+                        MainActivity.this,
+                        Math.abs(notifId) + 1000,
+                        dialIntent,
+                        piFlags
+                    );
+                    builder.addAction(android.R.drawable.ic_menu_call, "اتصال الآن", dialPending);
+                }
+
                 nm.notify(notifId, builder.build());
                 return true;
             } catch (Exception ex) {
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public boolean showCallReminder(String id, String title, String body, String phone) {
+            int notifId = (id != null && !id.trim().isEmpty())
+                ? Math.abs(id.trim().hashCode())
+                : (int) (System.currentTimeMillis() & 0x7fffffff);
+            return postSystemNotification(notifId, title, body, phone, true);
+        }
+
+        @JavascriptInterface
+        public boolean showNotification(String title, String body, String tag) {
+            int notifId = (tag != null && !tag.trim().isEmpty())
+                ? Math.abs(tag.trim().hashCode())
+                : (int) (System.currentTimeMillis() & 0x7fffffff);
+            return postSystemNotification(notifId, title, body, "", false);
         }
     }
 
@@ -569,14 +700,37 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        mFileChooserLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                if (mFilePathCallback == null) return;
+                Uri[] results = null;
+                if (result != null && result.getResultCode() == android.app.Activity.RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                        int count = data.getClipData().getItemCount();
+                        results = new Uri[count];
+                        for (int i = 0; i < count; i++) {
+                            results[i] = data.getClipData().getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{ data.getData() };
+                    }
+                }
+                mFilePathCallback.onReceiveValue(results);
+                mFilePathCallback = null;
+            }
+        );
         super.onCreate(savedInstanceState);
+        NativeNotifyBridge notifyBridge = new NativeNotifyBridge();
+        notifyBridge.ensureCallReminderChannel();
         requestAllEmbeddedPermissions();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView wv = this.bridge.getWebView();
             configureWebViewForAuth(wv);
             NativeFileBridge fileBridge = new NativeFileBridge();
             wv.addJavascriptInterface(new NativeSmsBridge(), "AMHNativeSms");
-            wv.addJavascriptInterface(new NativeNotifyBridge(), "AMHNativeNotify");
+            wv.addJavascriptInterface(notifyBridge, "AMHNativeNotify");
             wv.addJavascriptInterface(fileBridge, "AMHNativeFiles");
             wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
                 if (url == null) return;
@@ -603,10 +757,10 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
                 if (url.startsWith("blob:")) {
-                    String safeUrl = url.replace("'", "");
-                    String safeName = guessed.replace("'", "");
-                    String safeMime = cleanMime.replace("'", "");
-                    String js = "(function(){fetch('" + safeUrl + "').then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){if(window.AMHNativeFiles){window.AMHNativeFiles.saveBase64File('" + safeName + "','" + safeMime + "',fr.result);}};fr.readAsDataURL(b);}).catch(function(){});})();";
+                    String safeUrlLit = JSONObject.quote(url);
+                    String safeNameLit = JSONObject.quote(guessed);
+                    String safeMimeLit = JSONObject.quote(cleanMime);
+                    String js = "(function(){fetch(" + safeUrlLit + ").then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){if(window.AMHNativeFiles){window.AMHNativeFiles.saveBase64File(" + safeNameLit + "," + safeMimeLit + ",fr.result);}};fr.readAsDataURL(b);}).catch(function(){});})();";
                     runOnUiThread(() -> wv.evaluateJavascript(js, null));
                 }
             });
@@ -632,8 +786,51 @@ public class MainActivity extends BridgeActivity {
             });
             wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                 @Override
+                public boolean onShowFileChooser(
+                        WebView webView,
+                        ValueCallback<Uri[]> filePathCallback,
+                        FileChooserParams fileChooserParams) {
+                    if (mFilePathCallback != null) {
+                        mFilePathCallback.onReceiveValue(null);
+                        mFilePathCallback = null;
+                    }
+                    mFilePathCallback = filePathCallback;
+                    try {
+                        Intent contentIntent = new Intent(Intent.ACTION_GET_CONTENT);
+                        contentIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                        contentIntent.setType("*/*");
+                        contentIntent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                            "application/gzip",
+                            "application/x-gzip",
+                            "application/json",
+                            "application/octet-stream",
+                            "*/*"
+                        });
+                        Intent chooser = Intent.createChooser(
+                            contentIntent,
+                            "اختر ملف النسخة الاحتياطية (البلوتوث / التنزيلات / واتساب)"
+                        );
+                        mFileChooserLauncher.launch(chooser);
+                        return true;
+                    } catch (Exception ex) {
+                        mFilePathCallback = null;
+                        return super.onShowFileChooser(webView, filePathCallback, fileChooserParams);
+                    }
+                }
+
+                @Override
                 public void onPermissionRequest(final PermissionRequest request) {
-                    runOnUiThread(() -> request.grant(request.getResources()));
+                    Uri origin = request != null ? request.getOrigin() : null;
+                    boolean trustedOrigin = origin != null
+                        && "https".equalsIgnoreCase(origin.getScheme())
+                        && "localhost".equalsIgnoreCase(origin.getHost());
+                    runOnUiThread(() -> {
+                        if (trustedOrigin) {
+                            request.grant(request.getResources());
+                        } else if (request != null) {
+                            request.deny();
+                        }
+                    });
                 }
             });
             forwardAuthIntentToWebView(getIntent());
@@ -752,6 +949,23 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
       }
     }
   }
+
+  // Add monochrome white bell icon required for Android 8–16 / Samsung One UI status bar notifications
+  const drawableDir = path.join(workDir, 'android', 'app', 'src', 'main', 'res', 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  const statIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.07 -1.63,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.64,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z"/>
+</vector>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'ic_stat_amh.xml'), statIconXml, 'utf8');
 }
 
 function buildCapacitorApk(spec, version, versionCode) {
@@ -819,13 +1033,74 @@ function buildCapacitorApk(spec, version, versionCode) {
     if (fs.existsSync(gradlewPath)) {
       fs.chmodSync(gradlewPath, 0o755);
     }
-    const gradleCmd =
-      process.platform === 'win32'
-        ? 'gradlew.bat assembleDebug --no-daemon --stacktrace'
-        : './gradlew assembleDebug --no-daemon --stacktrace';
-    execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
 
-    const builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+    const ksPathEnv = (process.env.AMH_ANDROID_KEYSTORE_PATH || '').trim();
+    const ksB64 = (process.env.AMH_ANDROID_KEYSTORE_BASE64 || '').trim();
+    const ksPass = (process.env.AMH_ANDROID_KEYSTORE_PASSWORD || '').trim();
+    const ksAlias = (process.env.AMH_ANDROID_KEY_ALIAS || '').trim();
+    const hasKeystoreSource = Boolean((ksPathEnv && fs.existsSync(ksPathEnv)) || ksB64);
+    const hasReleaseSigning = Boolean(hasKeystoreSource && ksPass && ksAlias);
+
+    let tempKeystorePath = '';
+    let builtApk = '';
+    try {
+      if (hasReleaseSigning) {
+        tempKeystorePath = path.join(androidDir, 'app', 'amh-release.keystore');
+        if (ksPathEnv && fs.existsSync(ksPathEnv)) {
+          fs.copyFileSync(ksPathEnv, tempKeystorePath);
+        } else {
+          fs.writeFileSync(tempKeystorePath, Buffer.from(ksB64, 'base64'));
+        }
+        const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
+        let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+        if (!appGradle.includes('signingConfigs')) {
+          const signingBlock = `
+    signingConfigs {
+        release {
+            storeFile file("amh-release.keystore")
+            storePassword System.getenv("AMH_ANDROID_KEYSTORE_PASSWORD")
+            keyAlias System.getenv("AMH_ANDROID_KEY_ALIAS")
+            keyPassword (System.getenv("AMH_ANDROID_KEY_PASSWORD") ?: System.getenv("AMH_ANDROID_KEYSTORE_PASSWORD"))
+        }
+    }
+`;
+          appGradle = appGradle.replace(/buildTypes\s*\{/, `${signingBlock}\n    buildTypes {`);
+          appGradle = appGradle.replace(
+            /release\s*\{/,
+            'release {\n            signingConfig signingConfigs.release'
+          );
+          fs.writeFileSync(appGradlePath, appGradle, 'utf8');
+        }
+        console.log(`[APK] Building stably-signed RELEASE APK for ${spec.outputFilename}...`);
+        const gradleCmd =
+          process.platform === 'win32'
+            ? 'gradlew.bat assembleRelease --no-daemon --stacktrace'
+            : './gradlew assembleRelease --no-daemon --stacktrace';
+        execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
+        builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
+      } else {
+        console.warn(
+          '[APK WARNING] AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are not set.\n' +
+            '              Falling back to DEBUG signing. Note: debug keys change per CI run and force uninstall/data wipe on update.\n' +
+            '              To enable seamless in-place updates (ZERO data loss), add these 4 GitHub Repository Secrets:\n' +
+            '              - AMH_ANDROID_KEYSTORE_BASE64 (base64 of your .jks/.keystore file)\n' +
+            '              - AMH_ANDROID_KEYSTORE_PASSWORD\n' +
+            '              - AMH_ANDROID_KEY_ALIAS\n' +
+            '              - AMH_ANDROID_KEY_PASSWORD'
+        );
+        const gradleCmd =
+          process.platform === 'win32'
+            ? 'gradlew.bat assembleDebug --no-daemon --stacktrace'
+            : './gradlew assembleDebug --no-daemon --stacktrace';
+        execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
+        builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+      }
+    } finally {
+      if (tempKeystorePath && fs.existsSync(tempKeystorePath)) {
+        fs.rmSync(tempKeystorePath, { force: true });
+      }
+    }
+
     if (!fs.existsSync(builtApk)) {
       throw new Error(`Compiled APK missing at ${builtApk}`);
     }

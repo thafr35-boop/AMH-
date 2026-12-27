@@ -195,6 +195,32 @@ export const DEBT_REMINDER_WITH_AMOUNT_TEMPLATE = `أخي *{{customerName}}*، �
 export const SINGLE_SMS_MAX_CHARS = 70;
 
 export const DEFAULT_SIM_SMS_DEBT_TEMPLATE = `أخي {{customerName}} عليكم {{balance}} نرجو السداد-AMH`;
+export const DEFAULT_SIM_SMS_NO_AMOUNT_TEMPLATE = `أخي {{customerName}} نرجو مراجعة حسابكم لدى AMH`;
+
+/**
+ * Resolves whether a reminder message for `party` should include monetary balances.
+ * Priority: explicit override -> per-customer `debtReminderIncludeAmount` -> global `autoSchedule.whatsappIncludeAmount` -> true.
+ */
+export function resolveEffectiveIncludeAmount(
+  party?: Pick<Party, 'debtReminderIncludeAmount'> | null,
+  autoSchedule?: { whatsappIncludeAmount?: boolean } | null,
+  explicitOverride?: boolean
+): boolean {
+  if (typeof explicitOverride === 'boolean') return explicitOverride;
+  if (typeof party?.debtReminderIncludeAmount === 'boolean') return party.debtReminderIncludeAmount;
+  if (typeof autoSchedule?.whatsappIncludeAmount === 'boolean') return autoSchedule.whatsappIncludeAmount;
+  return true;
+}
+
+export function resolveDebtReminderTemplateForMode(
+  includeAmount: boolean,
+  forSms = false
+): string {
+  if (forSms) {
+    return includeAmount ? DEFAULT_SIM_SMS_DEBT_TEMPLATE : DEFAULT_SIM_SMS_NO_AMOUNT_TEMPLATE;
+  }
+  return includeAmount ? DEBT_REMINDER_WITH_AMOUNT_TEMPLATE : DEBT_REMINDER_NO_AMOUNT_TEMPLATE;
+}
 
 const COMPACT_SMS_CURRENCY_SUFFIX: Record<CurrencyCode, string> = {
   YER: 'ر.ي',
@@ -620,12 +646,19 @@ export function renderUnmixedAutoTextMessage(
     vouchers?: Voucher[];
   },
   settings: WorkspaceSettings,
-  options?: { forSms?: boolean }
+  options?: { forSms?: boolean; includeAmount?: boolean }
 ): string {
   const summaries = recipient.summaries || [];
+  const effectiveIncludeAmount = resolveEffectiveIncludeAmount(
+    recipient.party,
+    settings.autoSchedule,
+    options?.includeAmount
+  );
   const isSmsCompact =
     Boolean(options?.forSms) ||
-    (typeof template === 'string' && template.trim() === DEFAULT_SIM_SMS_DEBT_TEMPLATE);
+    (typeof template === 'string' &&
+      (template.trim() === DEFAULT_SIM_SMS_DEBT_TEMPLATE ||
+        template.trim() === DEFAULT_SIM_SMS_NO_AMOUNT_TEMPLATE));
 
   const getByCur = (cur: CurrencyCode): number => {
     const found = summaries.find((s) => s.currency === cur);
@@ -683,9 +716,9 @@ export function renderUnmixedAutoTextMessage(
 
   const vars: Record<string, string> = {
     customerName: customerNameForVars,
-    balance: balanceText,
-    grandTotal: balanceText,
-    totalRemainingOnCustomer: balanceText,
+    balance: effectiveIncludeAmount ? balanceText : '',
+    grandTotal: effectiveIncludeAmount ? balanceText : '',
+    totalRemainingOnCustomer: effectiveIncludeAmount ? balanceText : '',
     lastInvoiceDate: aging.lastInvoiceDate || '',
     lastInvoiceDays:
       aging.daysSinceLastInvoice !== null ? formatArabicDaysDuration(aging.daysSinceLastInvoice) : '',
@@ -694,9 +727,21 @@ export function renderUnmixedAutoTextMessage(
       aging.paymentDelayDays !== null ? formatArabicDaysDuration(aging.paymentDelayDays) : '',
     paymentDelayLine: aging.paymentDelayLine,
     walletNumber: COLLECTION_WALLET_NUMBER,
-    yerBalance: isSmsCompact ? formatCompactSmsMoney(yerVal, 'YER') : formatMoney(yerVal, 'YER'),
-    sarBalance: isSmsCompact ? formatCompactSmsMoney(sarVal, 'SAR') : formatMoney(sarVal, 'SAR'),
-    usdBalance: isSmsCompact ? formatCompactSmsMoney(usdVal, 'USD') : formatMoney(usdVal, 'USD'),
+    yerBalance: effectiveIncludeAmount
+      ? isSmsCompact
+        ? formatCompactSmsMoney(yerVal, 'YER')
+        : formatMoney(yerVal, 'YER')
+      : '',
+    sarBalance: effectiveIncludeAmount
+      ? isSmsCompact
+        ? formatCompactSmsMoney(sarVal, 'SAR')
+        : formatMoney(sarVal, 'SAR')
+      : '',
+    usdBalance: effectiveIncludeAmount
+      ? isSmsCompact
+        ? formatCompactSmsMoney(usdVal, 'USD')
+        : formatMoney(usdVal, 'USD')
+      : '',
     companyName: settings.companyName || 'AMH',
     companyPhone: settings.companyPhone || '',
     dueDate: recipient.party?.nextReminderDate || '',
@@ -710,11 +755,23 @@ export function renderUnmixedAutoTextMessage(
     today: realTodayISO(),
   };
 
+  const hasAmountPlaceholder = (t: string) =>
+    /\{\{(balance|grandTotal|totalRemainingOnCustomer|yerBalance|sarBalance|usdBalance)\}\}/.test(t);
+
+  const rawTemplate = template || '';
   const activeTemplate = isSmsCompact
-    ? isLegacyLongSimSmsTemplate(template)
+    ? !effectiveIncludeAmount
+      ? rawTemplate && !hasAmountPlaceholder(rawTemplate)
+        ? rawTemplate
+        : DEFAULT_SIM_SMS_NO_AMOUNT_TEMPLATE
+      : isLegacyLongSimSmsTemplate(rawTemplate)
       ? DEFAULT_SIM_SMS_DEBT_TEMPLATE
-      : template || DEFAULT_SIM_SMS_DEBT_TEMPLATE
-    : template || DEBT_REMINDER_WITH_AMOUNT_TEMPLATE;
+      : rawTemplate || DEFAULT_SIM_SMS_DEBT_TEMPLATE
+    : !effectiveIncludeAmount
+    ? rawTemplate && !hasAmountPlaceholder(rawTemplate)
+      ? rawTemplate
+      : DEBT_REMINDER_NO_AMOUNT_TEMPLATE
+    : rawTemplate || DEBT_REMINDER_WITH_AMOUNT_TEMPLATE;
 
   const filled = activeTemplate.replace(
     /\{\{(\w+)\}\}/g,
@@ -736,9 +793,10 @@ export function renderUnmixedAutoTextMessage(
   }
 
   // If the customer has multiple positive currencies and template didn't list individual currencies,
-  // append a crisp itemized breakdown without mixing them (for WhatsApp only).
-  const safeTemplate = String(template || '');
+  // append a crisp itemized breakdown without mixing them (for WhatsApp only, and only when includeAmount is true).
+  const safeTemplate = String(activeTemplate || '');
   if (
+    effectiveIncludeAmount &&
     positiveSummaries.length > 1 &&
     !safeTemplate.includes('{{yerBalance}}') &&
     !safeTemplate.includes('{{sarBalance}}') &&
@@ -761,17 +819,23 @@ export function buildSingleSegmentCustomerSms(
   party: Party,
   summaries: CurrencyBalanceSummary[],
   settings: WorkspaceSettings,
-  customTemplate?: string
+  customTemplate?: string,
+  includeAmount?: boolean
 ): string {
+  const effectiveInclude = resolveEffectiveIncludeAmount(
+    party,
+    settings.autoSchedule,
+    includeAmount
+  );
   return renderUnmixedAutoTextMessage(
-    customTemplate || DEFAULT_SIM_SMS_DEBT_TEMPLATE,
+    customTemplate || resolveDebtReminderTemplateForMode(effectiveInclude, true),
     {
       name: party.name,
       party,
       summaries,
     },
     settings,
-    { forSms: true }
+    { forSms: true, includeAmount: effectiveInclude }
   );
 }
 

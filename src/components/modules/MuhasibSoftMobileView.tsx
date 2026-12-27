@@ -9,6 +9,7 @@ import {
   BellRing,
   BookOpen,
   Building2,
+  CalendarClock,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -18,8 +19,11 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Download,
+  Eye,
   FileDown,
   FileSpreadsheet,
+  HardDrive,
   History,
   Home,
   Laptop,
@@ -29,6 +33,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   MoreVertical,
+  Package,
   Pencil,
   PhoneCall,
   Pin,
@@ -42,14 +47,21 @@ import {
   Search,
   Send,
   Settings2,
+  Share2,
+  ShieldCheck,
+  Smartphone,
   Sparkles,
+  Upload,
   UserPlus,
   Users,
   Wallet,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
 import type { ComputerSyncResult } from '../../hooks/useAmhData';
+import type { DailyBackupController } from '../../hooks/useDailyBackup';
+import { AMH_DRIVE_FOLDER_NAME } from '../../lib/googleDriveBackup';
 import {
   getActiveRelayOriginLabel,
   isDevRelayOrigin,
@@ -72,6 +84,7 @@ import {
   addDaysISO,
   ALL_CASHBOXES,
   ALL_CURRENCIES,
+  BackupRestoreMode,
   CASHBOX_LABELS,
   CashboxType,
   convertBaseToForeign,
@@ -83,8 +96,15 @@ import {
   formatMoney,
   getCashboxAccountCode,
   getEffectiveRatesForDate,
+  ImeiRecord,
+  InstallmentContract,
   Invoice,
+  INVOICE_TYPE_LABELS,
   Party,
+  PAYMENT_METHOD_LABELS,
+  Product,
+  RepairCard,
+  REPAIR_STATUS_LABELS,
   todayISO,
   Voucher,
   VoucherLine,
@@ -105,6 +125,11 @@ import { isValidAutoTextPhone } from '../../lib/autoTextEngine';
 import { cleanPhoneForSave, normalizeWhatsAppPhone } from '../../lib/whatsapp';
 import { dispatchSystemBarNotification } from '../../lib/systemNotifications';
 import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
+import {
+  CustomerCardReminderPanel,
+  MobileAutoSendSettingsCard,
+  MobileRemindersCenterCard,
+} from './CustomerRemindersWidget';
 import {
   canMutateVouchersOnMobile,
   canRunInvoicesVouchersAutoSendOnThisDevice,
@@ -150,6 +175,11 @@ interface MuhasibSoftMobileViewProps {
   accounts: Account[];
   invoices: Invoice[];
   vouchers: Voucher[];
+  repairs?: RepairCard[];
+  installments?: InstallmentContract[];
+  imeis?: ImeiRecord[];
+  products?: Product[];
+  dailyBackup?: DailyBackupController;
   settings: WorkspaceSettings;
   partyMultiCurrencyMap: Map<string, MultiCurrencyStatementResult>;
   syncState?: MobileSyncStatusInfo;
@@ -193,9 +223,27 @@ interface MuhasibSoftMobileViewProps {
   onUpdateSmsScheduleSimSlot?: (slot: 'default' | 'sim1' | 'sim2') => void;
   onDirectWhatsAppReminder: (party: Party, msg: string) => Promise<void> | void;
   onOpenWhatsAppChat: (party: Party) => void;
-  buildCustomerReminderMsg: (party: Party) => string;
+  buildCustomerReminderMsg: (party: Party, includeAmountOverride?: boolean) => string;
   buildCustomerSmsUrl: (party: Party, msg: string) => string;
   onMarkReminderDispatched: (party: Party) => Promise<void> | void;
+  autoSendEnabled?: boolean;
+  autoSendTime?: string;
+  autoSendIncludeAmount?: boolean;
+  autoSendRepeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+  autoSendWeekDays?: number[];
+  autoSendEveryDays?: number;
+  onUpdateAutoSendConfig?: (patch: {
+    enabled?: boolean;
+    sendTime?: string;
+    includeAmount?: boolean;
+    repeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+    repeatWeekDays?: number[];
+    repeatEveryDays?: number;
+  }) => void;
+  onBulkApplyAutoSendToAllCustomers?: () => Promise<void> | void;
+  onPushAutoSendSettingsToPc?: () => Promise<void> | void;
+  autoSendSyncBusy?: boolean;
+  autoSendSyncFeedback?: string | null;
   onCreateParty?: (
     input: Omit<Party, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
   ) => Promise<Party | null>;
@@ -663,6 +711,11 @@ export function MuhasibSoftMobileView({
   accounts,
   invoices,
   vouchers,
+  repairs = [],
+  installments = [],
+  imeis = [],
+  products = [],
+  dailyBackup,
   settings,
   partyMultiCurrencyMap,
   syncState,
@@ -697,6 +750,17 @@ export function MuhasibSoftMobileView({
   buildCustomerReminderMsg,
   buildCustomerSmsUrl,
   onMarkReminderDispatched,
+  autoSendEnabled = true,
+  autoSendTime = '19:00',
+  autoSendIncludeAmount = true,
+  autoSendRepeatMode = 'daily',
+  autoSendWeekDays = [6, 0, 1, 2, 3, 4],
+  autoSendEveryDays = 1,
+  onUpdateAutoSendConfig,
+  onBulkApplyAutoSendToAllCustomers,
+  onPushAutoSendSettingsToPc,
+  autoSendSyncBusy = false,
+  autoSendSyncFeedback = null,
   onCreateParty,
   onUpdateParty,
   onCreateAccount,
@@ -731,16 +795,40 @@ export function MuhasibSoftMobileView({
   const [selectedCashboxKey, setSelectedCashboxKey] = useState<CashboxType | null>(null);
   const [cashboxLedgerCurrency, setCashboxLedgerCurrency] = useState<'ALL' | CurrencyCode>('ALL');
 
+  // Deep-link from tapped mobile system reminder notification directly into customer & reminder drawer
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOpenReminder = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ partyId?: string }>).detail;
+      if (detail?.partyId) {
+        onChangeBottomTab('accounts');
+        setSelectedPartyId(detail.partyId);
+        setStatementAutoOpen(true);
+      }
+    };
+    window.addEventListener('amh-open-customer-reminder', onOpenReminder);
+    return () => window.removeEventListener('amh-open-customer-reminder', onOpenReminder);
+  }, [onChangeBottomTab]);
+
   // Long-press multi-select & sequential contact queue (WhatsApp / SMS / Call)
   const [multiSelectedIds, setMultiSelectedIds] = useState<Set<string>>(() => new Set());
   const seqQueue = useSequentialContactQueue();
   const multiSelectMode = multiSelectedIds.size > 0;
 
-  // Movements tab controls
+  // Movements tab controls (Full System Ledger in APK)
   const [moveSearch, setMoveSearch] = useState('');
   const debouncedMoveSearch = useDebouncedValue(moveSearch, 160);
-  const [moveTypeFilter, setMoveTypeFilter] = useState<'all' | 'receipt' | 'payment' | 'invoice'>('all');
-  const [moveVisibleLimit, setMoveVisibleLimit] = useState<number>(35);
+  const [moveTypeFilter, setMoveTypeFilter] = useState<
+    'all' | 'receipt' | 'payment' | 'invoice' | 'journal' | 'repair' | 'installment'
+  >('all');
+  const [moveCurrencyFilter, setMoveCurrencyFilter] = useState<'ALL' | CurrencyCode>('ALL');
+  const [moveFromDate, setMoveFromDate] = useState('');
+  const [moveToDate, setMoveToDate] = useState('');
+  const [moveVisibleLimit, setMoveVisibleLimit] = useState<number>(40);
+  const [inspectedMovementId, setInspectedMovementId] = useState<string | null>(null);
+  const mobileBackupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingMobileBackupFile, setPendingMobileBackupFile] = useState<File | null>(null);
+  const [mobileRestoreMode, setMobileRestoreMode] = useState<BackupRestoreMode>('replace_verbatim');
   const partiesLoadMoreRef = useRef<HTMLDivElement | null>(null);
   const movesLoadMoreRef = useRef<HTMLDivElement | null>(null);
 
@@ -1303,39 +1391,64 @@ export function MuhasibSoftMobileView({
     });
   }, [selectedParty, invoices, vouchers, settings, ledgerCurrency, parties]);
 
-  // Combined recent movements feed (Vouchers + Invoices)
+  // Combined ALL System Movements feed (Vouchers + Opening + Transfers + All Invoices/Returns + Repairs + Installments)
   const recentMovements = useMemo(() => {
     type MovementRow = {
       id: string;
-      kind: 'receipt' | 'payment' | 'invoice';
+      kind: 'receipt' | 'payment' | 'journal' | 'invoice' | 'repair' | 'installment';
+      badgeLabel: string;
       date: string;
       docNo: string;
       partyName: string;
       description: string;
+      searchExtra: string;
       amount: number;
       currency: CurrencyCode;
       cashboxLabel?: string;
       voucher?: Voucher;
+      invoice?: Invoice;
+      repair?: RepairCard;
+      installment?: InstallmentContract;
       sourcePlatform?: string;
       recordedBy?: string;
       createdAt?: unknown;
       updatedAt?: unknown;
     };
 
+    const baseCur = settings.baseCurrency || 'YER';
     const items: MovementRow[] = [];
+
     for (const v of vouchers) {
-      if (!v || (v as { isDeleted?: boolean }).isDeleted === true || v.status === 'reversed' || v.voucherType === 'opening') {
+      if (!v || !isRecordActive(v) || v.status === 'reversed') {
         continue;
       }
+      const kind: MovementRow['kind'] =
+        v.voucherType === 'receipt'
+          ? 'receipt'
+          : v.voucherType === 'payment'
+          ? 'payment'
+          : 'journal';
+      const badgeLabel =
+        v.voucherType === 'receipt'
+          ? 'سند قبض'
+          : v.voucherType === 'payment'
+          ? 'سند صرف'
+          : v.voucherType === 'opening'
+          ? 'رصيد افتتاحي'
+          : 'تحويل / قيد';
       items.push({
         id: `v_${v.id}`,
-        kind: v.voucherType === 'receipt' ? 'receipt' : 'payment',
+        kind,
+        badgeLabel,
         date: v.date || '',
         docNo: v.voucherNo || '',
-        partyName: v.partyName || 'سند مباشر',
-        description: v.description || '',
+        partyName: v.partyName || (v.voucherType === 'opening' ? 'رصيد افتتاحي' : 'سند مباشر'),
+        description: v.description || badgeLabel,
+        searchExtra: (v.lines || [])
+          .map((l) => `${l.accountName || ''} ${l.partyName || ''} ${l.note || ''}`)
+          .join(' '),
         amount: Number(v.nativeAmount ?? v.totalAmount ?? 0),
-        currency: v.currency || settings.baseCurrency || 'YER',
+        currency: v.currency || baseCur,
         cashboxLabel: CASHBOX_LABELS[v.cashbox] || 'الصندوق',
         voucher: v,
         sourcePlatform: v.sourcePlatform,
@@ -1344,26 +1457,29 @@ export function MuhasibSoftMobileView({
         updatedAt: v.updatedAt,
       });
     }
+
     for (const inv of invoices) {
-      if (!inv || (inv as { isDeleted?: boolean }).isDeleted === true || inv.status === 'cancelled') {
+      if (!inv || !isRecordActive(inv) || inv.status === 'cancelled') {
         continue;
       }
+      const badgeLabel = INVOICE_TYPE_LABELS[inv.invoiceType] || 'فاتورة';
+      const itemSummary = (inv.items || [])
+        .map((it) => `${it.name || ''} ${it.imei || ''}`.trim())
+        .filter(Boolean)
+        .join(' · ');
       items.push({
         id: `i_${inv.id}`,
         kind: 'invoice',
+        badgeLabel,
         date: inv.date || '',
         docNo: inv.invoiceNo || '',
         partyName: inv.partyName || 'عميل نقدي',
-        description:
-          inv.invoiceType === 'sale'
-            ? 'فاتورة مبيعات'
-            : inv.invoiceType === 'purchase'
-            ? 'فاتورة مشتريات'
-            : inv.invoiceType === 'sale_return'
-            ? 'مرتجع مبيعات'
-            : 'مرتجع مشتريات',
+        description: `${badgeLabel}${itemSummary ? ` — ${itemSummary}` : ''}`,
+        searchExtra: `${inv.notes || ''} ${itemSummary} ${PAYMENT_METHOD_LABELS[inv.paymentMethod] || ''}`,
         amount: Number(inv.total || 0),
-        currency: inv.currency || settings.baseCurrency || 'YER',
+        currency: inv.currency || baseCur,
+        cashboxLabel: inv.cashbox ? CASHBOX_LABELS[inv.cashbox] : undefined,
+        invoice: inv,
         sourcePlatform: inv.sourcePlatform,
         recordedBy: inv.recordedBy,
         createdAt: inv.createdAt,
@@ -1371,15 +1487,71 @@ export function MuhasibSoftMobileView({
       });
     }
 
+    for (const rep of repairs) {
+      if (!rep || !isRecordActive(rep)) continue;
+      const repDate =
+        typeof rep.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rep.createdAt)
+          ? rep.createdAt.slice(0, 10)
+          : rep.expectedDeliveryDate || todayISO();
+      const statusLbl = REPAIR_STATUS_LABELS[rep.status] || rep.status;
+      items.push({
+        id: `r_${rep.id}`,
+        kind: 'repair',
+        badgeLabel: `صيانة · ${statusLbl}`,
+        date: repDate,
+        docNo: rep.ticketNo || '',
+        partyName: rep.customerName || 'عميل صيانة',
+        description: `${rep.deviceBrand ? `${rep.deviceBrand} ` : ''}${rep.deviceModel} — ${rep.reportedFault || ''}`.trim(),
+        searchExtra: `${rep.imei || ''} ${rep.technicianName || ''} ${rep.technicalDiagnosis || ''}`,
+        amount: Number(rep.totalCost || rep.estimatedCost || 0),
+        currency: rep.currency || baseCur,
+        repair: rep,
+        recordedBy: rep.recordedBy,
+        createdAt: rep.createdAt,
+        updatedAt: rep.updatedAt,
+      });
+    }
+
+    for (const ins of installments) {
+      if (!ins || !isRecordActive(ins)) continue;
+      const insDate =
+        typeof ins.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}/.test(ins.createdAt)
+          ? ins.createdAt.slice(0, 10)
+          : ins.nextDueDate || todayISO();
+      const statusLbl =
+        ins.status === 'completed' ? 'مكتمل' : ins.status === 'overdue' ? 'متأخر' : 'نشط';
+      items.push({
+        id: `q_${ins.id}`,
+        kind: 'installment',
+        badgeLabel: `قسط · ${statusLbl}`,
+        date: insDate,
+        docNo: ins.contractNo || '',
+        partyName: ins.customerName || 'عميل تقسيط',
+        description: `${ins.deviceName || 'عقد تقسيط'} — المتبقي: ${formatMoney(Number(ins.remainingTotal || 0), baseCur)}`,
+        searchExtra: `${ins.imei || ''} ${ins.invoiceNo || ''} ${ins.guarantorName || ''}`,
+        amount: Number(ins.totalPrice || 0),
+        currency: baseCur,
+        installment: ins,
+        recordedBy: ins.recordedBy,
+        createdAt: ins.createdAt,
+        updatedAt: ins.updatedAt,
+      });
+    }
+
     const q = debouncedMoveSearch.trim().toLowerCase();
     return items
       .filter((m) => {
         if (moveTypeFilter !== 'all' && m.kind !== moveTypeFilter) return false;
+        if (moveCurrencyFilter !== 'ALL' && m.currency !== moveCurrencyFilter) return false;
+        if (moveFromDate && m.date && m.date < moveFromDate) return false;
+        if (moveToDate && m.date && m.date > moveToDate) return false;
         if (!q) return true;
         return (
           m.partyName.toLowerCase().includes(q) ||
           m.docNo.toLowerCase().includes(q) ||
-          m.description.toLowerCase().includes(q)
+          m.description.toLowerCase().includes(q) ||
+          m.badgeLabel.toLowerCase().includes(q) ||
+          m.searchExtra.toLowerCase().includes(q)
         );
       })
       .sort((a, b) =>
@@ -1388,8 +1560,24 @@ export function MuhasibSoftMobileView({
           { date: b.date, createdAt: b.createdAt, updatedAt: b.updatedAt, docNo: b.docNo }
         )
       )
-      .slice(0, 300);
-  }, [vouchers, invoices, settings.baseCurrency, debouncedMoveSearch, moveTypeFilter]);
+      .slice(0, 1000);
+  }, [
+    vouchers,
+    invoices,
+    repairs,
+    installments,
+    settings.baseCurrency,
+    debouncedMoveSearch,
+    moveTypeFilter,
+    moveCurrencyFilter,
+    moveFromDate,
+    moveToDate,
+  ]);
+
+  const inspectedMovement = useMemo(
+    () => (inspectedMovementId ? recentMovements.find((m) => m.id === inspectedMovementId) || null : null),
+    [inspectedMovementId, recentMovements]
+  );
 
   // Suggest next expense code under 52xx
   const suggestNextExpenseCode = () => {
@@ -2485,7 +2673,7 @@ export function MuhasibSoftMobileView({
                           setCurrencyTab(cur);
                           setVisibleLimit(30);
                         }}
-                        className="min-w-0 rounded-xl border border-slate-200/80 bg-slate-50/75 hover:bg-slate-100/80 px-2 py-1.5 sm:px-2.5 sm:py-2 text-right transition-colors flex flex-col gap-1 touch-manipulation"
+                        className="min-w-0 min-h-[68px] rounded-xl border border-[#D9B23B]/25 amh-card-sub hover:border-[#D9B23B]/55 px-2 py-2 sm:px-2.5 text-right transition-colors flex flex-col gap-1 touch-manipulation"
                       >
                         <div className="flex items-center justify-between gap-1 w-full">
                           <span className="text-[10.5px] sm:text-[11px] font-extrabold text-slate-800 whitespace-nowrap truncate">
@@ -2610,15 +2798,17 @@ export function MuhasibSoftMobileView({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => openCreateAccountEditor()}
-              className="min-h-[42px] px-3 btn-gold rounded-xl font-extrabold text-[11.5px] inline-flex items-center gap-1 shrink-0 transition-colors whitespace-nowrap touch-manipulation"
-              title="إضافة حساب جديد (عملاء / موردين / مصاريف)"
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>+ حساب</span>
-            </button>
+            {!readOnlyPhone && (
+              <button
+                type="button"
+                onClick={() => openCreateAccountEditor()}
+                className="min-h-[42px] px-3 btn-gold rounded-xl font-extrabold text-[11.5px] inline-flex items-center gap-1 shrink-0 transition-colors whitespace-nowrap touch-manipulation"
+                title="إضافة حساب جديد (عملاء / موردين / مصاريف)"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>+ حساب</span>
+              </button>
+            )}
           </div>
 
           {/* 3B. Compact Collapsible Sort Mode Bar (frees vertical space for more accounts above the fold) */}
@@ -2996,7 +3186,22 @@ export function MuhasibSoftMobileView({
           className={bottomTab === 'movements' ? 'space-y-2 amh-tab-reveal' : 'hidden'}
           aria-hidden={bottomTab !== 'movements'}
         >
-          <div className="sticky top-[56px] lg:top-[52px] z-20 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-2 shadow-sm space-y-2">
+          <div className="sticky top-[56px] lg:top-[52px] z-20 bg-[#12161F]/95 backdrop-blur-md border border-[#D9B23B]/25 rounded-2xl p-2 shadow-sm space-y-2">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-extrabold text-[#F4D87B]">
+                <History className="w-4 h-4 shrink-0" />
+                <span>سجل كل حركات النظام</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[10px] font-mono-num text-slate-400">
+                <span>{recentMovements.length} حركة</span>
+                {(imeis.length > 0 || products.length > 0) && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#1E2434] border border-[#D9B23B]/20 text-slate-300">
+                    {products.length} صنف · {imeis.filter((i) => i.status === 'in_stock').length} IMEI
+                  </span>
+                )}
+              </div>
+            </div>
+
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -3005,20 +3210,20 @@ export function MuhasibSoftMobileView({
                   value={moveSearch}
                   onChange={(e) => {
                     setMoveSearch(e.target.value);
-                    setMoveVisibleLimit(30);
+                    setMoveVisibleLimit(40);
                   }}
-                  placeholder="ابحث في السندات والفواتير والمصاريف..."
-                  className="w-full min-h-[40px] pr-9 pl-9 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#D9B23B]/60 focus:border-[#D9B23B]"
+                  placeholder="ابحث بالاسم، الرقم، الصنف، IMEI، أو نوع الحركة..."
+                  className="w-full min-h-[44px] pr-9 pl-9 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#D9B23B]/60 focus:border-[#D9B23B]"
                 />
                 {moveSearch.trim() && (
                   <button
                     type="button"
                     onClick={() => {
                       setMoveSearch('');
-                      setMoveVisibleLimit(30);
+                      setMoveVisibleLimit(40);
                     }}
                     aria-label="مسح البحث"
-                    className="absolute left-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 touch-manipulation"
+                    className="absolute left-1 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-white touch-manipulation"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -3029,20 +3234,24 @@ export function MuhasibSoftMobileView({
                   type="button"
                   data-amh-write="true"
                   onClick={() => openQuickEntry('credit_receipt')}
-                  className="min-h-[40px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 shrink-0 whitespace-nowrap touch-manipulation"
+                  className="min-h-[44px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 shrink-0 whitespace-nowrap touch-manipulation"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>سند</span>
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-4 gap-1 items-stretch">
+
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar">
               {(
                 [
                   { id: 'all', label: 'الكل' },
-                  { id: 'receipt', label: 'قبض (له)' },
-                  { id: 'payment', label: 'صرف (عليه)' },
-                  { id: 'invoice', label: 'الفواتير' },
+                  { id: 'invoice', label: 'الفواتير والمرتجع' },
+                  { id: 'receipt', label: 'سندات القبض' },
+                  { id: 'payment', label: 'سندات الصرف' },
+                  { id: 'journal', label: 'التحويل/افتتاحي' },
+                  { id: 'repair', label: 'الصيانة' },
+                  { id: 'installment', label: 'الأقساط' },
                 ] as const
               ).map((t) => (
                 <button
@@ -3050,65 +3259,131 @@ export function MuhasibSoftMobileView({
                   type="button"
                   onClick={() => {
                     setMoveTypeFilter(t.id);
-                    setMoveVisibleLimit(30);
+                    setMoveVisibleLimit(40);
                   }}
-                  className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold flex items-center justify-center whitespace-nowrap truncate touch-manipulation transition-colors ${
+                  className={`min-h-[36px] px-2.5 rounded-lg text-[10.5px] font-bold inline-flex items-center justify-center whitespace-nowrap shrink-0 touch-manipulation transition-colors ${
                     moveTypeFilter === t.id
-                      ? 'bg-slate-900 text-[#F4D87B] border border-[#D9B23B]/50 shadow-2xs'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-transparent'
+                      ? 'bg-[#D9B23B] text-[#0B0D11] shadow-2xs'
+                      : 'bg-[#1A2030] text-slate-300 hover:bg-[#232A3C] border border-[#D9B23B]/15'
                   }`}
                 >
                   {t.label}
                 </button>
               ))}
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 items-center">
+              <div className="grid grid-cols-4 gap-1 bg-[#0B0D11] border border-[#D9B23B]/20 rounded-xl p-0.5">
+                {(['ALL', 'YER', 'SAR', 'USD'] as const).map((cur) => (
+                  <button
+                    key={cur}
+                    type="button"
+                    onClick={() => {
+                      setMoveCurrencyFilter(cur);
+                      setMoveVisibleLimit(40);
+                    }}
+                    className={`min-h-[34px] px-2 rounded-lg text-[10.5px] font-bold transition-colors ${
+                      moveCurrencyFilter === cur
+                        ? 'bg-[#D9B23B] text-[#0B0D11]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {cur === 'ALL' ? 'كل العملات' : CURRENCY_SHORT[cur]}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <input
+                  type="date"
+                  value={moveFromDate}
+                  onChange={(e) => {
+                    setMoveFromDate(e.target.value);
+                    setMoveVisibleLimit(40);
+                  }}
+                  title="من تاريخ"
+                  className="min-h-[34px] px-2 py-1 text-[10.5px] font-mono-num rounded-lg bg-[#0B0D11] border border-[#D9B23B]/20 text-slate-200"
+                />
+                <input
+                  type="date"
+                  value={moveToDate}
+                  onChange={(e) => {
+                    setMoveToDate(e.target.value);
+                    setMoveVisibleLimit(40);
+                  }}
+                  title="إلى تاريخ"
+                  className="min-h-[34px] px-2 py-1 text-[10.5px] font-mono-num rounded-lg bg-[#0B0D11] border border-[#D9B23B]/20 text-slate-200"
+                />
+              </div>
+            </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs divide-y divide-slate-100 amh-mobile-gpu-list">
+          <div className="bg-[#12161F] border border-[#D9B23B]/20 rounded-xl overflow-hidden shadow-xs divide-y divide-[#D9B23B]/10 amh-mobile-gpu-list">
             {recentMovements.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-500">
-                لا توجد حركات مسجلة مطابقة للبحث.
+              <div className="py-12 text-center text-xs text-slate-400">
+                لا توجد حركات مسجلة مطابقة للبحث أو الفلتر.
               </div>
             ) : (
               <>
                 {recentMovements.slice(0, moveVisibleLimit).map((m) => (
                   <div
                     key={m.id}
-                    className="px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-50"
+                    onClick={() => setInspectedMovementId(m.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setInspectedMovementId(m.id);
+                      }
+                    }}
+                    className="min-h-[60px] px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-[#1A2030] cursor-pointer transition-colors touch-manipulation"
                   >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
                       <div
-                        className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
                           m.kind === 'receipt'
-                            ? 'bg-emerald-50 text-emerald-700'
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
                             : m.kind === 'payment'
-                            ? 'bg-red-50 text-red-700'
-                            : 'bg-sky-50 text-sky-700'
+                            ? 'bg-red-500/15 text-red-400 border border-red-500/30'
+                            : m.kind === 'repair'
+                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                            : m.kind === 'installment'
+                            ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                            : m.kind === 'journal'
+                            ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30'
+                            : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                         }`}
                       >
                         {m.kind === 'receipt' ? (
                           <ArrowDownLeft className="w-4 h-4" />
                         ) : m.kind === 'payment' ? (
                           <ArrowUpRight className="w-4 h-4" />
+                        ) : m.kind === 'repair' ? (
+                          <Wrench className="w-4 h-4" />
+                        ) : m.kind === 'installment' ? (
+                          <CalendarClock className="w-4 h-4" />
                         ) : (
                           <BookOpen className="w-4 h-4" />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-bold text-[12.5px] text-slate-900 truncate">
+                          <span className="font-bold text-[12.5px] text-white truncate">
                             {m.partyName}
                           </span>
-                          <span className="text-[10px] font-mono-num text-slate-400 shrink-0">
+                          <span className="text-[10px] font-mono-num text-[#F4D87B] shrink-0">
                             {m.docNo}
                           </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#1E2434] text-slate-200 border border-[#D9B23B]/20 text-[9.5px] font-bold shrink-0">
+                            {m.badgeLabel}
+                          </span>
                           {getPhoneOperationLabel(m) && (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[9.5px] font-bold shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 text-[9.5px] font-bold shrink-0">
                               {getPhoneOperationLabel(m)}
                             </span>
                           )}
                         </div>
-                        <div className="text-[10.5px] text-slate-500 truncate mt-0.5">
+                        <div className="text-[10.5px] text-slate-300 truncate mt-0.5">
                           {m.description}
                           {m.cashboxLabel ? ` · ${m.cashboxLabel}` : ''}
                         </div>
@@ -3125,26 +3400,43 @@ export function MuhasibSoftMobileView({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <div className="text-left">
                         <div
-                          className={`font-mono-num tabular-nums text-[11px] font-extrabold ${
+                          className={`font-mono-num tabular-nums text-[12px] font-extrabold ${
                             m.kind === 'receipt'
-                              ? 'text-emerald-600'
+                              ? 'text-emerald-400'
                               : m.kind === 'payment'
-                              ? 'text-red-600'
-                              : 'text-slate-900'
+                              ? 'text-red-400'
+                              : 'text-[#F4D87B]'
                           }`}
                           dir="ltr"
                         >
                           {formatMoney(m.amount, m.currency)}
                         </div>
-                        <div className="text-[9.5px] text-slate-500 text-left">
-                          {m.kind === 'receipt' ? 'قبض' : m.kind === 'payment' ? 'صرف' : 'فاتورة'}
+                        <div className="text-[9.5px] text-slate-400 text-left inline-flex items-center gap-1">
+                          <Eye className="w-3 h-3" />
+                          <span>تفاصيل</span>
                         </div>
                       </div>
+                      {m.voucher && canEditVouchers && onUpdateVoucher && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openEditQuickVoucher(m.voucher!);
+                          }}
+                          className="w-9 h-9 rounded-lg bg-[#1E2434] text-[#F4D87B] border border-[#D9B23B]/25 hover:bg-[#D9B23B] hover:text-[#0B0D11] flex items-center justify-center transition-colors touch-manipulation"
+                          title="تعديل السند"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {m.voucher && (
                         <button
                           type="button"
-                          onClick={() => onWhatsAppVoucher(m.voucher!, false)}
-                          className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white flex items-center justify-center transition-colors"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onWhatsAppVoucher(m.voucher!, false);
+                          }}
+                          className="w-9 h-9 rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-600 hover:text-white flex items-center justify-center transition-colors touch-manipulation"
                           title="إرسال السند عبر واتساب"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
@@ -3157,19 +3449,19 @@ export function MuhasibSoftMobileView({
                 {recentMovements.length > moveVisibleLimit && (
                   <div
                     ref={movesLoadMoreRef}
-                    className="p-2 bg-slate-50 text-center flex items-center justify-center gap-2"
+                    className="p-2.5 bg-[#0B0D11] text-center flex items-center justify-center gap-2"
                   >
                     <button
                       type="button"
-                      onClick={() => setMoveVisibleLimit((prev) => prev + 40)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-[#F4D87B] text-[11px] font-bold whitespace-nowrap"
+                      onClick={() => setMoveVisibleLimit((prev) => prev + 60)}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#D9B23B] text-[#0B0D11] text-[11px] font-bold whitespace-nowrap"
                     >
                       عرض المزيد ({recentMovements.length - moveVisibleLimit} متبقي)
                     </button>
                     <button
                       type="button"
                       onClick={() => setMoveVisibleLimit(recentMovements.length)}
-                      className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-[11px] font-bold whitespace-nowrap"
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#171C28] border border-[#D9B23B]/30 text-slate-200 text-[11px] font-bold whitespace-nowrap"
                     >
                       عرض الكل ({recentMovements.length})
                     </button>
@@ -3182,13 +3474,44 @@ export function MuhasibSoftMobileView({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 4: MORE, CLOUD SYNC & REPORTS (100% PERSISTENT)               */}
+      {/* TAB 4: MORE, CLOUD SYNC, BACKUP RESTORE & REPORTS (PERSISTENT)     */}
       {/* ================================================================= */}
       {visitedSubTabs.has('more') && (
         <div
           className={bottomTab === 'more' ? 'space-y-3 amh-tab-reveal' : 'hidden'}
           aria-hidden={bottomTab !== 'more'}
         >
+          {/* Unified Mobile Reminders Center (Call & WhatsApp alerts across all customers) */}
+          <MobileRemindersCenterCard
+            parties={parties}
+            onOpenParty={(p) => {
+              onChangeBottomTab('accounts');
+              setSelectedPartyId(p.id);
+              setStatementAutoOpen(true);
+            }}
+            onDirectWhatsAppReminder={(p, inc) =>
+              void onDirectWhatsAppReminder(p, buildCustomerReminderMsg(p, inc))
+            }
+            onUpdateParty={onUpdateParty}
+          />
+
+          {/* Mobile Auto-Send Settings Card (Editable + Sync to PC via Relay) */}
+          {onUpdateAutoSendConfig && onBulkApplyAutoSendToAllCustomers && onPushAutoSendSettingsToPc && (
+            <MobileAutoSendSettingsCard
+              enabled={autoSendEnabled}
+              sendTime={autoSendTime}
+              includeAmount={autoSendIncludeAmount}
+              repeatMode={autoSendRepeatMode}
+              repeatWeekDays={autoSendWeekDays}
+              repeatEveryDays={autoSendEveryDays}
+              onUpdateConfig={onUpdateAutoSendConfig}
+              onBulkApplyAll={onBulkApplyAutoSendToAllCustomers}
+              onPushToPc={onPushAutoSendSettingsToPc}
+              syncBusy={autoSendSyncBusy}
+              syncFeedback={autoSendSyncFeedback}
+            />
+          )}
+
           {/* Cloud-Only Authoritative Sync Status Card */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
             <div className="flex items-center gap-2.5">
@@ -3218,18 +3541,18 @@ export function MuhasibSoftMobileView({
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                 <div className="text-[10px] text-slate-500">آخر تحديث سحابي</div>
-                <div className="font-mono-num font-bold text-slate-800 mt-0.5" dir="ltr">
+                <div className="font-mono-num tabular-nums font-bold text-slate-800 mt-0.5" dir="ltr">
                   {syncState?.lastSyncedAt || '—'}
                 </div>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                 <div className="text-[10px] text-slate-500">حالة التطابق</div>
                 <div
-                  className={`font-mono-num font-bold mt-0.5 ${
+                  className={`font-mono-num tabular-nums font-bold mt-0.5 ${
                     pendingCount > 0 ? 'text-amber-700' : 'text-emerald-700'
                   }`}
                 >
-                  {pendingCount === 0 ? 'متطابق 100% ✓' : `بانتظار رفع ${pendingCount}`}
+                  {pendingCount === 0 ? 'متطابق 0.00 ✓' : `بانتظار رفع ${pendingCount}`}
                 </div>
               </div>
               <div className="col-span-2 sm:col-span-1 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
@@ -3301,6 +3624,199 @@ export function MuhasibSoftMobileView({
               </span>
             </button>
           </div>
+
+          {/* Mobile Backup Restore: Offline Bluetooth / WhatsApp File + Google Drive (محاسب AMH) */}
+          {dailyBackup && (
+            <div className="bg-[#12161F] border border-[#D9B23B]/35 rounded-2xl p-4 shadow-xs space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-[#D9B23B]/15 border border-[#D9B23B]/40 text-[#F4D87B] flex items-center justify-center shrink-0">
+                    <HardDrive className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="font-display text-sm font-extrabold text-[#F4D87B]">
+                      استعادة النسخ الاحتياطية (بلوتوث / جوجل درايف)
+                    </div>
+                    <div className="text-[11px] text-slate-300">
+                      استعادة كاملة بحذافيرها من أي ملف (.json.gz / .json) على الهاتف أو من مجلد «{AMH_DRIVE_FOLDER_NAME}»
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {dailyBackup.statusMessage && (
+                <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-bold flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{dailyBackup.statusMessage}</span>
+                </div>
+              )}
+              {(dailyBackup.errorMessage || dailyBackup.driveError) && (
+                <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/35 text-red-300 text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{dailyBackup.errorMessage || dailyBackup.driveError}</span>
+                </div>
+              )}
+
+              <input
+                ref={mobileBackupFileInputRef}
+                type="file"
+                accept=".json,.amh-backup.json,.gz,.json.gz,application/json,application/gzip,application/x-gzip,*/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setPendingMobileBackupFile(f);
+                    setMobileRestoreMode('replace_verbatim');
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              <button
+                type="button"
+                disabled={dailyBackup.restoring}
+                onClick={() => mobileBackupFileInputRef.current?.click()}
+                className="w-full min-h-[48px] px-4 py-3 btn-gold rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm disabled:opacity-60 touch-manipulation"
+              >
+                <Upload className="w-4 h-4 shrink-0" />
+                <span>
+                  {dailyBackup.restoring
+                    ? 'جارٍ فك الضغط والاستعادة وحساب الأرصدة...'
+                    : 'استعادة نسخة من ملف بالهاتف (بلوتوث / واتساب / ملفات)'}
+                </span>
+              </button>
+
+              {pendingMobileBackupFile && (
+                <div className="p-3 rounded-xl bg-[#1A2030] border border-[#D9B23B]/50 space-y-2.5">
+                  <div className="text-xs font-extrabold text-[#F4D87B]">
+                    تأكيد استعادة الملف: {pendingMobileBackupFile.name}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setMobileRestoreMode('replace_verbatim')}
+                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-[11px] font-bold border ${
+                        mobileRestoreMode === 'replace_verbatim'
+                          ? 'bg-[#D9B23B] text-[#0B0D11] border-[#F4D87B]'
+                          : 'bg-[#12161F] text-slate-300 border-[#D9B23B]/20'
+                      }`}
+                    >
+                      استعادة بحذافيرها 100%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileRestoreMode('smart_merge')}
+                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-[11px] font-bold border ${
+                        mobileRestoreMode === 'smart_merge'
+                          ? 'bg-[#D9B23B] text-[#0B0D11] border-[#F4D87B]'
+                          : 'bg-[#12161F] text-slate-300 border-[#D9B23B]/20'
+                      }`}
+                    >
+                      دمج ذكي بدون تكرار
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={dailyBackup.restoring}
+                      onClick={() => {
+                        const chosen = pendingMobileBackupFile;
+                        setPendingMobileBackupFile(null);
+                        if (chosen) {
+                          void dailyBackup.restoreFromFile(chosen, mobileRestoreMode);
+                        }
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
+                    >
+                      تنفيذ الاستعادة الآن
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingMobileBackupFile(null)}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#12161F] border border-slate-700 text-slate-200 text-xs font-bold"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Google Drive (محاسب AMH) Link & Restore List on Mobile APK */}
+              <div className="pt-2 border-t border-[#D9B23B]/20 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                    <Cloud className="w-4 h-4 text-[#F4D87B]" />
+                    <span>Google Drive ({AMH_DRIVE_FOLDER_NAME})</span>
+                  </div>
+                  {!dailyBackup.driveConnected ? (
+                    <button
+                      type="button"
+                      disabled={dailyBackup.driveBusy || dailyBackup.restoring}
+                      onClick={() => void dailyBackup.connectGoogleDrive()}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#1E2434] border border-[#D9B23B]/40 text-[#F4D87B] text-[11px] font-extrabold"
+                    >
+                      {dailyBackup.driveBusy ? 'جارٍ الربط...' : 'ربط Google Drive'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={dailyBackup.driveBusy}
+                      onClick={() => void dailyBackup.refreshDriveBackups()}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#1E2434] border border-[#D9B23B]/30 text-slate-200 text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${dailyBackup.driveBusy ? 'animate-spin' : ''}`} />
+                      <span>تحديث القائمة ({dailyBackup.driveBackups.length})</span>
+                    </button>
+                  )}
+                </div>
+
+                {dailyBackup.driveConnected && dailyBackup.driveBackups.length > 0 && (
+                  <div className="max-h-48 overflow-y-auto divide-y divide-[#D9B23B]/10 rounded-xl border border-[#D9B23B]/20 bg-[#0B0D11]">
+                    {dailyBackup.driveBackups.slice(0, 8).map((df) => (
+                      <div key={df.id} className="p-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono-num text-[11px] font-bold text-slate-100 truncate" dir="ltr">
+                            {df.name}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono-num" dir="ltr">
+                            {df.modifiedTime ? df.modifiedTime.slice(0, 16).replace('T', ' ') : ''} ·{' '}
+                            {Math.max(1, Math.round((df.sizeBytes || 0) / 1024))} KB
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={dailyBackup.driveBusy || dailyBackup.restoring}
+                          onClick={() => void dailyBackup.restoreFromGoogleDrive(df, 'replace_verbatim')}
+                          className="min-h-[38px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shrink-0"
+                        >
+                          استعادة بحذافيرها
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void dailyBackup.exportCurrentToGzipFile()}
+                    className="min-h-[42px] px-3 rounded-xl bg-[#1A2030] border border-[#D9B23B]/25 text-slate-200 text-[11px] font-bold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#F4D87B]" />
+                    <span>تصدير .json.gz</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void dailyBackup.shareCurrentToFile()}
+                    className="min-h-[42px] px-3 rounded-xl bg-[#1A2030] border border-[#D9B23B]/25 text-slate-200 text-[11px] font-bold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-[#F4D87B]" />
+                    <span>مشاركة / بلوتوث</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {!readOnlyPhone && (
@@ -3873,12 +4389,10 @@ export function MuhasibSoftMobileView({
                             <button
                               key={opt.id}
                               type="button"
-                              disabled={readOnlyPhone}
                               onClick={() => {
-                                if (readOnlyPhone) return;
                                 void onQuickFrequencyChange(selectedParty, opt.id);
                               }}
-                              className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation disabled:opacity-60 disabled:cursor-not-allowed ${
+                              className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation ${
                                 active
                                   ? opt.id === 'none'
                                     ? 'bg-slate-800 text-white border-slate-700'
@@ -3953,16 +4467,14 @@ export function MuhasibSoftMobileView({
                               <button
                                 key={opt.id}
                                 type="button"
-                                disabled={readOnlyPhone}
                                 onClick={() => {
-                                  if (readOnlyPhone) return;
                                   void onQuickSmsFrequencyChange(
                                     selectedParty,
                                     opt.id,
                                     smsAutoScheduleSimSlot
                                   );
                                 }}
-                                className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation disabled:opacity-60 disabled:cursor-not-allowed ${
+                                className={`min-h-[34px] px-1 rounded-lg text-[10.5px] font-bold border transition-colors whitespace-nowrap touch-manipulation ${
                                   active
                                     ? opt.id === 'none'
                                       ? 'bg-slate-800 text-white border-slate-700'
@@ -3977,6 +4489,17 @@ export function MuhasibSoftMobileView({
                         </div>
                       </div>
                     )}
+
+                    {/* Per-Customer Call & WhatsApp Reminders + With/Without Amount Toggle */}
+                    <CustomerCardReminderPanel
+                      party={selectedParty}
+                      globalIncludeAmount={autoSendIncludeAmount}
+                      onUpdateParty={onUpdateParty}
+                      onDirectWhatsAppReminder={(p, inc) =>
+                        void onDirectWhatsAppReminder(p, buildCustomerReminderMsg(p, inc))
+                      }
+                      disabled={false}
+                    />
                   </div>
                 )}
               </div>
@@ -5500,6 +6023,239 @@ export function MuhasibSoftMobileView({
           </div>
         </>
       )}
+
+      {/* ================================================================= */}
+      {/* FULL MOVEMENT DETAIL MODAL IN APK (INVOICES / REPAIRS / INSTALLMENTS / VOUCHERS) */}
+      {/* ================================================================= */}
+      {inspectedMovement &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[72] bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
+            dir="rtl"
+            onClick={() => setInspectedMovementId(null)}
+          >
+            <div
+              className="w-full max-w-lg max-h-[90dvh] flex flex-col bg-[#12161F] border border-[#D9B23B]/45 rounded-2xl shadow-2xl overflow-hidden text-slate-100 my-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 bg-[#171C28] border-b border-[#D9B23B]/30 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-display font-extrabold text-sm text-[#F4D87B] truncate">
+                    {inspectedMovement.badgeLabel} · #{inspectedMovement.docNo || '—'}
+                  </div>
+                  <div className="text-[11px] text-slate-300 truncate">
+                    {inspectedMovement.partyName} · {inspectedMovement.date}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectedMovementId(null)}
+                  className="w-9 h-9 rounded-xl bg-[#0B0D11] border border-[#D9B23B]/25 text-slate-200 flex items-center justify-center shrink-0"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 overflow-y-auto space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-2.5 rounded-xl bg-[#171C28] border border-[#D9B23B]/20">
+                    <div className="text-[10px] text-slate-400">الإجمالي</div>
+                    <div className="font-mono-num tabular-nums font-extrabold text-sm text-[#F4D87B] mt-0.5" dir="ltr">
+                      {formatMoney(inspectedMovement.amount, inspectedMovement.currency)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#171C28] border border-[#D9B23B]/20">
+                    <div className="text-[10px] text-slate-400">القناة / الصندوق</div>
+                    <div className="font-bold text-slate-100 mt-0.5 truncate">
+                      {inspectedMovement.cashboxLabel ||
+                        (inspectedMovement.invoice
+                          ? PAYMENT_METHOD_LABELS[inspectedMovement.invoice.paymentMethod]
+                          : 'النظام الموحد')}
+                    </div>
+                  </div>
+                </div>
+
+                {inspectedMovement.invoice && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <div className="p-2 rounded-lg bg-[#0B0D11] border border-slate-800 flex justify-between">
+                        <span className="text-slate-400">المدفوع:</span>
+                        <span className="font-mono-num font-bold text-emerald-400" dir="ltr">
+                          {formatMoney(
+                            Number(inspectedMovement.invoice.paidAmount || 0),
+                            inspectedMovement.currency
+                          )}
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-lg bg-[#0B0D11] border border-slate-800 flex justify-between">
+                        <span className="text-slate-400">المتبقي (آجل):</span>
+                        <span className="font-mono-num font-bold text-red-400" dir="ltr">
+                          {formatMoney(
+                            Number(inspectedMovement.invoice.remainingAmount || 0),
+                            inspectedMovement.currency
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px] font-bold text-[#F4D87B] pt-1">
+                      الأصناف والـ IMEI ({inspectedMovement.invoice.items?.length || 0})
+                    </div>
+                    <div className="divide-y divide-[#D9B23B]/10 rounded-xl border border-[#D9B23B]/20 bg-[#0B0D11]">
+                      {(inspectedMovement.invoice.items || []).map((it, idx) => (
+                        <div key={`${it.productId}_${idx}`} className="p-2.5 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-100 truncate">{it.name}</div>
+                            <div className="text-[10.5px] text-slate-400 font-mono-num">
+                              الكمية: {it.qty} × {formatMoney(it.unitPrice, inspectedMovement.currency)}
+                              {it.imei ? ` · IMEI: ${it.imei}` : ''}
+                            </div>
+                          </div>
+                          <div className="font-mono-num tabular-nums font-bold text-[#F4D87B] shrink-0" dir="ltr">
+                            {formatMoney(it.total, inspectedMovement.currency)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {inspectedMovement.voucher && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-bold text-[#F4D87B]">بنود القيد المحاسبي</div>
+                    <div className="divide-y divide-[#D9B23B]/10 rounded-xl border border-[#D9B23B]/20 bg-[#0B0D11]">
+                      {(inspectedMovement.voucher.lines || []).map((ln, idx) => (
+                        <div key={idx} className="p-2.5 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-100 truncate">
+                              {ln.accountName} {ln.partyName ? `(${ln.partyName})` : ''}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {ln.note || ln.memo || ln.accountCode}
+                            </div>
+                          </div>
+                          <div className="font-mono-num tabular-nums text-[11px] font-bold shrink-0" dir="ltr">
+                            {ln.debit > 0 ? (
+                              <span className="text-red-400">
+                                مدين {formatMoney(ln.nativeAmount ?? ln.debit, ln.currency || inspectedMovement.currency)}
+                              </span>
+                            ) : (
+                              <span className="text-emerald-400">
+                                دائن {formatMoney(ln.nativeAmount ?? ln.credit, ln.currency || inspectedMovement.currency)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      {canEditVouchers && onUpdateVoucher && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetV = inspectedMovement.voucher!;
+                            setInspectedMovementId(null);
+                            openEditQuickVoucher(targetV);
+                          }}
+                          className="min-h-[44px] px-3 rounded-xl bg-[#D9B23B] text-[#0B0D11] font-extrabold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>تعديل السند</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onWhatsAppVoucher(inspectedMovement.voucher!, false)}
+                        className="min-h-[44px] px-3 rounded-xl bg-emerald-600 text-white font-extrabold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>إرسال واتساب</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {inspectedMovement.repair && (
+                  <div className="space-y-2 p-3 rounded-xl bg-[#0B0D11] border border-[#D9B23B]/20">
+                    <div>
+                      <span className="text-slate-400">الجهاز: </span>
+                      <strong className="text-slate-100">
+                        {inspectedMovement.repair.deviceBrand} {inspectedMovement.repair.deviceModel}
+                      </strong>
+                    </div>
+                    {inspectedMovement.repair.imei && (
+                      <div className="font-mono-num">
+                        <span className="text-slate-400">IMEI: </span>
+                        <span className="text-[#F4D87B]">{inspectedMovement.repair.imei}</span>
+                      </div>
+                    )}
+                    <div>
+                      <span className="text-slate-400">العطل المبلغ عنه: </span>
+                      <span>{inspectedMovement.repair.reportedFault}</span>
+                    </div>
+                    {inspectedMovement.repair.technicalDiagnosis && (
+                      <div>
+                        <span className="text-slate-400">التشخيص الفني: </span>
+                        <span>{inspectedMovement.repair.technicalDiagnosis}</span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div>
+                        <span className="text-slate-400">العربون: </span>
+                        <strong className="font-mono-num text-emerald-400" dir="ltr">
+                          {formatMoney(inspectedMovement.repair.advancePaid || 0, inspectedMovement.currency)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">المتبقي: </span>
+                        <strong className="font-mono-num text-red-400" dir="ltr">
+                          {formatMoney(inspectedMovement.repair.remainingAmount || 0, inspectedMovement.currency)}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {inspectedMovement.installment && (
+                  <div className="space-y-2 p-3 rounded-xl bg-[#0B0D11] border border-[#D9B23B]/20">
+                    <div>
+                      <span className="text-slate-400">الجهاز: </span>
+                      <strong className="text-slate-100">{inspectedMovement.installment.deviceName}</strong>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-slate-400">المدفوع: </span>
+                        <strong className="font-mono-num text-emerald-400" dir="ltr">
+                          {formatMoney(inspectedMovement.installment.paidTotal, inspectedMovement.currency)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">المتبقي: </span>
+                        <strong className="font-mono-num text-red-400" dir="ltr">
+                          {formatMoney(inspectedMovement.installment.remainingTotal, inspectedMovement.currency)}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto divide-y divide-slate-800 border-t border-slate-800 pt-1">
+                      {(inspectedMovement.installment.schedule || []).slice(0, 24).map((sc) => (
+                        <div key={sc.index} className="py-1 flex justify-between font-mono-num text-[11px]">
+                          <span>
+                            قسط #{sc.index} ({sc.dueDate})
+                          </span>
+                          <span className={sc.status === 'paid' ? 'text-emerald-400' : 'text-amber-300'} dir="ltr">
+                            {formatMoney(sc.amount, inspectedMovement.currency)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

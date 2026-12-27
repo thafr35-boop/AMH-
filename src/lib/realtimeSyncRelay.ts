@@ -1,5 +1,5 @@
 import { auth } from './firebase';
-import { canMutateVouchersOnMobile, isPhoneReadOnlyMode } from './appMode';
+import { canMutateVouchersOnMobile, isPhoneDevice, isPhoneReadOnlyMode } from './appMode';
 import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from './appPackager';
 import { resolveDesktopAuthBridgeCandidates } from './mobileAuthBridge';
 import { getOrCreateDeviceIdentity } from './syncEngine';
@@ -119,6 +119,17 @@ function isEmbeddedNativeLocalOrigin(): boolean {
   // Capacitor Android WebViewAssetLoader serves local www/ over https://localhost with no port
   if (!port && proto === 'https:') return true;
   return false;
+}
+
+function isDesktopExeLocalOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol;
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  if (host !== 'localhost' && host !== '127.0.0.1') return false;
+  const port = window.location.port || '';
+  if (port === '45731') return true;
+  return !isPhoneDevice();
 }
 
 export function getTabRelayDeviceId(): string {
@@ -454,7 +465,8 @@ export async function flushRelayOutboxDetailed(
           ...(activeBalanceChecksum ? { balanceChecksum: activeBalanceChecksum } : {}),
           ops: opsPayload,
         });
-        let res = await fetch(await resolveRelayHttpUrl('/api/sync/push'), {
+        const primaryUrl = await resolveRelayHttpUrl('/api/sync/push');
+        let res = await fetch(primaryUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -474,8 +486,16 @@ export async function flushRelayOutboxDetailed(
 
         if (!json) {
           const streamOrigin = await resolveRelayStreamOrigin();
-          if (streamOrigin) {
-            res = await fetch(`${streamOrigin}/api/sync/push`, {
+          const candidates: string[] = [];
+          if (streamOrigin && primaryUrl !== `${streamOrigin}/api/sync/push`) {
+            candidates.push(`${streamOrigin}/api/sync/push`);
+          }
+          if (isDesktopExeLocalOrigin()) {
+            if (primaryUrl !== '/api/sync/push') candidates.push('/api/sync/push');
+            candidates.push('/api/relay/push');
+          }
+          for (const fallbackUrl of candidates) {
+            res = await fetch(fallbackUrl, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -484,6 +504,7 @@ export async function flushRelayOutboxDetailed(
               body: bodyPayload,
             }).catch(() => null);
             json = await parseVerifiedRelayJson(res);
+            if (json) break;
           }
         }
 
@@ -621,8 +642,10 @@ export async function pushRelaySnapshotChunked(
       ops: opsPayload,
     });
     const encoded = await encodeJsonBodyWithOptionalGzip(bodyPayload);
+    const hasGzipEncoding = encoded.headers['Content-Encoding'] === 'gzip';
     try {
-      let res = await fetch(await resolveRelayHttpUrl('/api/relay/push'), {
+      const primaryUrl = await resolveRelayHttpUrl('/api/relay/push');
+      let res = await fetch(primaryUrl, {
         method: 'POST',
         headers: {
           ...encoded.headers,
@@ -641,18 +664,44 @@ export async function pushRelaySnapshotChunked(
         peerSummary?: RelayPeerSummary;
       }>(res);
 
+      if (!json && hasGzipEncoding) {
+        res = await fetch(primaryUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: bodyPayload,
+        }).catch(() => null);
+        json = await parseVerifiedRelayJson(res);
+      }
+
       if (!json) {
         const streamOrigin = await resolveRelayStreamOrigin();
+        const fallbackTargets: Array<{ url: string; useGzip: boolean }> = [];
         if (streamOrigin) {
-          res = await fetch(`${streamOrigin}/api/sync/push`, {
+          if (primaryUrl !== `${streamOrigin}/api/relay/push`) {
+            fallbackTargets.push({ url: `${streamOrigin}/api/relay/push`, useGzip: false });
+          }
+          fallbackTargets.push({ url: `${streamOrigin}/api/sync/push`, useGzip: false });
+        }
+        if (isDesktopExeLocalOrigin()) {
+          if (primaryUrl !== '/api/relay/push') {
+            fallbackTargets.push({ url: '/api/relay/push', useGzip: false });
+          }
+          fallbackTargets.push({ url: '/api/sync/push', useGzip: false });
+        }
+        for (const target of fallbackTargets) {
+          res = await fetch(target.url, {
             method: 'POST',
             headers: {
-              ...encoded.headers,
+              ...(target.useGzip ? encoded.headers : { 'Content-Type': 'application/json' }),
               Authorization: `Bearer ${idToken}`,
             },
-            body: encoded.body,
+            body: target.useGzip ? encoded.body : bodyPayload,
           }).catch(() => null);
           json = await parseVerifiedRelayJson(res);
+          if (json) break;
         }
       }
 
@@ -764,36 +813,65 @@ export async function pushRelayAuthoritativeSnapshot(
 
   const endpointUrl = await resolveRelayHttpUrl('/api/relay/replace-snapshot');
   const streamOrigin = await resolveRelayStreamOrigin();
+  const exeLocalProxyAvailable = isDesktopExeLocalOrigin();
   const sendPhase = async (payloadObj: Record<string, unknown>) => {
-    const encoded = await encodeJsonBodyWithOptionalGzip(JSON.stringify(payloadObj));
-    let res = await fetch(endpointUrl, {
-      method: 'POST',
-      headers: { ...encoded.headers, Authorization: `Bearer ${idToken}` },
-      body: encoded.body,
-    }).catch(() => null);
-    if (res && res.status === 404) {
-      return { notFound: true as const, res, json: null };
-    }
-    let json = await parseVerifiedRelayJson<{
-      ok?: boolean;
-      appliedCount?: number;
-      stagedCount?: number;
-      latestSeq?: number;
-      rev?: number;
-      peerSummary?: RelayPeerSummary;
-    }>(res);
-    if (!json && streamOrigin && !endpointUrl.startsWith(streamOrigin)) {
-      res = await fetch(`${streamOrigin}/api/relay/replace-snapshot`, {
+    const rawJson = JSON.stringify(payloadObj);
+    const encoded = await encodeJsonBodyWithOptionalGzip(rawJson);
+    const hasGzipEncoding = encoded.headers['Content-Encoding'] === 'gzip';
+    const postAttempt = async (url: string, headers: Record<string, string>, body: BodyInit) => {
+      const res = await fetch(url, {
         method: 'POST',
-        headers: { ...encoded.headers, Authorization: `Bearer ${idToken}` },
-        body: encoded.body,
+        headers: { ...headers, Authorization: `Bearer ${idToken}` },
+        body,
       }).catch(() => null);
       if (res && res.status === 404) {
         return { notFound: true as const, res, json: null };
       }
-      json = await parseVerifiedRelayJson(res);
+      const json = await parseVerifiedRelayJson<{
+        ok?: boolean;
+        appliedCount?: number;
+        stagedCount?: number;
+        latestSeq?: number;
+        rev?: number;
+        peerSummary?: RelayPeerSummary;
+      }>(res);
+      return { notFound: false as const, res, json };
+    };
+
+    let best = await postAttempt(endpointUrl, encoded.headers, encoded.body);
+    if (best.notFound || best.json) return best;
+
+    if (hasGzipEncoding) {
+      const plainRetry = await postAttempt(
+        endpointUrl,
+        { 'Content-Type': 'application/json' },
+        rawJson
+      );
+      if (plainRetry.notFound || plainRetry.json) return plainRetry;
+      if (plainRetry.res) best = plainRetry;
     }
-    return { notFound: false as const, res, json };
+
+    if (streamOrigin && !endpointUrl.startsWith(streamOrigin)) {
+      const streamRetry = await postAttempt(
+        `${streamOrigin}/api/relay/replace-snapshot`,
+        { 'Content-Type': 'application/json' },
+        rawJson
+      );
+      if (streamRetry.notFound || streamRetry.json) return streamRetry;
+      if (streamRetry.res) best = streamRetry;
+    }
+
+    if (exeLocalProxyAvailable && endpointUrl !== '/api/relay/replace-snapshot') {
+      const localProxyRetry = await postAttempt(
+        '/api/relay/replace-snapshot',
+        { 'Content-Type': 'application/json' },
+        rawJson
+      );
+      if (localProxyRetry.notFound || localProxyRetry.json) return localProxyRetry;
+      if (localProxyRetry.res) best = localProxyRetry;
+    }
+
+    return best;
   };
 
   const baseMeta = {
@@ -937,9 +1015,16 @@ export async function pullRelaySince(
     return await parseVerifiedRelayJson<SyncRelayPullResponse>(res);
   };
 
+  const triedUrls = new Set<string>();
+  const tryUniqueFetch = async (url: string): Promise<SyncRelayPullResponse | null> => {
+    if (!url || triedUrls.has(url)) return null;
+    triedUrls.add(url);
+    return tryFetch(url);
+  };
+
   try {
     const primaryUrl = await resolveRelayHttpUrl(`/api/relay/delta${query}`);
-    const data = await tryFetch(primaryUrl);
+    const data = await tryUniqueFetch(primaryUrl);
     if (data?.ok) return data;
   } catch {
     // Fall back to legacy pull route
@@ -947,20 +1032,35 @@ export async function pullRelaySince(
 
   try {
     const fallbackUrl = await resolveRelayHttpUrl(`/api/sync/pull${query}`);
-    const data = await tryFetch(fallbackUrl);
+    const data = await tryUniqueFetch(fallbackUrl);
     if (data?.ok) return data;
   } catch {
-    // Fall back to direct cloud origin
+    // Fall back to direct cloud origin or EXE local proxy
   }
 
   try {
     const streamOrigin = await resolveRelayStreamOrigin();
     if (streamOrigin) {
-      const directData = await tryFetch(`${streamOrigin}/api/relay/delta${query}`);
+      const directData = await tryUniqueFetch(`${streamOrigin}/api/relay/delta${query}`);
       if (directData?.ok) return directData;
     }
   } catch {
     // Non-fatal
+  }
+
+  if (isDesktopExeLocalOrigin()) {
+    try {
+      const proxyDelta = await tryUniqueFetch(`/api/relay/delta${query}`);
+      if (proxyDelta?.ok) return proxyDelta;
+    } catch {
+      // Non-fatal
+    }
+    try {
+      const proxyPull = await tryUniqueFetch(`/api/sync/pull${query}`);
+      if (proxyPull?.ok) return proxyPull;
+    } catch {
+      // Non-fatal
+    }
   }
 
   return null;
@@ -1182,6 +1282,101 @@ export interface RelayUnifiedBackupManifest {
   createdAtMs?: number;
 }
 
+export interface RelayBackupUploadProgress {
+  phase: 'preparing' | 'compressing' | 'uploading' | 'retrying' | 'done' | 'error';
+  pct: number;
+  detail: string;
+}
+
+function formatUploadBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function postJsonWithUploadProgress(params: {
+  url: string;
+  body: BodyInit;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  onByteProgress?: (loaded: number, total: number, pct: number) => void;
+}): Promise<{ ok: boolean; status: number; text: string; contentType: string }> {
+  const { url, body, headers, timeoutMs, onByteProgress } = params;
+  if (typeof XMLHttpRequest !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+      xhr.open('POST', url, true);
+      xhr.timeout = timeoutMs;
+      Object.entries(headers).forEach(([k, v]) => {
+        try {
+          xhr.setRequestHeader(k, v);
+        } catch {
+          // Ignore forbidden headers
+        }
+      });
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(99, Math.max(0, Math.round((ev.loaded / ev.total) * 100)));
+          onByteProgress?.(ev.loaded, ev.total, pct);
+        }
+      };
+      xhr.onload = () => {
+        finish(() =>
+          resolve({
+            ok: xhr.status >= 200 && xhr.status < 300,
+            status: xhr.status,
+            text: xhr.responseText || '',
+            contentType: xhr.getResponseHeader('content-type') || '',
+          })
+        );
+      };
+      xhr.onerror = () => {
+        finish(() => reject(new Error('تعذر الاتصال بخادم المزامنة أثناء رفع النسخة')));
+      };
+      xhr.ontimeout = () => {
+        finish(() => reject(new Error('انتهت مهلة الاتصال بخادم المزامنة أثناء رفع النسخة')));
+      };
+      xhr.onabort = () => {
+        finish(() => reject(new Error('تم إلغاء رفع النسخة')));
+      };
+      try {
+        xhr.send(body as XMLHttpRequestBodyInit);
+      } catch (err) {
+        finish(() => reject(err));
+      }
+    });
+  }
+
+  return (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const text = await res.text().catch(() => '');
+      return {
+        ok: res.ok,
+        status: res.status,
+        text,
+        contentType: res.headers.get('content-type') || '',
+      };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  })();
+}
+
 export async function uploadUnifiedBackupToRelayDetailed(
   uid: string,
   payload: unknown,
@@ -1197,7 +1392,8 @@ export async function uploadUnifiedBackupToRelayDetailed(
     checksumSha256?: string;
     counts?: Record<string, number>;
     totalRecords?: number;
-  }
+  },
+  onProgress?: (info: RelayBackupUploadProgress) => void
 ): Promise<{ manifest: RelayUnifiedBackupManifest | null; error?: string }> {
   if (isPhoneReadOnlyMode()) {
     return { manifest: null, error: 'الهاتف في وضع العرض فقط' };
@@ -1206,6 +1402,7 @@ export async function uploadUnifiedBackupToRelayDetailed(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { manifest: null, error: 'لا يوجد اتصال بالإنترنت' };
   }
+  onProgress?.({ phase: 'preparing', pct: 5, detail: 'جارٍ التحقق من جلسة حساب جوجل...' });
   const idToken = await getFreshIdToken(uid);
   if (!idToken) return { manifest: null, error: 'انتهت جلسة تسجيل الدخول بجوجل — أعد الربط' };
 
@@ -1215,51 +1412,143 @@ export async function uploadUnifiedBackupToRelayDetailed(
   } catch {
     return { manifest: null, error: 'تعذر تجهيز ملف النسخة للرفع' };
   }
+
+  onProgress?.({
+    phase: 'compressing',
+    pct: 12,
+    detail: `جارٍ ضغط النسخة (${formatUploadBytesCompact(body.length)})...`,
+  });
   const encoded = await encodeJsonBodyWithOptionalGzip(body);
+  const isGzipped = Boolean(encoded.headers['Content-Encoding']);
+  const encodedSize =
+    encoded.body instanceof ArrayBuffer
+      ? encoded.body.byteLength
+      : typeof encoded.body === 'string'
+      ? encoded.body.length
+      : body.length;
+
+  const primaryUrl = await resolveRelayHttpUrl('/api/sync/backup');
+  const origin = await resolveRelayStreamOrigin();
+  const exeLocal = isDesktopExeLocalOrigin();
+
+  const endpointCandidates: Array<{ url: string; label: string }> = [
+    { url: primaryUrl, label: 'الاتصال المباشر بخادم المزامنة' },
+  ];
+  if (exeLocal && primaryUrl !== '/api/sync/backup') {
+    endpointCandidates.push({
+      url: '/api/sync/backup',
+      label: 'وكيل الكمبيوتر المحلي (EXE)',
+    });
+  } else if (origin && `${origin}/api/sync/backup` !== primaryUrl) {
+    endpointCandidates.push({
+      url: `${origin}/api/sync/backup`,
+      label: 'الخادم السحابي البديل',
+    });
+  }
 
   let lastError = '';
-  const tryPost = async (url: string): Promise<RelayUnifiedBackupManifest | null> => {
-    const res = await fetch(url, {
-      method: 'POST',
+  let terminalAuthOrSizeError = false;
+
+  const tryPost = async (
+    url: string,
+    payloadBody: BodyInit,
+    payloadHeaders: Record<string, string>,
+    attemptLabel: string,
+    compressed: boolean
+  ): Promise<RelayUnifiedBackupManifest | null> => {
+    const modeNote = compressed ? 'مضغوطة GZip' : 'JSON مباشر';
+    onProgress?.({
+      phase: attemptLabel === 'الاتصال المباشر بخادم المزامنة' && compressed ? 'uploading' : 'retrying',
+      pct: 18,
+      detail: `جارٍ الرفع عبر ${attemptLabel} (${modeNote} — ${formatUploadBytesCompact(
+        compressed ? encodedSize : body.length
+      )})...`,
+    });
+    const res = await postJsonWithUploadProgress({
+      url,
+      body: payloadBody,
       headers: {
-        ...encoded.headers,
+        ...payloadHeaders,
         Authorization: `Bearer ${idToken}`,
       },
-      body: encoded.body,
+      timeoutMs: 45_000,
+      onByteProgress: (loaded, total, rawPct) => {
+        const mappedPct = 18 + Math.round((rawPct / 100) * 76);
+        onProgress?.({
+          phase: 'uploading',
+          pct: Math.min(95, mappedPct),
+          detail: `جارٍ الرفع عبر ${attemptLabel}: ${formatUploadBytesCompact(loaded)} / ${formatUploadBytesCompact(total)} (${rawPct}%)`,
+        });
+      },
     });
     if (!res.ok) {
       if (res.status === 413) {
         lastError = 'حجم النسخة أكبر من الحد المسموح على الخادم (25MB)';
+        terminalAuthOrSizeError = true;
       } else if (res.status === 401 || res.status === 403) {
         lastError = 'انتهت صلاحية جلسة جوجل — يرجى إعادة تسجيل الدخول';
+        terminalAuthOrSizeError = true;
       } else {
         lastError = `رفض الخادم رفع النسخة (HTTP ${res.status})`;
       }
       return null;
     }
-    const parsed = await parseVerifiedRelayJson<{ ok?: boolean; manifest?: RelayUnifiedBackupManifest }>(res);
-    if (!parsed?.manifest) {
-      lastError = 'استجابة غير صالحة من خادم المزامنة أثناء حفظ النسخة';
+    const ctype = (res.contentType || '').toLowerCase();
+    if (ctype.includes('text/html')) {
+      lastError = 'تم استلام صفحة HTML بدلاً من استجابة الخادم — تحقق من رابط النشر العام';
       return null;
     }
-    return parsed.manifest;
+    try {
+      const parsed = JSON.parse(res.text) as { ok?: boolean; manifest?: RelayUnifiedBackupManifest };
+      if (!parsed || parsed.ok !== true || !parsed.manifest) {
+        lastError = 'استجابة غير صالحة من خادم المزامنة أثناء حفظ النسخة';
+        return null;
+      }
+      onProgress?.({ phase: 'done', pct: 100, detail: 'تم رفع النسخة إلى خادم المزامنة بنجاح ✓' });
+      return parsed.manifest;
+    } catch {
+      lastError = 'تعذر قراءة رد خادم المزامنة بعد الرفع';
+      return null;
+    }
   };
 
-  try {
-    const primary = await tryPost(await resolveRelayHttpUrl('/api/sync/backup'));
-    if (primary) return { manifest: primary };
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : 'تعذر الاتصال بخادم المزامنة';
-  }
-  try {
-    const origin = await resolveRelayStreamOrigin();
-    if (origin) {
-      const fallback = await tryPost(`${origin}/api/sync/backup`);
-      if (fallback) return { manifest: fallback };
+  for (const candidate of endpointCandidates) {
+    if (terminalAuthOrSizeError) break;
+    try {
+      const resPrimary = await tryPost(
+        candidate.url,
+        encoded.body,
+        encoded.headers,
+        candidate.label,
+        isGzipped
+      );
+      if (resPrimary) return { manifest: resPrimary };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'تعذر الاتصال بخادم المزامنة';
     }
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : lastError;
+    if (terminalAuthOrSizeError) break;
+
+    if (isGzipped) {
+      try {
+        const resPlain = await tryPost(
+          candidate.url,
+          body,
+          { 'Content-Type': 'application/json' },
+          candidate.label,
+          false
+        );
+        if (resPlain) return { manifest: resPlain };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : lastError;
+      }
+    }
   }
+
+  onProgress?.({
+    phase: 'error',
+    pct: 0,
+    detail: lastError || 'تعذر حفظ النسخة الموحدة على خادم المزامنة',
+  });
   return { manifest: null, error: lastError || 'تعذر حفظ النسخة الموحدة على خادم المزامنة' };
 }
 
@@ -1302,20 +1591,30 @@ export async function listUnifiedBackupsFromRelay(
     return Array.isArray(parsed?.backups) ? parsed.backups : null;
   };
 
+  const primaryUrl = await resolveRelayHttpUrl('/api/sync/backups');
   try {
-    const primary = await tryGet(await resolveRelayHttpUrl('/api/sync/backups'));
+    const primary = await tryGet(primaryUrl);
     if (primary) return primary;
   } catch {
     // fallback below
   }
-  try {
-    const origin = await resolveRelayStreamOrigin();
-    if (origin) {
-      const direct = await tryGet(`${origin}/api/sync/backups`);
-      if (direct) return direct;
+  if (isDesktopExeLocalOrigin() && primaryUrl !== '/api/sync/backups') {
+    try {
+      const localProxy = await tryGet('/api/sync/backups');
+      if (localProxy) return localProxy;
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
+  } else {
+    try {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin && `${origin}/api/sync/backups` !== primaryUrl) {
+        const direct = await tryGet(`${origin}/api/sync/backups`);
+        if (direct) return direct;
+      }
+    } catch {
+      // ignore
+    }
   }
   return [];
 }
@@ -1339,17 +1638,29 @@ export async function fetchUnifiedBackupFromRelay(
     return parsed?.payload && typeof parsed.payload === 'object' ? parsed.payload : null;
   };
 
+  const primaryUrl = await resolveRelayHttpUrl(endpoint);
   try {
-    const primary = await tryGet(await resolveRelayHttpUrl(endpoint));
+    const primary = await tryGet(primaryUrl);
     if (primary) return primary;
   } catch {
     // fallback below
   }
-  try {
-    const origin = await resolveRelayStreamOrigin();
-    if (origin) return await tryGet(`${origin}${endpoint}`);
-  } catch {
-    // ignore
+  if (isDesktopExeLocalOrigin() && primaryUrl !== endpoint) {
+    try {
+      const localProxy = await tryGet(endpoint);
+      if (localProxy) return localProxy;
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin && `${origin}${endpoint}` !== primaryUrl) {
+        return await tryGet(`${origin}${endpoint}`);
+      }
+    } catch {
+      // ignore
+    }
   }
   return null;
 }
@@ -1373,16 +1684,27 @@ export async function deleteUnifiedBackupFromRelay(
     return Boolean(parsed?.ok);
   };
 
+  const primaryUrl = await resolveRelayHttpUrl(endpoint);
   try {
-    if (await tryDel(await resolveRelayHttpUrl(endpoint))) return true;
+    if (await tryDel(primaryUrl)) return true;
   } catch {
     // fallback below
   }
-  try {
-    const origin = await resolveRelayStreamOrigin();
-    if (origin) return await tryDel(`${origin}${endpoint}`);
-  } catch {
-    // ignore
+  if (isDesktopExeLocalOrigin() && primaryUrl !== endpoint) {
+    try {
+      if (await tryDel(endpoint)) return true;
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin && `${origin}${endpoint}` !== primaryUrl) {
+        return await tryDel(`${origin}${endpoint}`);
+      }
+    } catch {
+      // ignore
+    }
   }
   return false;
 }
@@ -1590,6 +1912,240 @@ export async function flushMobileVoucherOutbox(uid: string): Promise<number> {
     return await task;
   } finally {
     mobileVoucherFlushPromise = null;
+  }
+}
+
+export interface MobileReminderPartyPatch {
+  id: string;
+  debtReminderEnabled?: boolean;
+  debtReminderIncludeAmount?: boolean;
+  debtReminderFrequency?: string;
+  debtReminderChannel?: string;
+  debtNotifyStaff?: boolean;
+  nextReminderDate?: string;
+  lastReminderSentAt?: string;
+  debtReminderNote?: string;
+  smsReminderEnabled?: boolean;
+  smsReminderFrequency?: string;
+  smsReminderSimSlot?: string;
+  nextSmsReminderDate?: string;
+  lastSmsSentAt?: string;
+  customReminders?: unknown[];
+  updatedAtMs?: number;
+}
+
+export interface AutoSendSettingsPushResult {
+  ok: boolean;
+  updatedSettings?: boolean;
+  updatedPartiesCount?: number;
+  latestSeq?: number;
+  rev?: number;
+  error?: string;
+}
+
+const MOBILE_REMINDER_OUTBOX_PREFIX = 'amh_mobile_reminder_outbox_v1_';
+
+interface MobileReminderOutboxState {
+  autoSchedule?: Record<string, unknown>;
+  autoScheduleUpdatedAtMs?: number;
+  parties: Record<string, MobileReminderPartyPatch>;
+}
+
+function readMobileReminderOutbox(uid: string): MobileReminderOutboxState {
+  if (typeof window === 'undefined' || !uid) return { parties: {} };
+  try {
+    const raw = window.localStorage.getItem(`${MOBILE_REMINDER_OUTBOX_PREFIX}${uid}`);
+    if (!raw) return { parties: {} };
+    const parsed = JSON.parse(raw) as Partial<MobileReminderOutboxState>;
+    return {
+      autoSchedule:
+        parsed?.autoSchedule && typeof parsed.autoSchedule === 'object'
+          ? parsed.autoSchedule
+          : undefined,
+      autoScheduleUpdatedAtMs: Number(parsed?.autoScheduleUpdatedAtMs) || 0,
+      parties:
+        parsed?.parties && typeof parsed.parties === 'object' && !Array.isArray(parsed.parties)
+          ? parsed.parties
+          : {},
+    };
+  } catch {
+    return { parties: {} };
+  }
+}
+
+function writeMobileReminderOutbox(uid: string, state: MobileReminderOutboxState): void {
+  if (typeof window === 'undefined' || !uid) return;
+  try {
+    const hasAuto = Boolean(state.autoSchedule);
+    const hasParties = Object.keys(state.parties || {}).length > 0;
+    if (!hasAuto && !hasParties) {
+      window.localStorage.removeItem(`${MOBILE_REMINDER_OUTBOX_PREFIX}${uid}`);
+      return;
+    }
+    window.localStorage.setItem(`${MOBILE_REMINDER_OUTBOX_PREFIX}${uid}`, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function queueMobileReminderSettingsPatch(
+  uid: string,
+  patch: {
+    autoSchedule?: Record<string, unknown>;
+    partyUpdate?: MobileReminderPartyPatch;
+    updatedAtMs?: number;
+  }
+): void {
+  if (!uid) return;
+  const nowMs = patch.updatedAtMs && patch.updatedAtMs > 0 ? patch.updatedAtMs : Date.now();
+  const state = readMobileReminderOutbox(uid);
+  if (patch.autoSchedule && typeof patch.autoSchedule === 'object') {
+    state.autoSchedule = {
+      ...(state.autoSchedule || {}),
+      ...patch.autoSchedule,
+      updatedAtMs: nowMs,
+    };
+    state.autoScheduleUpdatedAtMs = nowMs;
+  }
+  if (patch.partyUpdate?.id) {
+    const prev = state.parties[patch.partyUpdate.id] || { id: patch.partyUpdate.id };
+    state.parties[patch.partyUpdate.id] = {
+      ...prev,
+      ...patch.partyUpdate,
+      id: patch.partyUpdate.id,
+      updatedAtMs: nowMs,
+    };
+  }
+  writeMobileReminderOutbox(uid, state);
+}
+
+export async function pushAutoSendSettingsToRelay(
+  uid: string,
+  payload: {
+    autoSchedule?: Record<string, unknown>;
+    partyUpdates?: MobileReminderPartyPatch[];
+    updatedAtMs?: number;
+    platform?: string;
+  }
+): Promise<AutoSendSettingsPushResult> {
+  if (!uid) {
+    return { ok: false, error: 'يرجى تسجيل الدخول أولاً لمزامنة الإعدادات' };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, error: 'لا يوجد اتصال بالإنترنت حالياً — تم الحفظ محلياً' };
+  }
+  const idToken = await getFreshIdToken(uid);
+  if (!idToken) {
+    return { ok: false, error: 'بانتظار توثيق جلسة Google للرفع إلى الكمبيوتر' };
+  }
+  const identity = getOrCreateDeviceIdentity();
+  const nowMs = payload.updatedAtMs && payload.updatedAtMs > 0 ? payload.updatedAtMs : Date.now();
+  const bodyText = JSON.stringify({
+    deviceId: getTabRelayDeviceId(),
+    platform: payload.platform || identity.platform || 'apk',
+    deviceName: identity.deviceName,
+    updatedAtMs: nowMs,
+    autoSchedule: payload.autoSchedule,
+    partyUpdates: payload.partyUpdates,
+  });
+  const encoded = await encodeJsonBodyWithOptionalGzip(bodyText);
+
+  const trySend = async (url: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        ...encoded.headers,
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: encoded.body,
+    });
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      updatedSettings?: boolean;
+      updatedPartiesCount?: number;
+      latestSeq?: number;
+      rev?: number;
+      message?: string;
+      error?: string;
+    } | null;
+    return { status: res.status, ok: res.ok && Boolean(parsed?.ok), parsed };
+  };
+
+  try {
+    let out = await trySend(await resolveRelayHttpUrl('/api/relay/auto-send-settings'));
+    if (!out.ok && out.status >= 500) {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin) {
+        out = await trySend(`${origin}/api/relay/auto-send-settings`);
+      }
+    }
+    if (out.ok) {
+      return {
+        ok: true,
+        updatedSettings: Boolean(out.parsed?.updatedSettings),
+        updatedPartiesCount: Number(out.parsed?.updatedPartiesCount) || 0,
+        latestSeq: out.parsed?.latestSeq,
+        rev: out.parsed?.rev,
+      };
+    }
+    return {
+      ok: false,
+      error: out.parsed?.message || out.parsed?.error || `تعذّر رفع الإعدادات (HTTP ${out.status})`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'تعذّر الاتصال بسيرفر المزامنة',
+    };
+  }
+}
+
+let mobileReminderFlushPromise: Promise<number> | null = null;
+
+export async function flushMobileReminderSettingsOutbox(uid: string): Promise<number> {
+  if (!uid) return 0;
+  if (mobileReminderFlushPromise) return mobileReminderFlushPromise;
+  const task = (async () => {
+    const state = readMobileReminderOutbox(uid);
+    const partyUpdates = Object.values(state.parties || {});
+    if (!state.autoSchedule && partyUpdates.length === 0) return 0;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
+
+    const pushMs = Math.max(
+      Number(state.autoScheduleUpdatedAtMs) || 0,
+      ...partyUpdates.map((p) => Number(p.updatedAtMs) || 0),
+      Date.now()
+    );
+    const res = await pushAutoSendSettingsToRelay(uid, {
+      autoSchedule: state.autoSchedule,
+      partyUpdates: partyUpdates.length > 0 ? partyUpdates : undefined,
+      updatedAtMs: pushMs,
+    });
+    if (res.ok) {
+      const latest = readMobileReminderOutbox(uid);
+      if (
+        state.autoSchedule &&
+        (Number(latest.autoScheduleUpdatedAtMs) || 0) <= (Number(state.autoScheduleUpdatedAtMs) || 0)
+      ) {
+        delete latest.autoSchedule;
+        latest.autoScheduleUpdatedAtMs = 0;
+      }
+      for (const sent of partyUpdates) {
+        const cur = latest.parties[sent.id];
+        if (cur && (Number(cur.updatedAtMs) || 0) <= (Number(sent.updatedAtMs) || 0)) {
+          delete latest.parties[sent.id];
+        }
+      }
+      writeMobileReminderOutbox(uid, latest);
+      return (res.updatedSettings ? 1 : 0) + (res.updatedPartiesCount || 0);
+    }
+    return 0;
+  })();
+  mobileReminderFlushPromise = task;
+  try {
+    return await task;
+  } finally {
+    mobileReminderFlushPromise = null;
   }
 }
 

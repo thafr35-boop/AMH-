@@ -74,7 +74,13 @@ import {
   getDefaultPhonePrefix,
   isLegacyNoAmountDebtTemplate,
 } from '../../lib/whatsapp';
-import { formatMoney, Invoice, Party, Voucher, WorkspaceSettings } from '../../types/amh';
+import {
+  formatMoney,
+  Invoice,
+  Party,
+  Voucher,
+  WorkspaceSettings,
+} from '../../types/amh';
 import { ContactPickerButton } from '../ContactPickerButton';
 import { isPhoneDevice } from '../../lib/appMode';
 
@@ -142,6 +148,24 @@ interface AutoTextWorkspaceProps {
   onDeleteCustomTemplate: (tplId: string) => void;
   composerTemplatePrefill?: string;
   composerChannelPrefill?: AutoTextChannel;
+  autoSendEnabled?: boolean;
+  autoSendTime?: string;
+  autoSendIncludeAmount?: boolean;
+  autoSendRepeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+  autoSendWeekDays?: number[];
+  autoSendEveryDays?: number;
+  onUpdateAutoSendConfig?: (patch: {
+    enabled?: boolean;
+    sendTime?: string;
+    includeAmount?: boolean;
+    repeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+    repeatWeekDays?: number[];
+    repeatEveryDays?: number;
+  }) => void;
+  onBulkApplyAutoSendToAllCustomers?: () => Promise<void> | void;
+  onPushAutoSendSettingsToPc?: () => Promise<void> | void;
+  autoSendSyncBusy?: boolean;
+  autoSendSyncFeedback?: string | null;
 }
 
 type AutoTextSubTab = 'pending' | 'sent' | 'failed' | 'templates';
@@ -219,6 +243,17 @@ export function AutoTextWorkspace({
   onDeleteCustomTemplate,
   composerTemplatePrefill,
   composerChannelPrefill,
+  autoSendEnabled = true,
+  autoSendTime = '19:00',
+  autoSendIncludeAmount = true,
+  autoSendRepeatMode = 'daily',
+  autoSendWeekDays = [6, 0, 1, 2, 3, 4],
+  autoSendEveryDays = 1,
+  onUpdateAutoSendConfig,
+  onBulkApplyAutoSendToAllCustomers,
+  onPushAutoSendSettingsToPc,
+  autoSendSyncBusy = false,
+  autoSendSyncFeedback = null,
 }: AutoTextWorkspaceProps) {
   const countryCode = settings.whatsappCountryCode || '967';
   const nativeSmsBridge = getNativeAndroidSmsBridge();
@@ -419,68 +454,77 @@ export function AutoTextWorkspace({
     );
   }, [activeSmsRunner, activeSmsCurrentRecipient, partyById, getPartySummaries, settings, invoices, vouchers]);
 
+  const liveModePreview = useMemo(() => {
+    const sampleParty = dueParties[0] || debtors[0] || allParties[0] || null;
+    const tpl = autoSendIncludeAmount
+      ? DEBT_REMINDER_WITH_AMOUNT_TEMPLATE
+      : DEBT_REMINDER_NO_AMOUNT_TEMPLATE;
+    if (!sampleParty) {
+      return renderUnmixedAutoTextMessage(
+        tpl,
+        {
+          name: 'عميل تجريبي',
+          summaries: [{ currency: 'YER', openingBalance: 0, totalDebit: 25000, totalCredit: 0, closingBalance: 25000, movementsCount: 1 }],
+        },
+        settings,
+        { includeAmount: autoSendIncludeAmount }
+      );
+    }
+    return renderUnmixedAutoTextMessage(
+      tpl,
+      {
+        name: sampleParty.name,
+        party: sampleParty,
+        summaries: getPartySummaries(sampleParty),
+        invoices,
+        vouchers,
+      },
+      settings,
+      { includeAmount: autoSendIncludeAmount }
+    );
+  }, [autoSendIncludeAmount, dueParties, debtors, allParties, getPartySummaries, settings, invoices, vouchers]);
+
+  const toggleWeekDay = (day: number) => {
+    const exists = autoSendWeekDays.includes(day);
+    const next = exists
+      ? autoSendWeekDays.filter((d) => d !== day)
+      : [...autoSendWeekDays, day];
+    onUpdateAutoSendConfig?.({ repeatWeekDays: next.length > 0 ? next : [day] });
+  };
+
   return (
     <div className="space-y-4">
-      {/* Top AutoText Header Bar */}
-      <div className="bg-gradient-to-l from-emerald-700 via-teal-700 to-sky-800 text-white rounded-2xl p-4 sm:p-5 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
-              <Zap className="w-6 h-6 text-amber-300" />
+      {/* Sleek 3-Card Obsidian-Gold Auto Text Control Panel */}
+      <div className="rounded-2xl bg-[#0d1117] text-slate-100 border border-amber-500/30 p-3.5 sm:p-4 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+              <Zap className="w-5 h-5 text-amber-400" />
             </div>
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display text-lg font-bold">
-                  AutoText المجدول — SMS الشريحة وواتساب (منفصلان تماماً)
-                </h2>
-                {nativeSmsBridge ? (
-                  nativeSmsPermissionGranted ? (
-                    <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-sky-400/25 border border-sky-200/50">
-                      شريحة الهاتف SMS متصلة وجاهزة ✓
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onRequestNativeSmsPermission?.()}
-                      className="px-2 py-0.5 text-[10px] font-bold rounded bg-amber-400 text-slate-950 hover:bg-amber-300"
-                    >
-                      تفعيل صلاحية SMS الشريحة الآن
-                    </button>
-                  )
-                ) : (
-                  <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-white/15 border border-white/25">
-                    {isPhoneDevice()
-                      ? 'الهاتف: SMS + تعديل أوقات الجدولة ✓'
-                      : 'الكمبيوتر: واتساب التلقائي ✓'}
-                  </span>
-                )}
-                <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-400/20 border border-emerald-200/40 text-emerald-50">
-                  مزامنة فورية الهاتف ⇄ الكمبيوتر
-                </span>
-              </div>
-              <p className="text-xs text-emerald-50/90 mt-1">
-                {isPhoneDevice()
-                  ? 'إرسال رسائل SMS عبر شريحة الهاتف (SIM 1 / SIM 2) وتعديل أوقات الجدولة عبر الهاتف فقط؛ بينما يعمل الإرسال التلقائي للواتساب عبر الكمبيوتر ويتزامن فوراً.'
-                  : 'يعمل الإرسال التلقائي عبر واتساب من الكمبيوتر، وأي تعديل في الجدولة من الهاتف أو التحصيل يتزامن هنا فورياً.'}
+              <h2 className="font-display text-base font-bold text-amber-100">
+                الإرسال التلقائي — Auto Text
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                {pendingTasks.length} مهمة معلّقة • {totalSentCount} مرسلة • {totalFailedCount} فشل
               </p>
             </div>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
             {(isPhoneDevice() || Boolean(nativeSmsBridge)) && (
               <button
                 type="button"
                 onClick={() => onOpenNewComposer(undefined, DEFAULT_SIM_SMS_DEBT_TEMPLATE, 'sms')}
-                className="px-3.5 py-2.5 text-xs font-bold bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-xl shadow-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[44px] px-3 text-xs font-bold bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/40 rounded-xl inline-flex items-center gap-1.5"
               >
                 <Smartphone className="w-4 h-4" />
-                <span>+ جدولة SMS شريحة</span>
+                <span>+ SMS</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => onOpenNewComposer(undefined, undefined, 'whatsapp')}
-              className="px-3.5 py-2.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl shadow-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[44px] px-3.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl inline-flex items-center gap-1.5"
             >
               <MessageCircle className="w-4 h-4" />
               <span>+ جدولة واتساب</span>
@@ -488,66 +532,224 @@ export function AutoTextWorkspace({
           </div>
         </div>
 
-        {/* Quick Stats Pills */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-4">
+        {/* 3 Clean Obsidian-Gold Cards */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {/* Card 1: الحالة والوقت */}
+          <div className="rounded-xl bg-[#161b22] border border-amber-500/25 p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                <Clock className="w-4 h-4" />
+                <span>1. الحالة والوقت</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onUpdateAutoSendConfig?.({ enabled: !autoSendEnabled })}
+                className={`min-h-[40px] px-3 rounded-lg text-xs font-bold border transition-all ${
+                  autoSendEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                    : 'bg-slate-800 text-slate-400 border-slate-600'
+                }`}
+              >
+                {autoSendEnabled ? 'مفعّل ✓' : 'متوقف'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">وقت الإرسال</label>
+                <input
+                  type="time"
+                  value={autoSendTime}
+                  onChange={(e) => onUpdateAutoSendConfig?.({ sendTime: e.target.value })}
+                  className="w-full min-h-[44px] px-2.5 rounded-lg bg-[#0d1117] border border-amber-500/30 text-amber-100 text-sm font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">التكرار</label>
+                <select
+                  value={autoSendRepeatMode}
+                  onChange={(e) =>
+                    onUpdateAutoSendConfig?.({
+                      repeatMode: e.target.value as 'daily' | 'weekly_days' | 'every_x_days',
+                    })
+                  }
+                  className="w-full min-h-[44px] px-2 rounded-lg bg-[#0d1117] border border-amber-500/30 text-slate-100 text-xs font-bold"
+                >
+                  <option value="daily">يومياً</option>
+                  <option value="weekly_days">أيام محددة</option>
+                  <option value="every_x_days">كل عدة أيام</option>
+                </select>
+              </div>
+            </div>
+
+            {autoSendRepeatMode === 'weekly_days' && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {ARABIC_WEEKDAYS.map((wd) => {
+                  const active = autoSendWeekDays.includes(wd.day);
+                  return (
+                    <button
+                      key={wd.day}
+                      type="button"
+                      onClick={() => toggleWeekDay(wd.day)}
+                      className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold border transition-all ${
+                        active
+                          ? 'bg-amber-400 text-slate-950 border-amber-300'
+                          : 'bg-[#0d1117] text-slate-400 border-slate-700 hover:border-amber-500/40'
+                      }`}
+                    >
+                      {wd.short}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {autoSendRepeatMode === 'every_x_days' && (
+              <div className="flex items-center gap-2 pt-0.5">
+                <span className="text-[11px] text-slate-300">كل</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={autoSendEveryDays}
+                  onChange={(e) =>
+                    onUpdateAutoSendConfig?.({
+                      repeatEveryDays: Math.max(1, Math.min(90, Number(e.target.value) || 1)),
+                    })
+                  }
+                  className="w-20 min-h-[44px] px-2.5 rounded-lg bg-[#0d1117] border border-amber-500/30 text-amber-100 text-sm font-mono-num text-center"
+                />
+                <span className="text-[11px] text-slate-300">أيام</span>
+              </div>
+            )}
+          </div>
+
+          {/* Card 2: نمط الرسالة */}
+          <div className="rounded-xl bg-[#161b22] border border-amber-500/25 p-3.5 space-y-3">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+              <MessageCircle className="w-4 h-4" />
+              <span>2. نمط الرسالة</span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 bg-[#0d1117] p-1 rounded-xl border border-slate-700/80">
+              <button
+                type="button"
+                onClick={() => onUpdateAutoSendConfig?.({ includeAmount: true })}
+                className={`min-h-[44px] rounded-lg text-xs font-bold transition-all ${
+                  autoSendIncludeAmount
+                    ? 'bg-amber-400 text-slate-950 shadow-xs'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                مع المبلغ
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateAutoSendConfig?.({ includeAmount: false })}
+                className={`min-h-[44px] rounded-lg text-xs font-bold transition-all ${
+                  !autoSendIncludeAmount
+                    ? 'bg-amber-400 text-slate-950 shadow-xs'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                بدون المبلغ
+              </button>
+            </div>
+
+            <div className="rounded-lg bg-[#0d1117] border border-slate-700/80 px-2.5 py-2 text-[11px] text-slate-200 leading-relaxed whitespace-pre-wrap max-h-[84px] overflow-y-auto">
+              {liveModePreview}
+            </div>
+          </div>
+
+          {/* Card 3: الاعتماد والمزامنة */}
+          <div className="rounded-xl bg-[#161b22] border border-amber-500/25 p-3.5 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+              <RefreshCw className="w-4 h-4" />
+              <span>3. الاعتماد والمزامنة</span>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => void onBulkApplyAutoSendToAllCustomers?.()}
+                className="w-full min-h-[44px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+              >
+                <Users className="w-4 h-4" />
+                <span>اعتماد الإعدادات لكل العملاء</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={autoSendSyncBusy}
+                onClick={() => void onPushAutoSendSettingsToPc?.()}
+                className="w-full min-h-[44px] px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+              >
+                <Save className="w-4 h-4" />
+                <span>
+                  {autoSendSyncBusy
+                    ? 'جاري الرفع للكمبيوتر...'
+                    : 'حفظ ورفع الإعدادات للكمبيوتر'}
+                </span>
+              </button>
+            </div>
+
+            {autoSendSyncFeedback && (
+              <div className="text-[11px] text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-2.5 py-1.5 text-center">
+                {autoSendSyncFeedback}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Sub-Tabs Switcher */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
           <button
             type="button"
             onClick={() => setSubTab('pending')}
-            className={`p-2.5 rounded-xl border text-right transition-all ${
+            className={`min-h-[44px] px-3 rounded-xl border text-right transition-all ${
               subTab === 'pending'
-                ? 'bg-white text-slate-900 border-white shadow-xs'
-                : 'bg-white/10 text-white border-white/15 hover:bg-white/15'
+                ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                : 'bg-[#161b22] text-slate-200 border-slate-700 hover:border-amber-500/40'
             }`}
           >
-            <div className="text-[11px] opacity-80">المهام المعلقة / المجدولة</div>
-            <div className="font-display font-mono-num text-xl font-bold mt-0.5">
-              {pendingTasks.length}
-            </div>
+            <div className="text-[10px] opacity-80">المعلقة / المجدولة</div>
+            <div className="font-mono-num text-sm font-bold">{pendingTasks.length}</div>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('sent')}
-            className={`p-2.5 rounded-xl border text-right transition-all ${
+            className={`min-h-[44px] px-3 rounded-xl border text-right transition-all ${
               subTab === 'sent'
-                ? 'bg-white text-slate-900 border-white shadow-xs'
-                : 'bg-white/10 text-white border-white/15 hover:bg-white/15'
+                ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                : 'bg-[#161b22] text-slate-200 border-slate-700 hover:border-amber-500/40'
             }`}
           >
-            <div className="text-[11px] opacity-80">تقارير الإرسال والمرسلة</div>
-            <div className="font-display font-mono-num text-xl font-bold mt-0.5">
-              {totalSentCount}
-              <span className="text-[11px] font-normal opacity-80 mr-1">
-                ({logs.length} تقرير)
-              </span>
-            </div>
+            <div className="text-[10px] opacity-80">المرسلة والتقارير</div>
+            <div className="font-mono-num text-sm font-bold">{totalSentCount}</div>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('failed')}
-            className={`p-2.5 rounded-xl border text-right transition-all ${
+            className={`min-h-[44px] px-3 rounded-xl border text-right transition-all ${
               subTab === 'failed'
-                ? 'bg-white text-slate-900 border-white shadow-xs'
-                : 'bg-white/10 text-white border-white/15 hover:bg-white/15'
+                ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                : 'bg-[#161b22] text-slate-200 border-slate-700 hover:border-amber-500/40'
             }`}
           >
-            <div className="text-[11px] opacity-80">فشل / بحاجة لرقم</div>
-            <div className="font-display font-mono-num text-xl font-bold mt-0.5">
-              {totalFailedCount}
-            </div>
+            <div className="text-[10px] opacity-80">فشل / بدون رقم</div>
+            <div className="font-mono-num text-sm font-bold">{totalFailedCount}</div>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('templates')}
-            className={`p-2.5 rounded-xl border text-right transition-all ${
+            className={`min-h-[44px] px-3 rounded-xl border text-right transition-all ${
               subTab === 'templates'
-                ? 'bg-white text-slate-900 border-white shadow-xs'
-                : 'bg-white/10 text-white border-white/15 hover:bg-white/15'
+                ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
+                : 'bg-[#161b22] text-slate-200 border-slate-700 hover:border-amber-500/40'
             }`}
           >
-            <div className="text-[11px] opacity-80">القوالب الجاهزة</div>
-            <div className="font-display font-mono-num text-xl font-bold mt-0.5">
-              {allTemplates.length}
-            </div>
+            <div className="text-[10px] opacity-80">القوالب</div>
+            <div className="font-mono-num text-sm font-bold">{allTemplates.length}</div>
           </button>
         </div>
       </div>

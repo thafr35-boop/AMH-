@@ -1737,7 +1737,8 @@ export function computePartyMultiCurrencyStatement(
 
   // Opening balances per currency:
   // If explicit isolated `party.openingBalances` is stored, use it strictly per currency (zero cross-currency leakage).
-  // For legacy parties without `openingBalances`, derive only the base-currency opening balance cleanly.
+  // For legacy parties without `openingBalances`, derive only the base-currency opening balance cleanly,
+  // while ensuring FX fluctuations on foreign-currency settlements never fabricate phantom base-currency openings.
   let openMap: Record<CurrencyCode, number>;
   if (party.openingBalances && typeof party.openingBalances === 'object') {
     openMap = {
@@ -1747,8 +1748,45 @@ export function computePartyMultiCurrencyStatement(
     };
   } else {
     const currentSignedPartyBalance = Number(party.balance) || 0;
+    const currentSignedBalanceCents = toCentsLocal(currentSignedPartyBalance);
+    const rawNetCentsByCur: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
+    let hasForeignMovements = false;
+    for (const m of rawMovements) {
+      rawNetCentsByCur[m.currency] += toCentsLocal(m.debit) - toCentsLocal(m.credit);
+      if (m.currency !== baseCur) {
+        hasForeignMovements = true;
+      }
+    }
+    const currentRateEquivalentCents =
+      toCentsLocal(
+        baseCur === 'YER'
+          ? fromCentsLocal(rawNetCentsByCur.YER)
+          : convertToBase(fromCentsLocal(rawNetCentsByCur.YER), Number(ratesMap.YER) || 1)
+      ) +
+      toCentsLocal(
+        baseCur === 'SAR'
+          ? fromCentsLocal(rawNetCentsByCur.SAR)
+          : convertToBase(fromCentsLocal(rawNetCentsByCur.SAR), Number(ratesMap.SAR) || 1)
+      ) +
+      toCentsLocal(
+        baseCur === 'USD'
+          ? fromCentsLocal(rawNetCentsByCur.USD)
+          : convertToBase(fromCentsLocal(rawNetCentsByCur.USD), Number(ratesMap.USD) || 1)
+      );
+    const zeroWithSettledForeign =
+      hasForeignMovements &&
+      currentSignedBalanceCents === 0 &&
+      rawNetCentsByCur.YER === 0 &&
+      rawNetCentsByCur.SAR === 0 &&
+      rawNetCentsByCur.USD === 0;
+    const explainedByCurrentRates =
+      hasForeignMovements &&
+      Math.abs(currentSignedBalanceCents - currentRateEquivalentCents) <= 50;
+
     const unexplainedBaseOpening =
-      fromCentsLocal(toCentsLocal(currentSignedPartyBalance) - historicalBaseNetEffectCents);
+      zeroWithSettledForeign || explainedByCurrentRates
+        ? 0
+        : fromCentsLocal(currentSignedBalanceCents - historicalBaseNetEffectCents);
 
     openMap = {
       YER:

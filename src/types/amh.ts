@@ -252,8 +252,33 @@ export interface Party {
   smsReminderSimSlot?: 'default' | 'sim1' | 'sim2';
   nextSmsReminderDate?: string;
   lastSmsSentAt?: string;
+  debtReminderIncludeAmount?: boolean;
+  customReminders?: CustomerReminderItem[];
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type CustomerReminderKind = 'call' | 'whatsapp';
+export type CustomerReminderRepeat = 'none' | 'daily' | 'weekly' | 'custom_days';
+
+export interface CustomerReminderItem {
+  id: string;
+  kind: CustomerReminderKind;
+  /** YYYY-MM-DD */
+  date: string;
+  /** HH:MM 24h */
+  time: string;
+  repeat: CustomerReminderRepeat;
+  /** Used when repeat === 'custom_days' (every N days) */
+  repeatDays?: number;
+  /** For WhatsApp reminders: true = include exact balance, false = no monetary figure */
+  includeAmount?: boolean;
+  note?: string;
+  enabled: boolean;
+  snoozedUntilMs?: number;
+  lastFiredAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface Product {
@@ -587,6 +612,10 @@ export interface AutoScheduleSettings {
   whatsappSendTime: string;
   whatsappChannel: 'whatsapp' | 'whatsapp_business';
   whatsappDelaySec: number;
+  whatsappIncludeAmount?: boolean;
+  whatsappRepeatMode?: 'daily' | 'weekly_days' | 'every_x_days';
+  whatsappRepeatWeekDays?: number[];
+  whatsappRepeatEveryDays?: number;
   omarEnabled: boolean;
   omarSendTime: string;
   omarRecipientPhone: string;
@@ -610,6 +639,10 @@ export const DEFAULT_AUTO_SCHEDULE_SETTINGS: AutoScheduleSettings = {
   whatsappSendTime: '19:00',
   whatsappChannel: 'whatsapp',
   whatsappDelaySec: 6,
+  whatsappIncludeAmount: true,
+  whatsappRepeatMode: 'daily',
+  whatsappRepeatWeekDays: [6, 0, 1, 2, 3, 4],
+  whatsappRepeatEveryDays: 1,
   omarEnabled: true,
   omarSendTime: '20:00',
   omarRecipientPhone: '777853253',
@@ -650,6 +683,26 @@ export function normalizeAutoScheduleSettings(
     whatsappDelaySec: Number.isFinite(delayNum)
       ? Math.min(120, Math.max(1, Math.round(delayNum)))
       : fallback.whatsappDelaySec,
+    whatsappIncludeAmount:
+      typeof src.whatsappIncludeAmount === 'boolean'
+        ? src.whatsappIncludeAmount
+        : fallback.whatsappIncludeAmount !== false,
+    whatsappRepeatMode:
+      src.whatsappRepeatMode === 'weekly_days' || src.whatsappRepeatMode === 'every_x_days'
+        ? src.whatsappRepeatMode
+        : 'daily',
+    whatsappRepeatWeekDays: Array.isArray(src.whatsappRepeatWeekDays)
+      ? Array.from(
+          new Set(
+            src.whatsappRepeatWeekDays
+              .map((d) => Number(d))
+              .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+          )
+        )
+      : fallback.whatsappRepeatWeekDays || [6, 0, 1, 2, 3, 4],
+    whatsappRepeatEveryDays: Number.isFinite(Number(src.whatsappRepeatEveryDays))
+      ? Math.min(90, Math.max(1, Math.round(Number(src.whatsappRepeatEveryDays))))
+      : fallback.whatsappRepeatEveryDays || 1,
     omarEnabled: typeof src.omarEnabled === 'boolean' ? src.omarEnabled : fallback.omarEnabled,
     omarSendTime: sanitizeScheduleTimeStr(src.omarSendTime, fallback.omarSendTime),
     omarRecipientPhone:
@@ -777,7 +830,7 @@ export interface DailyAutoExpenseRule {
 }
 
 export type BackupTriggerType = 'auto_daily' | 'manual' | 'pre_restore';
-export type BackupRestoreMode = 'smart_merge' | 'replace';
+export type BackupRestoreMode = 'smart_merge' | 'replace' | 'replace_verbatim';
 
 export interface RestoreWorkspaceStats {
   mode: BackupRestoreMode;
@@ -1308,7 +1361,7 @@ export const DEBT_CHANNEL_LABELS: Record<DebtReminderChannel, string> = {
   both: 'واتساب + رسائل نصية',
 };
 
-export const LATEST_APP_VERSION = '2.46.5';
+export const LATEST_APP_VERSION = '2.51.0';
 
 function getRuntimeLiveAppVersion(): string {
   try {
@@ -1342,6 +1395,42 @@ export function resolveLatestAppVersion(stored?: string): string {
 }
 
 export const BUILTIN_APP_UPDATES: AppUpdateEntry[] = [
+  {
+    id: 'upd-2510',
+    version: '2.51.0',
+    date: '2026-12-26',
+    title: 'توحيد السيرفر للكمبيوتر والهاتف + استعادة النسخ عبر البلوتوث و Google Drive + عرض كل حركات النظام في الـ APK',
+    details:
+      '• قفل الكمبيوتر (EXE) والهاتف (APK) على نفس سيرفر البيانات الموحد ومزامنة حية عبر Relay المضغوط بدون الاعتماد على حصة Firestore.\n• تفعيل استعادة النسخ الاحتياطية (.json.gz و .json) بحذافيرها 100% من مجلد «محاسب AMH» في Google Drive ومن ملفات الهاتف المستلمة عبر البلوتوث أو واتساب أو التنزيلات (حتى بدون إنترنت) مع حساب فوري للأرصدة بدقة 0.00.\n• إظهار كل حركات النظام في تطبيق الأندرويد (مبيعات، مشتريات، مرتجع، قبض، صرف، تحويل، افتتاحي، صيانة، أقساط) مع شاشة تفاصيل كاملة، وتعديل آمن للسندات بتأكيد الخطر، وتحسين ثبات إغلاق الويندوز EXE وتجديد واتساب التلقائي.',
+    target: 'all',
+  },
+  {
+    id: 'upd-2500',
+    version: '2.50.0',
+    date: '2026-12-25',
+    title: 'تغليف ويندوز EXE مستقل 100% + تخزين دائم موحّد + إصلاح جذري لرفع Google Drive والتنظيف الذكي',
+    details:
+      '• تحويل برنامج AMH للمحاسبة إلى نافذة ويندوز مستقلة بالكامل (Win32 + WebView2 بأيقونة AMH وهوية شريط المهام وخلفية #0B0D11 بدون أدوات متصفح أو قوائم DevTools أو نوافذ تأكيد المغادرة) مع ضبط حدود النافذة تلقائياً داخل مساحة الشاشة.\n• توحيد التخزين الدائم وملف WebView2 والنسخ الاحتياطية المضغوطة (.json.gz) داخل %LOCALAPPDATA%\\AMH-Accounting\\Data مع ترحيل آمن وغير تدميري من المسارات السابقة وحفظ فوري عند إغلاق البرنامج عبر keepalive/sendBeacon.\n• إضافة نقطة /oauth-callback للعودة السلسة من متصفح Google، وفصل رفع النسخ إلى مجلد «محاسب AMH» على Google Drive تماماً عن حصة Firestore ووضع السحابة، مع منع مسح الرمز الصالح وتفعيل التنظيف الذكي (24 ساعية + 14 يومية + شهرية مع حماية _PINNED_).',
+    target: 'all',
+  },
+  {
+    id: 'upd-2490',
+    version: '2.49.0',
+    date: '2026-12-25',
+    title: 'تبويبات وواجهات مدمجة 100% في تطبيق الويندوز EXE + مزامنة البيانات فقط سحابياً + إصلاح جذري لربط Google و Drive',
+    details:
+      '• تضمين كافة التبويبات والواجهات والأصول والخطوط محلياً بنسبة 100% داخل حزمة Windows EXE (تشغيل لحظي بدون أي جلب للصفحات من الخادم)، مع حصر حركة الشبكة في مزامنة البيانات المضغوطة فقط وبث SSE فوري بدون تقطيع (/api/sync/events و /api/relay/events).\n• إصلاح شامل لربط حساب Google و Google Drive («محاسب AMH») داخل نسخة الكمبيوتر عبر جسر المتصفح الخارجي وحفظ حالة الرمز وتجديده صامتاً قبل الانتهاء بـ 10 دقائق مع إعادة محاولة تلقائية عند 401/403 ومنع عودة التركيز الخاطئ لتبويب المتصفح.\n• توحيد أناقة ووضوح شاشات تسجيل الدخول والجسر السحابي بنظام Obsidian-Gold Pro بدون تنافر لوني مع رسائل تشخيصية عربية واضحة وزر إعادة محاولة مباشر.',
+    target: 'all',
+  },
+  {
+    id: 'upd-2480',
+    version: '2.48.0',
+    date: '2026-12-25',
+    title: 'التصميم التنفيذي Obsidian-Gold Pro + شريط جانبي ذكي ولوحة أوامر Ctrl+K وغلاف Windows 11 أصلي',
+    details:
+      '• ترقية غلاف تطبيق Windows EXE ليعمل بشاشة ترحيب فورية وتنسيق داكن أصلي في Windows 11 بدون أي وميض أبيض مع حفظ موضع وحجم النافذة ودعم دقة العرض العالية PerMonitorV2 وتسريع GPU.\n• اعتماد نظام التصميم Obsidian-Gold Pro (#0B0D11 / #12161F / #D4AF37) مع محاذاة الأرقام الدقيقة tabular-nums وترويسات الجداول الثابتة وتأثيرات التحميل والتنبيهات السريعة.\n• إضافة الشريط الجانبي القابل للطي على سطح المكتب، شريط الحالة السفلي الحي، ولوحة الأوامر السريعة Ctrl+K للتنقل الفوري والبحث عن العملاء والموردين والأصناف.\n• دعم كامل لإغلاق النوافذ المنبثقة والمعاينات عبر مفتاح Esc مع الحفاظ على جميع اختصارات F1–F12.',
+    target: 'all',
+  },
   {
     id: 'upd-2465',
     version: '2.46.5',

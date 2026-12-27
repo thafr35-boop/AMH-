@@ -16,6 +16,8 @@ export interface SendConfirmationRequest {
   previewText: string;
   attachmentLabel?: string;
   isAutomatic?: boolean;
+  /** Only scheduled messages show the pre-send confirmation modal ("نعم / لا"). All other notifications send silently. */
+  isScheduled?: boolean;
   dedupeKey?: string;
 }
 
@@ -47,10 +49,16 @@ function notifyListeners(): void {
 }
 
 /**
- * Prompts the user via the unified AMH Pre-Send React modal ("هل تريد الإرسال؟ نعم / لا").
- * Fail-closed: returns `false` if no UI listener is mounted or if the user clicks "لا، إلغاء" / closes the modal.
+ * Prompts the user via the unified AMH Pre-Send React modal ("هل تريد الإرسال؟ نعم / لا")
+ * strictly for scheduled messages (`isScheduled: true`).
+ * All other notifications (inputs/outputs, vouchers, invoices, returns, immediate sends)
+ * are auto-approved silently without interrupting the user.
+ * Fail-closed for scheduled messages: returns `false` if no UI listener is mounted or if cancelled.
  */
 export function requestSendConfirmation(request: SendConfirmationRequest): Promise<boolean> {
+  if (request.isScheduled !== true) {
+    return Promise.resolve(true);
+  }
   if (typeof window === 'undefined' || listeners.size === 0) {
     return Promise.resolve(false);
   }

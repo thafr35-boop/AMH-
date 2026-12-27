@@ -10,12 +10,14 @@ import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@goo
 import {
   connectBackgroundWhatsApp,
   disconnectBackgroundWhatsApp,
+  flushAllWhatsAppSessionsToCloud,
   getBackgroundWhatsAppDebugInfo,
   getBackgroundWhatsAppStatus,
   getSmartGroupBotStatus,
   linkSmartGroupBot,
   listParticipatingWhatsAppGroups,
   prewarmSavedWhatsAppSessions,
+  refreshFirebaseIdToken,
   registerSmartGroupMessageHandler,
   sendBackgroundWhatsAppBatch,
   sendBackgroundWhatsAppDocument,
@@ -25,6 +27,7 @@ import {
   sendSmartGroupMessage,
   syncSmartGroupBotSnapshot,
   testSmartGroupBotReply,
+  updateSessionAuthTokens,
   verifyFirebaseBearerToken,
 } from './server/whatsappBackgroundService.ts';
 import { patchExeWithLiveOrigin } from './server/windowsSetupBuilder.ts';
@@ -48,6 +51,7 @@ import {
   resolvePeerRole,
   saveRelayUnifiedBackup,
   subscribeSyncRelaySse,
+  upsertAutoSendSettingsRelayOp,
   upsertMobileVoucherRelayOp,
   type SyncRelayIncomingOp,
 } from './server/syncRelayService.ts';
@@ -872,7 +876,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Content-Encoding, Accept, Authorization, Cache-Control, Last-Event-ID, X-AMH-UID, X-AMH-Key, X-AMH-Poll-Secret'
+        'Content-Type, Content-Encoding, Accept, Authorization, Cache-Control, Last-Event-ID, X-AMH-UID, X-AMH-Key, X-AMH-Poll-Secret, X-AMH-Refresh-Token'
       );
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
       if (req.method === 'OPTIONS') {
@@ -977,7 +981,7 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    let liveVersion = '2.46.5';
+    let liveVersion = '2.51.0';
     try {
       const metaPath = path.resolve(process.cwd(), 'version-meta.json');
       if (fs.existsSync(metaPath)) {
@@ -1037,6 +1041,7 @@ async function startServer() {
     idToken?: string;
     accessToken?: string;
     email?: string;
+    expiresInSec?: number;
   }
 
   const AUTH_BRIDGE_TTL_MS = 5 * 60 * 1000;
@@ -1125,11 +1130,17 @@ async function startServer() {
       idToken?: unknown;
       accessToken?: unknown;
       email?: unknown;
+      expiresInSec?: unknown;
     };
     const sid = typeof body.sid === 'string' ? body.sid.trim() : '';
     const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
     const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
     const email = typeof body.email === 'string' ? body.email.trim().slice(0, 200) : '';
+    const rawExpires = Number(body.expiresInSec);
+    const expiresInSec =
+      Number.isFinite(rawExpires) && rawExpires > 60 && rawExpires <= 86400
+        ? Math.floor(rawExpires)
+        : 3600;
 
     if (!/^[a-f0-9]{32,64}$/i.test(sid)) {
       res.status(400).json({ error: 'معرّف الجلسة غير صالح.' });
@@ -1155,6 +1166,7 @@ async function startServer() {
     entry.idToken = idToken;
     entry.accessToken = accessToken;
     entry.email = email;
+    entry.expiresInSec = expiresInSec;
     res.json({ ok: true });
   });
 
@@ -1199,6 +1211,7 @@ async function startServer() {
       idToken: entry.idToken || '',
       accessToken: entry.accessToken || '',
       email: entry.email || '',
+      expiresInSec: entry.expiresInSec || 3600,
     };
     authBridgeSessions.delete(sid);
     res.json(payload);
@@ -1211,8 +1224,35 @@ async function startServer() {
     req: express.Request,
     res: express.Response
   ): Promise<{ uid: string; email: string; idToken: string } | null> => {
-    const user = await verifyFirebaseBearerToken(req.headers.authorization);
+    const rawRefresh =
+      typeof req.headers['x-amh-refresh-token'] === 'string'
+        ? req.headers['x-amh-refresh-token'].trim()
+        : '';
+    const validRefresh = rawRefresh.length >= 20 && rawRefresh.length <= 4096 ? rawRefresh : '';
+
+    let user = await verifyFirebaseBearerToken(req.headers.authorization);
+    let refreshedTokenValue: string | null = null;
+    let refreshedExpSec: number | undefined;
+
+    if (!user && validRefresh) {
+      const refreshed = await refreshFirebaseIdToken(validRefresh);
+      if (refreshed?.idToken) {
+        const reVerified = await verifyFirebaseBearerToken(`Bearer ${refreshed.idToken}`);
+        if (reVerified) {
+          user = reVerified;
+          refreshedTokenValue = refreshed.refreshToken;
+          refreshedExpSec = refreshed.expiresInSec;
+        }
+      }
+    }
+
     if (user) {
+      updateSessionAuthTokens(
+        user.uid,
+        user.idToken,
+        refreshedTokenValue || validRefresh || null,
+        refreshedExpSec
+      );
       return user;
     }
     res.status(401).json({
@@ -3741,6 +3781,69 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
     }
   });
 
+  // Safe Auto-Send & Customer Reminder Preferences endpoint (Mobile -> PC):
+  // Pushes ONLY `autoSchedule` and per-customer reminder preferences, never touches financial records.
+  app.post('/api/relay/auto-send-settings', async (req, res) => {
+    const authCtx = await verifyRelayOrBackupAuth(req);
+    if (!authCtx) {
+      res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: valid Firebase ID token or X-AMH-Key required.',
+      });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        deviceId?: string;
+        platform?: string;
+        deviceName?: string;
+        updatedAtMs?: number;
+        autoSchedule?: Record<string, unknown>;
+        partyUpdates?: Array<{
+          id: string;
+          debtReminderEnabled?: boolean;
+          debtReminderIncludeAmount?: boolean;
+          debtReminderFrequency?: string;
+          debtReminderChannel?: string;
+          debtNotifyStaff?: boolean;
+          nextReminderDate?: string;
+          lastReminderSentAt?: string;
+          debtReminderNote?: string;
+          smsReminderEnabled?: boolean;
+          smsReminderFrequency?: string;
+          smsReminderSimSlot?: string;
+          nextSmsReminderDate?: string;
+          lastSmsSentAt?: string;
+          customReminders?: unknown[];
+          updatedAtMs?: number;
+        }>;
+      };
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+      const result = upsertAutoSendSettingsRelayOp({
+        uid: authCtx.uid,
+        sourceDeviceId: typeof body.deviceId === 'string' ? body.deviceId : '',
+        sourcePlatform: typeof body.platform === 'string' ? body.platform : 'apk',
+        sourceDeviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+        userAgent,
+        autoSchedule:
+          body.autoSchedule && typeof body.autoSchedule === 'object' ? body.autoSchedule : undefined,
+        partyUpdates: Array.isArray(body.partyUpdates) ? body.partyUpdates : undefined,
+        updatedAtMs: typeof body.updatedAtMs === 'number' ? body.updatedAtMs : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Auto-send settings sync failed',
+      });
+    }
+  });
+
   app.post('/api/relay/replace-snapshot', async (req, res) => {
     const authCtx = await verifyRelayOrBackupAuth(req);
     if (!authCtx) {
@@ -4671,6 +4774,21 @@ ${JSON.stringify(compactContext).slice(0, 14000)}`;
     console.log(`AMH Accounting server running on http://0.0.0.0:${PORT}`);
     prewarmSavedWhatsAppSessions();
   });
+
+  let shuttingDown = false;
+  const handleGracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[AMH Server] Received ${signal} — flushing WhatsApp sessions to cloud...`);
+    void flushAllWhatsAppSessionsToCloud(3500)
+      .catch(() => {})
+      .finally(() => {
+        httpServer.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 4000).unref();
+      });
+  };
+  process.once('SIGTERM', () => handleGracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => handleGracefulShutdown('SIGINT'));
 }
 
 process.on('unhandledRejection', (reason) => {

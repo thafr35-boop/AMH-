@@ -62,11 +62,6 @@ function normNo(val: unknown): string {
     .toUpperCase();
 }
 
-function normPhone(val: unknown): string {
-  const digits = String(val ?? '').replace(/\D/g, '');
-  if (digits.length >= 9) return digits.slice(-9);
-  return digits;
-}
 
 function approxEqual(a: unknown, b: unknown, eps = 0.02): boolean {
   const na = Number(a) || 0;
@@ -412,32 +407,21 @@ export function deduplicateAndMergeWorkspaceBackup(params: {
     }
   }
 
-  // 2. Parties (deduplicate by id, phone, or normalized name+type, and keep mergedPartyIdMap)
+  // 2. Parties (deduplicate strictly by exact id — never silently merge/drop distinct accounts sharing a phone or name)
   const partyList: Party[] = [];
   const partyById = new Map<string, Party>();
-  const partyByPhone = new Map<string, Party>();
-  const partyByNameType = new Map<string, Party>();
   const mergedPartyIdMap = new Map<string, string>();
   const existingComputerPartyIds = new Set<string>();
   const obsoletePartyIds = new Set<string>();
 
   const registerPartyKeys = (p: Party) => {
     partyById.set(p.id, p);
-    const ph = normPhone(p.phone);
-    if (ph.length >= 7 && !partyByPhone.has(ph)) partyByPhone.set(ph, p);
-    const nt = `${normText(p.name)}|${p.partyType || 'customer'}`;
-    if (normText(p.name) && !partyByNameType.has(nt)) partyByNameType.set(nt, p);
   };
 
   for (const p of baseParties) {
     const id = p.id || makeId('pty');
     const rec: Party = { ...p, id, ownerId };
-    const ph = normPhone(rec.phone);
-    const nt = `${normText(rec.name)}|${rec.partyType || 'customer'}`;
-    const dup =
-      partyById.get(id) ||
-      (ph.length >= 7 ? partyByPhone.get(ph) : undefined) ||
-      (normText(rec.name) ? partyByNameType.get(nt) : undefined);
+    const dup = partyById.get(id);
     if (dup) {
       mergedPartyIdMap.set(id, dup.id);
       obsoletePartyIds.add(id);
@@ -451,12 +435,7 @@ export function deduplicateAndMergeWorkspaceBackup(params: {
 
   for (const rawP of incoming.parties || []) {
     const incId = rawP.id || makeId('pty');
-    const ph = normPhone(rawP.phone);
-    const nt = `${normText(rawP.name)}|${rawP.partyType || 'customer'}`;
-    const dup =
-      partyById.get(incId) ||
-      (ph.length >= 7 ? partyByPhone.get(ph) : undefined) ||
-      (normText(rawP.name) ? partyByNameType.get(nt) : undefined);
+    const dup = partyById.get(incId);
     if (dup) {
       mergedPartyIdMap.set(incId, dup.id);
       if (!dup.phone && rawP.phone) dup.phone = rawP.phone;
