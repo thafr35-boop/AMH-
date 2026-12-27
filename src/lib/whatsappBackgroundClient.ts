@@ -43,8 +43,15 @@ const DEFAULT_STATUS: BackgroundWaStatus = {
 
 const STRICT_BG_ONLY_STORAGE_KEY = 'amh_strict_bg_wa_only_v1';
 const LAST_WA_HINT_STORAGE_KEY = 'amh_bg_wa_last_hint_v1';
+const ENV_WA_CLOUD_ORIGIN =
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env?.VITE_AMH_CLOUD_ORIGIN === 'string'
+    ? import.meta.env.VITE_AMH_CLOUD_ORIGIN.trim().replace(/\/+$/, '')
+    : '';
 const FALLBACK_REMOTE_ORIGIN =
-  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+  ENV_WA_CLOUD_ORIGIN && /^https:\/\//i.test(ENV_WA_CLOUD_ORIGIN)
+    ? ENV_WA_CLOUD_ORIGIN
+    : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
 const KEEPALIVE_INTERVAL_MS = 35_000;
 const RESUME_THROTTLE_MS = 6_000;
 export const OPEN_BG_WA_LINKER_EVENT = 'amh-open-bg-wa-linker';
@@ -106,7 +113,7 @@ let consecutiveStatusFailures = 0;
 let connectingStartedClientAt = 0;
 
 const WA_AUTH_GATE_ERROR =
-  'الخادم السحابي المربوط هو رابط معاينة محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز أو الأندرويد. يرجى نشر التطبيق أولاً (Publish) ثم تثبيت النسخة المحدثة أو ربط واتساب من الرابط المنشور العام.';
+  'الرابط السحابي الحالي محمي ببوابة معاينة AI Studio ولا يسمح بالربط المباشر من APK/EXE. احتفظ بالتطبيق المثبّت من GitHub وأضف رابط الخادم المنشور العام في إعدادات «رابط الخادم السحابي» أو في متغير AMH_CLOUD_URL على GitHub.';
 
 function applyStatusFailure(errorMessage: string, forceStopSpinner = false): BackgroundWaStatus {
   consecutiveStatusFailures += 1;

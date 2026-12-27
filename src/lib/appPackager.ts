@@ -8,11 +8,18 @@ function computeAndroidVersionCode(semver: string): number {
   return Math.max(1, maj * 10000 + min * 100 + pat);
 }
 
-export const PERMANENT_SHARED_APP_URL =
-  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+const ENV_CLOUD_ORIGIN =
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env?.VITE_AMH_CLOUD_ORIGIN === 'string'
+    ? import.meta.env.VITE_AMH_CLOUD_ORIGIN.trim().replace(/\/+$/, '')
+    : '';
 
-export const AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN =
-  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+export const PERMANENT_SHARED_APP_URL =
+  ENV_CLOUD_ORIGIN && /^https:\/\//i.test(ENV_CLOUD_ORIGIN)
+    ? ENV_CLOUD_ORIGIN
+    : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+
+export const AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN = PERMANENT_SHARED_APP_URL;
 
 export const DEFAULT_DIRECT_APK_PATH = '/downloads/AMH-Accounting.apk';
 export const DEFAULT_DIRECT_EXE_PATH = '/downloads/AMH-Accounting-Setup.exe';

@@ -68,6 +68,7 @@ jobs:
       - name: Build production Web UI
         env:
           AMH_SKIP_AUTO_BUMP: '1'
+          VITE_AMH_CLOUD_ORIGIN: ${{ vars.AMH_CLOUD_URL || secrets.AMH_CLOUD_URL || '' }}
         run: bun run build
 
       - name: Compile fresh Android APKs
