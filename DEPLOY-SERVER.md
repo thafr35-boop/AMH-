@@ -13,7 +13,8 @@
 3. اختر مستودع **AMH** واضغط **Apply** (سيقرأ ملف `render.yaml` تلقائياً).
 4. بعد انتهاء البناء ستحصل على رابط عام مثل:
    `https://amh-accounting-server.onrender.com`
-5. *(اختياري)* أضف `GEMINI_API_KEY` في إعدادات Environment داخل Render لتفعيل مميزات الذكاء الاصطناعي.
+5. افتح Firebase Console ← **Authentication → Settings → Authorized domains** وأضف نطاق خادمك الجديد (مثل `amh-accounting-server.onrender.com`) ليعمل تسجيل الدخول بحساب Google بدون خطأ `unauthorized-domain`.
+6. *(اختياري)* أضف `GEMINI_API_KEY` في إعدادات Environment داخل Render لتفعيل مميزات الذكاء الاصطناعي.
 
 *(البديل: يعمل نفس ملف `Dockerfile` مباشرة على **Railway** أو **Google Cloud Run**.)*
 

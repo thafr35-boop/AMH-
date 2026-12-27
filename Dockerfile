@@ -20,8 +20,8 @@ ENV NODE_ENV=production
 ENV PORT=3000
 ENV AMH_AUTO_BUMP=0
 
-# Build the production web bundle served by server.ts
-RUN npm run build
+# Build the production web bundle and fresh Windows Setup EXE served by server.ts
+RUN npm run build && ./node_modules/.bin/tsx scripts/build-windows-exe.ts
 
 # Ensure persistent WhatsApp & Sync Relay state directories exist
 RUN mkdir -p /app/.amh-wa-sessions /app/.amh-sync-relay
