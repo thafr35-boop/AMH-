@@ -18,8 +18,10 @@
 namespace amh {
 
 static constexpr const char* kAmhCppVersion = "2.51.0";
-static constexpr const char* kPermanentProdOrigin =
-    "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
+#ifndef AMH_DEFAULT_CLOUD_ORIGIN
+#define AMH_DEFAULT_CLOUD_ORIGIN "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app"
+#endif
+static constexpr const char* kPermanentProdOrigin = AMH_DEFAULT_CLOUD_ORIGIN;
 
 static std::string SanitizeCloudOriginUtf8(std::string raw) {
   while (!raw.empty() && raw.back() == '/') raw.pop_back();
@@ -1231,7 +1233,7 @@ void LocalHttpServer::ProxyApiRequest(
         locLow.find("accounts.google.com") != std::string::npos ||
         locLow.find("aistudio.google.com") != std::string::npos) {
       WriteHttpResponseStr(clientSock, 502, "Bad Gateway", "application/json; charset=utf-8",
-        "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}",
+        "{\"ok\":false,\"authGate\":true,\"error\":\"الرابط السحابي الحالي هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز. احتفظ بالتطبيق المثبّت من GitHub، وانشر التطبيق مرة واحدة من زر Publish ثم الصق الرابط العام المنشور في الخانة أدناه واضغط «حفظ وتحديث الآن» (أو أضفه في متغير AMH_CLOUD_URL على GitHub).\"}",
         "no-store");
       return;
     }

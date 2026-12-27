@@ -6,8 +6,10 @@ import {
   APP_VERSION_SHORT,
   buildWindowsSetupInstallerExe,
   computePeChecksum,
+  FIXED_ORIGIN_PLACEHOLDER,
   LOCAL_EMBEDDED_APP_URL,
   patchExeWithLiveOrigin,
+  resolveConfiguredCloudOrigin,
 } from '../server/windowsSetupBuilder.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,8 +40,14 @@ async function main() {
   const distIndex = path.join(ROOT_DIR, 'dist', 'index.html');
   assert(fs.existsSync(distIndex), 'dist/index.html not found! Run `npm run build` first.');
 
-  console.log('Building self-contained Windows Desktop Setup Installer (AMH-Accounting-Setup.exe)...');
-  const { setupExe, launcherExe } = await buildWindowsSetupInstallerExe();
+  const targetCloudOrigin = resolveConfiguredCloudOrigin();
+  const isCustomPublicOrigin = targetCloudOrigin !== FIXED_ORIGIN_PLACEHOLDER;
+  console.log(
+    isCustomPublicOrigin
+      ? `Building self-contained Windows Desktop Setup Installer (AMH-Accounting-Setup.exe) bound to public cloud origin: ${targetCloudOrigin}`
+      : 'Building self-contained Windows Desktop Setup Installer (AMH-Accounting-Setup.exe) with default placeholder origin (set AMH_CLOUD_URL to bind a published public URL)...'
+  );
+  const { setupExe, launcherExe } = await buildWindowsSetupInstallerExe(targetCloudOrigin);
 
   // 1. Verify PE headers & checksums
   verifyPeHeaderAndChecksum(setupExe, 'AMH-Accounting-Setup.exe');
@@ -198,17 +206,29 @@ async function main() {
     'bridge/bridge.ps1 still contains the virtual-printer fallback bug ($m = $names[0])!'
   );
 
-  // 6. Test runtime origin patching
-  const patchedTest = patchExeWithLiveOrigin(setupExe, 'https://amh-erp-live.example.com');
-  verifyPeHeaderAndChecksum(patchedTest, 'Patched AMH-Accounting-Setup.exe');
+  // Verify embedded app-config.json contains the resolved cloudOrigin
+  const appConfigJson = JSON.parse(await zip.files['app-config.json'].async('string')) as {
+    cloudOrigin?: string;
+    version?: string;
+  };
   assert(
-    patchedTest.includes(Buffer.from('https://amh-erp-live.example.com', 'utf8')),
-    'Runtime ASCII origin patching failed'
+    appConfigJson.cloudOrigin === targetCloudOrigin,
+    `Embedded app-config.json cloudOrigin mismatch: expected ${targetCloudOrigin}, got ${appConfigJson.cloudOrigin}`
   );
-  assert(
-    !patchedTest.toString('utf16le').includes('autosync=1   '),
-    'Patched EXE introduced space-padded UTF-16LE URL'
-  );
+
+  // 6. Test runtime origin patching when built with the fixed placeholder slot
+  if (!isCustomPublicOrigin) {
+    const patchedTest = patchExeWithLiveOrigin(setupExe, 'https://amh-erp-live.example.com');
+    verifyPeHeaderAndChecksum(patchedTest, 'Patched AMH-Accounting-Setup.exe');
+    assert(
+      patchedTest.includes(Buffer.from('https://amh-erp-live.example.com', 'utf8')),
+      'Runtime ASCII origin patching failed'
+    );
+    assert(
+      !patchedTest.toString('utf16le').includes('autosync=1   '),
+      'Patched EXE introduced space-padded UTF-16LE URL'
+    );
+  }
 
   // 7. Write outputs to public/downloads/ and dist/downloads/
   const outDirs = [

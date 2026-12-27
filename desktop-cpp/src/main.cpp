@@ -193,8 +193,10 @@ std::string ReadSmallUtf8File(const std::wstring& p) {
 }
 
 std::string ReadCloudOriginFromConfig(const std::wstring& cfgPath) {
-  static const char* kProdOrigin =
-      "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app";
+#ifndef AMH_DEFAULT_CLOUD_ORIGIN
+#define AMH_DEFAULT_CLOUD_ORIGIN "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app"
+#endif
+  static const char* kProdOrigin = AMH_DEFAULT_CLOUD_ORIGIN;
   std::string raw = ReadSmallUtf8File(cfgPath);
   std::string needle = "\"cloudOrigin\"";
   size_t pos = raw.find(needle);

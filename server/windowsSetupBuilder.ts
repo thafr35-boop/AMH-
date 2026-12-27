@@ -48,6 +48,24 @@ export const FIXED_ORIGIN_PLACEHOLDER =
 export const ORIGIN_SLOT_CHAR_LEN = 160; // Fixed 160 chars so runtime origin patching never changes offsets
 const UTF16_FALLBACK_SLOT_CHARS = ORIGIN_SLOT_CHAR_LEN + 48; // Null-padded UTF-16LE slot (zero trailing spaces)
 
+export function resolveConfiguredCloudOrigin(): string {
+  const raw = (
+    process.env.VITE_AMH_CLOUD_ORIGIN ||
+    process.env.AMH_CLOUD_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (
+    raw &&
+    /^https:\/\//i.test(raw) &&
+    !/ais-dev-|localhost|127\.0\.0\.1|0\.0\.0\.0|amh-studio-/i.test(raw)
+  ) {
+    return raw;
+  }
+  return FIXED_ORIGIN_PLACEHOLDER;
+}
+
 function alignUp(val: number, align: number): number {
   return Math.ceil(val / align) * align;
 }
@@ -970,7 +988,7 @@ function buildSetupWizardPs1(cloudOrigin: string): Buffer {
 $ErrorActionPreference = "SilentlyContinue"
 $CloudOriginSlot = "${paddedOrigin}"
 $CloudOrigin = $CloudOriginSlot.Trim()
-if (-not $CloudOrigin) { $CloudOrigin = "${FIXED_ORIGIN_PLACEHOLDER}" }
+if (-not $CloudOrigin) { $CloudOrigin = "${(cloudOrigin || FIXED_ORIGIN_PLACEHOLDER).trim().replace(/\/+$/, '')}" }
 $LocalUiOrigin = "${LOCAL_UI_ORIGIN}"
 $IsInstalledControlCenter = Test-Path (Join-Path $PSScriptRoot "local-server.ps1")
 $LocalExistingCfg = Join-Path $PSScriptRoot "app-config.json"
@@ -997,7 +1015,7 @@ function Normalize-CloudOrigin([string]$RawUrl) {
   if (-not $u) { $u = $CloudOrigin }
   if ($u -notmatch '^https?://') { $u = "https://" + $u }
   if ($u -match 'ais-dev-|localhost|127\.0\.0\.1|amh-studio-') {
-    $u = "${FIXED_ORIGIN_PLACEHOLDER}"
+    $u = $CloudOrigin
   }
   return $u
 }
@@ -2285,12 +2303,13 @@ $srv.Run()
  * live locally inside the installed desktop folder and run on `http://localhost:45731` (IPv4 + IPv6).
  * Only business data syncs with Firebase Firestore, while `/api/*` requests proxy transparently to `cloudOrigin`.
  */
-function buildLocalEmbeddedUiServerFiles(): {
+function buildLocalEmbeddedUiServerFiles(cloudOrigin = FIXED_ORIGIN_PLACEHOLDER): {
   localServerPs1: Buffer;
   startLocalServerVbs: Buffer;
   launchAmhPs1: Buffer;
   launchAmhVbs: Buffer;
 } {
+  const safeDefaultOrigin = (cloudOrigin || FIXED_ORIGIN_PLACEHOLDER).trim().replace(/\/+$/, '');
   const localServerPs1Str = String.raw`# AMH Accounting ERP - High-Speed Multi-Threaded Embedded Desktop UI + Native Printer Server v${APP_VERSION_SHORT}
 $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.Drawing
@@ -2894,7 +2913,7 @@ public class AMHLocalUiServer {
     string u = (raw ?? "").Trim().TrimEnd('/');
     if (string.IsNullOrEmpty(u) || !u.StartsWith("http", StringComparison.OrdinalIgnoreCase) ||
         Regex.IsMatch(u, @"ais-dev-|localhost|127\.0\.0\.1|amh-studio-", RegexOptions.IgnoreCase)) {
-      return "${FIXED_ORIGIN_PLACEHOLDER}";
+      return "${safeDefaultOrigin}";
     }
     return u;
   }
@@ -3911,7 +3930,7 @@ public class AMHLocalUiServer {
             loc.IndexOf("accounts.google.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
             loc.IndexOf("aistudio.google.com", StringComparison.OrdinalIgnoreCase) >= 0;
           string gateMsg = isAuthGateRedirect
-            ? "{\"ok\":false,\"authGate\":true,\"error\":\"رابط الخادم السحابي المربوط بالبرنامج هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز بدون نشر عام. يرجى نشر التطبيق أولاً من زر Publish ثم إعادة تحميل النسخة من الرابط المنشور العام.\"}"
+            ? "{\"ok\":false,\"authGate\":true,\"error\":\"الرابط السحابي الحالي هو رابط معاينة خاص محمي بـ AI Studio ولا يسمح بالربط المباشر من تطبيق الويندوز. احتفظ بالتطبيق المثبّت من GitHub، وانشر التطبيق مرة واحدة من زر Publish ثم الصق الرابط العام المنشور في الخانة أدناه واضغط «حفظ وتحديث الآن» (أو أضفه في متغير AMH_CLOUD_URL على GitHub).\"}"
             : "{\"ok\":false,\"error\":\"تم توجيه طلب الخادم السحابي إلى صفحة غير متوقعة — يرجى التحقق من رابط النشر العام.\"}";
           WriteBytes(stream, 502, "Bad Gateway", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(gateMsg), "no-store", false);
           return;
@@ -4019,7 +4038,7 @@ if (-not (Test-Path $CfgPath)) {
       publisher = "AMH Accounting Systems"
       version = "${APP_VERSION_SHORT}"
       mode = "self-contained-embedded"
-      cloudOrigin = "${FIXED_ORIGIN_PLACEHOLDER}"
+      cloudOrigin = "${safeDefaultOrigin}"
       localUiOrigin = "${LOCAL_UI_ORIGIN}"
       bixolonPrintBridgeOrigin = "http://127.0.0.1:${PRINT_BRIDGE_PORT}"
       cloudAutoSync = $true
@@ -4312,7 +4331,7 @@ async function buildFullEmbeddedBundleZip(
   zip.file('bridge/start-bridge.vbs', bridge.startBridgeVbs);
 
   // 3. Multi-Threaded Local Embedded UI Server (port 45731) + Smart Desktop Launcher + Control Center
-  const localSrv = buildLocalEmbeddedUiServerFiles();
+  const localSrv = buildLocalEmbeddedUiServerFiles(cloudOrigin);
   zip.file('local-server.ps1', localSrv.localServerPs1);
   zip.file('start-local-server.vbs', localSrv.startLocalServerVbs);
   zip.file('launch-amh.ps1', localSrv.launchAmhPs1);
@@ -4401,7 +4420,7 @@ async function buildFullEmbeddedBundleZip(
  * - Official Publisher Metadata (`VS_VERSION_INFO`), App Icon (`RT_GROUP_ICON`), and Windows 10/11 Manifest (`RT_MANIFEST`) (.rsrc)
  */
 export async function buildWindowsSetupInstallerExe(
-  cloudOrigin = FIXED_ORIGIN_PLACEHOLDER
+  cloudOrigin = resolveConfiguredCloudOrigin()
 ): Promise<{ setupExe: Buffer; launcherExe: Buffer }> {
   const iconPngPath = path.join(ROOT_DIR, 'public/pwa-192x192.png');
   const pngIconBytes = fs.existsSync(iconPngPath) ? fs.readFileSync(iconPngPath) : null;

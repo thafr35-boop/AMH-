@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal EnableDelayedExpansion
-title AMH Accounting C++ Desktop Builder (v2.50.0)
+title AMH Accounting C++ Desktop Builder (v2.51.0)
 
 echo ========================================================
 echo   بناء برنامج AMH للمحاسبة بلغة C++ الأصلية (Win32 + WebView2)

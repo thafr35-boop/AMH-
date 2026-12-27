@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
-project(AMHAccountingDesktop VERSION 2.50.0 LANGUAGES CXX)
+project(AMHAccountingDesktop VERSION 2.51.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(AMH_DEFAULT_CLOUD_ORIGIN "" CACHE STRING "Optional published HTTPS cloud origin baked into the native desktop binary")
 
 if(MSVC)
   add_compile_options(/utf-8 /O2 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX)
@@ -17,6 +19,10 @@ add_executable(AMH-Accounting WIN32
   src/win_printer.cpp
   src/resources.rc
 )
+
+if(AMH_DEFAULT_CLOUD_ORIGIN)
+  target_compile_definitions(AMH-Accounting PRIVATE "AMH_DEFAULT_CLOUD_ORIGIN=\"${AMH_DEFAULT_CLOUD_ORIGIN}\"")
+endif()
 
 target_include_directories(AMH-Accounting PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src

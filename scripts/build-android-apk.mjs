@@ -40,24 +40,58 @@ function computeAndroidVersionCode(semver) {
   return Math.max(1, maj * 10000 + min * 100 + pat);
 }
 
-async function isValidApkFile(filePath) {
+async function isValidApkFile(filePath, expectedVersion = null) {
   try {
     if (!fs.existsSync(filePath)) return false;
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size < 150_000) return false;
     const buf = fs.readFileSync(filePath);
     const zip = await JSZip.loadAsync(buf);
+    const fileKeys = Object.keys(zip.files);
     const hasManifest = Boolean(zip.files['AndroidManifest.xml']);
-    const hasDex = Object.keys(zip.files).some((k) => k.endsWith('.dex'));
-    const hasSig = Object.keys(zip.files).some(
+    const dexKeys = fileKeys.filter((k) => k.endsWith('.dex'));
+    const hasDex = dexKeys.length > 0;
+    const hasSig = fileKeys.some(
       (k) => k.startsWith('META-INF/') && (k.endsWith('.RSA') || k.endsWith('.DSA') || k.endsWith('.EC'))
     );
     const hasEmbeddedWebIndex = Boolean(zip.files['assets/public/index.html']);
-    const hasEmbeddedWebJs = Object.keys(zip.files).some(
+    const hasEmbeddedWebJs = fileKeys.some(
       (k) => k.startsWith('assets/public/assets/') && k.endsWith('.js')
     );
-    // Reject legacy 41 KB thin WebView shells that lack bundled Capacitor web assets
-    return hasManifest && hasDex && hasSig && hasEmbeddedWebIndex && hasEmbeddedWebJs;
+    const hasSwNotify = Boolean(zip.files['assets/public/sw-notify.js']);
+    if (!hasManifest || !hasDex || !hasSig || !hasEmbeddedWebIndex || !hasEmbeddedWebJs || !hasSwNotify) {
+      return false;
+    }
+
+    // Verify native call-reminder notification bridge exists in compiled bytecode
+    let hasNativeNotifyBridge = false;
+    for (const dk of dexKeys) {
+      const dexBuf = await zip.files[dk].async('nodebuffer');
+      if (dexBuf.includes(Buffer.from('AMHNativeNotify', 'ascii'))) {
+        hasNativeNotifyBridge = true;
+        break;
+      }
+    }
+    if (!hasNativeNotifyBridge) return false;
+
+    // Verify monochrome notification status bar icon resource is present
+    let hasStatIcon = fileKeys.some((k) => k.endsWith('ic_stat_amh.xml'));
+    if (!hasStatIcon && zip.files['resources.arsc']) {
+      const arscBuf = await zip.files['resources.arsc'].async('nodebuffer');
+      hasStatIcon = arscBuf.includes(Buffer.from('ic_stat_amh', 'ascii'));
+    }
+    if (!hasStatIcon) return false;
+
+    if (expectedVersion) {
+      const manifestBuf = await zip.files['AndroidManifest.xml'].async('nodebuffer');
+      const manifestUtf16 = manifestBuf.toString('utf16le');
+      const manifestUtf8 = manifestBuf.toString('utf8');
+      if (!manifestUtf16.includes(expectedVersion) && !manifestUtf8.includes(expectedVersion)) {
+        return false;
+      }
+    }
+
+    return true;
   } catch {
     return false;
   }
@@ -97,6 +131,7 @@ function buildMainActivityJava(packageName, isDebtCollector) {
   return `package ${packageName};
 
 import android.Manifest;
+import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -762,6 +797,41 @@ public class MainActivity extends BridgeActivity {
                     String safeMimeLit = JSONObject.quote(cleanMime);
                     String js = "(function(){fetch(" + safeUrlLit + ").then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){if(window.AMHNativeFiles){window.AMHNativeFiles.saveBase64File(" + safeNameLit + "," + safeMimeLit + ",fr.result);}};fr.readAsDataURL(b);}).catch(function(){});})();";
                     runOnUiThread(() -> wv.evaluateJavascript(js, null));
+                    return;
+                }
+                if (url.startsWith("https://") || url.startsWith("http://")) {
+                    try {
+                        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                        req.setMimeType(cleanMime);
+                        String cookies = CookieManager.getInstance().getCookie(url);
+                        if (cookies != null && !cookies.isEmpty()) {
+                            req.addRequestHeader("cookie", cookies);
+                        }
+                        if (userAgent != null && !userAgent.isEmpty()) {
+                            req.addRequestHeader("User-Agent", userAgent);
+                        }
+                        req.setTitle(guessed);
+                        req.setDescription("جارٍ تنزيل الملف من AMH للمحاسبة");
+                        req.allowScanningByMediaScanner();
+                        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "AMH/" + guessed);
+                        DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                        if (dm != null) {
+                            dm.enqueue(req);
+                            final String savedLabel = guessed;
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this, "بدأ تنزيل الملف: " + savedLabel, Toast.LENGTH_SHORT).show());
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        // Fall through to external browser/intent handler
+                    }
+                    try {
+                        Intent dlIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        dlIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(dlIntent);
+                    } catch (Exception ignored) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "تعذر بدء تنزيل الملف", Toast.LENGTH_SHORT).show());
+                    }
                 }
             });
             wv.setWebViewClient(new BridgeWebViewClient(this.bridge) {
@@ -944,9 +1014,30 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
           const mipDir = path.join(resDir, entry.name);
           fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher.png'));
           fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher_round.png'));
-          fs.copyFileSync(ICON_PATH, path.join(mipDir, 'ic_launcher_foreground.png'));
         }
       }
+
+      // Adaptive icon with safe inset padding and #0B0D11 background to prevent cropping on Android 8-16
+      const nodpiDir = path.join(resDir, 'drawable-nodpi');
+      const drawableBaseDir = path.join(resDir, 'drawable');
+      const anydpiDir = path.join(resDir, 'mipmap-anydpi-v26');
+      fs.mkdirSync(nodpiDir, { recursive: true });
+      fs.mkdirSync(drawableBaseDir, { recursive: true });
+      fs.mkdirSync(anydpiDir, { recursive: true });
+      fs.copyFileSync(ICON_PATH, path.join(nodpiDir, 'amh_launcher_fg_raw.png'));
+      fs.writeFileSync(
+        path.join(drawableBaseDir, 'amh_launcher_bg.xml'),
+        `<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n    <solid android:color="#0B0D11" />\n</shape>\n`,
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(drawableBaseDir, 'amh_launcher_fg.xml'),
+        `<?xml version="1.0" encoding="utf-8"?>\n<inset xmlns:android="http://schemas.android.com/apk/res/android"\n    android:drawable="@drawable/amh_launcher_fg_raw"\n    android:inset="18%" />\n`,
+        'utf8'
+      );
+      const adaptiveXml = `<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@drawable/amh_launcher_bg" />\n    <foreground android:drawable="@drawable/amh_launcher_fg" />\n</adaptive-icon>\n`;
+      fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveXml, 'utf8');
+      fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveXml, 'utf8');
     }
   }
 
@@ -1053,7 +1144,13 @@ function buildCapacitorApk(spec, version, versionCode) {
         }
         const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
         let appGradle = fs.readFileSync(appGradlePath, 'utf8');
-        if (!appGradle.includes('signingConfigs')) {
+        const gradleWithoutComments = appGradle
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/\/\/.*$/gm, '');
+        if (!/^\s*signingConfigs\s*\{/m.test(gradleWithoutComments)) {
+          if (!/buildTypes\s*\{/.test(gradleWithoutComments)) {
+            throw new Error('Could not locate buildTypes block in android/app/build.gradle for release signing injection.');
+          }
           const signingBlock = `
     signingConfigs {
         release {
@@ -1065,12 +1162,18 @@ function buildCapacitorApk(spec, version, versionCode) {
     }
 `;
           appGradle = appGradle.replace(/buildTypes\s*\{/, `${signingBlock}\n    buildTypes {`);
-          appGradle = appGradle.replace(
-            /release\s*\{/,
-            'release {\n            signingConfig signingConfigs.release'
-          );
-          fs.writeFileSync(appGradlePath, appGradle, 'utf8');
         }
+        if (!appGradle.includes('signingConfig signingConfigs.release')) {
+          const patched = appGradle.replace(
+            /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+            '$1\n            signingConfig signingConfigs.release'
+          );
+          if (patched === appGradle) {
+            throw new Error('Failed to inject signingConfig signingConfigs.release into buildTypes.release in android/app/build.gradle.');
+          }
+          appGradle = patched;
+        }
+        fs.writeFileSync(appGradlePath, appGradle, 'utf8');
         console.log(`[APK] Building stably-signed RELEASE APK for ${spec.outputFilename}...`);
         const gradleCmd =
           process.platform === 'win32'
@@ -1079,6 +1182,13 @@ function buildCapacitorApk(spec, version, versionCode) {
         execSync(gradleCmd, { cwd: androidDir, stdio: 'inherit' });
         builtApk = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
       } else {
+        const allowDebugFallback = process.env.AMH_ALLOW_DEBUG_SIGNING === '1';
+        const isCi = process.env.CI === 'true';
+        if (isCi && !allowDebugFallback) {
+          throw new Error(
+            '[APK SIGNING BLOCKED] AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are required in CI release builds so updates never fail with INSTALL_FAILED_UPDATE_INCOMPATIBLE or wipe app data. Configure the 4 GitHub secrets, or re-run manually via workflow_dispatch with allow_debug_signing=true.'
+          );
+        }
         console.warn(
           '[APK WARNING] AMH_ANDROID_KEYSTORE_BASE64 / AMH_ANDROID_KEYSTORE_PASSWORD / AMH_ANDROID_KEY_ALIAS are not set.\n' +
             '              Falling back to DEBUG signing. Note: debug keys change per CI run and force uninstall/data wipe on update.\n' +
@@ -1139,7 +1249,7 @@ async function main() {
   const missingOrInvalid = [];
   for (const spec of specs) {
     const publicPath = path.join(PUBLIC_DOWNLOADS, spec.outputFilename);
-    const valid = !FORCE_REBUILD && (await isValidApkFile(publicPath));
+    const valid = !FORCE_REBUILD && (await isValidApkFile(publicPath, version));
     if (!valid) {
       missingOrInvalid.push(spec);
     } else if (fs.existsSync(DIST_DIR)) {
