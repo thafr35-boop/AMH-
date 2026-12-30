@@ -108,7 +108,7 @@ export default defineConfig(({command}) => {
           skipWaiting: true,
           importScripts: ['/sw-notify.js'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/downloads\//, /^\/__\//, /^\/__amh_/, /^\/api\//],
+          navigateFallbackDenylist: [/^\/downloads\//, /^\/__\//, /^\/__amh_/, /^\/api\//, /^\/oauth-callback/],
           ignoreURLParametersMatching: [
             /^platform$/,
             /^autosync$/,

@@ -87,18 +87,21 @@ import {
 import {
   auth,
   consumeGoogleRedirectResult,
+  isCppWebView2Host,
   isDesktopLocalExe,
   isNativeMobileWebView,
   isSetupDesktopExeRuntime,
-  signInWithGoogle,
+  signInWithGoogleAndExtractTokens,
   signInWithGoogleTokens,
   signOutUser,
 } from './lib/firebase';
+import { isPreviewAuthGateOrigin } from './lib/customCloudOrigin';
 import {
   focusDesktopExeWindow,
   launchExternalChromeAuth,
   launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
+  resolveDesktopAuthBridgeCandidates,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
 } from './lib/mobileAuthBridge';
@@ -4126,9 +4129,46 @@ export default function App() {
   }, []);
 
   const handleReconnectCloud = useCallback(async () => {
-    // Inside Android APK WebView or Windows Setup Desktop EXE, use the HTTPS Cloud Auth Bridge
+    const isDesktopSetup = !isNativeMobileWebView() && isSetupDesktopExeRuntime();
+    if (isDesktopSetup && !isCppWebView2Host()) {
+      try {
+        const cred = await signInWithGoogleAndExtractTokens(true);
+        if (cred?.user) {
+          saveCachedUserSession(cred.user);
+          setUser(cred.user);
+          setCloudAuthUid(cred.user.uid);
+          setExplicitSignOut(false);
+          setBridgeAuthError(null);
+          void focusDesktopExeWindow();
+          dispatchSystemBarNotification(
+            'تم ربط السحابة بنجاح — AMH',
+            `تم تفعيل المزامنة السحابية لحساب ${cred.user.email || 'Google'} بنجاح.`,
+            { kind: 'success', tag: 'amh-cloud-reconnect' }
+          );
+          return;
+        }
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err || '');
+        const isRecoverablePopupFailure =
+          /unauthorized-domain|operation-not-allowed|internal-error|missing-initial-state|disallowed_useragent|popup-blocked|operation-not-supported|web-storage-unsupported/i.test(
+            `${code} ${msg}`
+          );
+        if (!isRecoverablePopupFailure) {
+          return;
+        }
+        const candidates = await resolveDesktopAuthBridgeCandidates().catch(() => []);
+        if (!candidates[0] || isPreviewAuthGateOrigin(candidates[0])) {
+          return;
+        }
+      }
+    }
+
+    // Inside Android APK WebView or C++ WebView2 EXE (or popup-blocked fallback), use the HTTPS Cloud Auth Bridge
     if (isNativeMobileWebView() || isSetupDesktopExeRuntime()) {
-      const isDesktopSetup = !isNativeMobileWebView() && isSetupDesktopExeRuntime();
       let desktopPopup: Window | null = null;
       try {
         reconnectPollCleanupRef.current?.();
@@ -4286,7 +4326,7 @@ export default function App() {
     }
 
     try {
-      const cred = await signInWithGoogle(true);
+      const cred = await signInWithGoogleAndExtractTokens(true);
       if (!cred) return;
       saveCachedUserSession(cred.user);
       setUser(cred.user);

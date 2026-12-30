@@ -1038,11 +1038,16 @@ export async function signInWithGoogle(forceAccountPicker = false) {
 
   const provider = createProvider(true);
   try {
-    await setPersistence(auth, indexedDBLocalPersistence);
+    await Promise.race([
+      setPersistence(auth, indexedDBLocalPersistence).catch(() =>
+        setPersistence(auth, browserLocalPersistence).catch(() => {
+          // Persistence already active
+        })
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 250)),
+    ]);
   } catch {
-    await setPersistence(auth, browserLocalPersistence).catch(() => {
-      // Persistence already active
-    });
+    // Persistence already active
   }
   try {
     const res = await signInWithPopup(auth, provider);
@@ -1097,10 +1102,10 @@ export async function signInWithGoogle(forceAccountPicker = false) {
       }
     }
 
-    // Secondary fallback for DesktopAuthBridge: if Drive OAuth scope caused an internal/consent failure,
+    // Secondary fallback for DesktopAuthBridge & Windows Setup EXE: if Drive OAuth scope caused an internal/consent failure,
     // retry popup once with basic Google sign-in scopes so the EXE login still completes cleanly.
     if (
-      isExternalDesktopAuthBridgePage() &&
+      (isExternalDesktopAuthBridgePage() || isSetupDesktopExeRuntime()) &&
       /internal-error|invalid-oauth|access_denied|admin_policy_enforced/i.test(combined)
     ) {
       try {

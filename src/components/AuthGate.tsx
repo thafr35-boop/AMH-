@@ -22,7 +22,7 @@ import {
   isLocalhostMobileApp,
   isNativeMobileWebView,
   isSetupDesktopExeRuntime,
-  signInWithGoogle,
+  signInWithGoogleAndExtractTokens,
   signInWithGoogleTokens,
 } from '../lib/firebase';
 import { isPhoneDevice } from '../lib/appMode';
@@ -70,7 +70,8 @@ function loadPersistedBridgeSession(): MobileAuthBridgeSession | null {
       !parsed.chromeFallbackUrl ||
       !parsed.sid ||
       !parsed.pollSecret ||
-      Date.now() > Number(parsed.expiresAt || 0)
+      Date.now() > Number(parsed.expiresAt || 0) ||
+      (parsed.clientType === 'windows-exe' && isPreviewAuthGateOrigin(parsed.chromeFallbackUrl))
     ) {
       window.localStorage.removeItem(MOBILE_BRIDGE_STORAGE_KEY);
       return null;
@@ -400,7 +401,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     setError(null);
 
     try {
-      const cred = await signInWithGoogle(forceAccountPicker);
+      const cred = await signInWithGoogleAndExtractTokens(forceAccountPicker);
       if (cred?.user) {
         saveCachedUserSession(cred.user);
       }
@@ -451,7 +452,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     setError(null);
 
     try {
-      const cred = await signInWithGoogle(forceAccountPicker);
+      const cred = await signInWithGoogleAndExtractTokens(forceAccountPicker);
       if (cred?.user) {
         saveCachedUserSession(cred.user);
       }
