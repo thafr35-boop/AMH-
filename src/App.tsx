@@ -95,13 +95,11 @@ import {
   signInWithGoogleTokens,
   signOutUser,
 } from './lib/firebase';
-import { isPreviewAuthGateOrigin } from './lib/customCloudOrigin';
 import {
   focusDesktopExeWindow,
   launchExternalChromeAuth,
   launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
-  resolveDesktopAuthBridgeCandidates,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
 } from './lib/mobileAuthBridge';
@@ -4154,14 +4152,10 @@ export default function App() {
             : '';
         const msg = err instanceof Error ? err.message : String(err || '');
         const isRecoverablePopupFailure =
-          /unauthorized-domain|operation-not-allowed|internal-error|missing-initial-state|disallowed_useragent|popup-blocked|operation-not-supported|web-storage-unsupported/i.test(
+          /unauthorized-domain|operation-not-allowed|internal-error|missing-initial-state|disallowed_useragent|popup-blocked|operation-not-supported|web-storage-unsupported|cancelled-popup-request/i.test(
             `${code} ${msg}`
           );
         if (!isRecoverablePopupFailure) {
-          return;
-        }
-        const candidates = await resolveDesktopAuthBridgeCandidates().catch(() => []);
-        if (!candidates[0] || isPreviewAuthGateOrigin(candidates[0])) {
           return;
         }
       }
@@ -4418,6 +4412,7 @@ export default function App() {
   }, [bridgeMode]);
 
   useEffect(() => {
+    if (bridgeMode) return;
     let cancelled = false;
     let authHydrated = false;
 
@@ -4527,7 +4522,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       unsub();
     };
-  }, []);
+  }, [bridgeMode]);
 
   if (bridgeMode) {
     return (

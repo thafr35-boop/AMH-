@@ -26,6 +26,16 @@ const isEmbeddedExeMode = (() => {
   }
 })();
 
+const isAuthBridgePage = (() => {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.location.pathname === '/desktop-auth') return true;
+    return new URLSearchParams(window.location.search).get('authBridge') === '1';
+  } catch {
+    return false;
+  }
+})();
+
 if (isEmbeddedExeMode && typeof window !== 'undefined') {
   // Keep lightweight heartbeat with embedded EXE local server so it stays alive while window is open
   // and exits cleanly shortly after the user closes the desktop app window.
@@ -56,8 +66,9 @@ if (isEmbeddedExeMode && typeof window !== 'undefined') {
           keys
             .filter(
               (key) =>
-                /^amh-embedded-ui-shell-v\d+$/i.test(key) &&
-                key !== 'amh-embedded-ui-shell-v10'
+                /^amh-(?:embedded-ui-shell|static-assets)-v\d+$/i.test(key) &&
+                key !== 'amh-embedded-ui-shell-v13' &&
+                key !== 'amh-static-assets-v13'
             )
             .map((key) => window.caches.delete(key))
         )
@@ -67,14 +78,14 @@ if (isEmbeddedExeMode && typeof window !== 'undefined') {
       });
   }
 
-  // Reload once cleanly when a newer Service Worker takes over control
-  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  // Reload once cleanly when a newer Service Worker takes over control (never reload mid-OAuth auth bridge)
+  if (!isAuthBridgePage && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     let swRefreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (swRefreshing) return;
       try {
-        if (window.sessionStorage.getItem('amh_sw_reloaded_v2111') === '1') return;
-        window.sessionStorage.setItem('amh_sw_reloaded_v2111', '1');
+        if (window.sessionStorage.getItem('amh_sw_reloaded_v2113') === '1') return;
+        window.sessionStorage.setItem('amh_sw_reloaded_v2113', '1');
       } catch {
         // Ignore storage errors
       }

@@ -19,6 +19,7 @@ const PENDING_BRIDGE_CTX_KEY = 'amh_bridge_pending_ctx_v2';
 export function isAuthBridgeMode(): boolean {
   if (typeof window === 'undefined') return false;
   try {
+    if (window.location.pathname === '/desktop-auth') return true;
     const params = new URLSearchParams(window.location.search);
     return params.get('authBridge') === '1';
   } catch {
@@ -186,15 +187,16 @@ export function DesktopAuthBridge() {
 
       let relayed = false;
       let postedViaLocalBridge = false;
+      let bridgeExpired = false;
       const isLocalReturnUrl =
         Boolean(returnOrigin) &&
         /^http:\/\/(localhost|127\.0\.0\.1)(:\d{2,5})?$/i.test(returnOrigin);
 
       if (!isMobileBridge && isLocalBridge && sessionSid && isLocalReturnUrl) {
-        // Primary: direct CORS JSON POST straight to the EXE's own local loopback server (zero AI Studio proxy!)
+        // Primary: fast CORS JSON POST straight to the EXE's own local loopback server
         try {
           const ctrl = new AbortController();
-          const timer = window.setTimeout(() => ctrl.abort(), 3000);
+          const timer = window.setTimeout(() => ctrl.abort(), 1400);
           try {
             const localRes = await fetch(`${returnOrigin}/__amh_auth_bridge/complete`, {
               method: 'POST',
@@ -210,12 +212,14 @@ export function DesktopAuthBridge() {
             if (localRes.ok) {
               postedViaLocalBridge = true;
               relayed = true;
+            } else if (localRes.status === 410) {
+              bridgeExpired = true;
             }
           } finally {
             window.clearTimeout(timer);
           }
         } catch {
-          // If browser PNA/policy blocks fetch(), fall back to top-level HTML form POST below
+          // If browser LNA/PNA/policy blocks fetch(), fall back to top-level /oauth-callback below
         }
         setRelayedToApp(relayed);
       } else if (sessionSid) {
@@ -293,21 +297,26 @@ export function DesktopAuthBridge() {
         return;
       }
 
-      // 3) If this is a localBridge session and fetch() was blocked by browser PNA/Shields,
-      //    navigate top-level to http://localhost:45731/oauth-callback#... (never blocked by CORS, PNA, or insecure-form warnings!).
-      if (isLocalBridge && sessionSid && isLocalReturnUrl && !postedViaLocalBridge) {
-        const oauthHash = new URLSearchParams();
-        oauthHash.set('sid', sessionSid);
-        if (idToken) oauthHash.set('id_token', idToken);
-        if (accessToken) oauthHash.set('access_token', accessToken);
-        if (email) oauthHash.set('email', email);
-        const callbackUrl = `${returnOrigin}/oauth-callback#${oauthHash.toString()}`;
-        setReturnTargetUrl(callbackUrl);
-        window.location.replace(callbackUrl);
+      // 3) If Desktop EXE session expired (410), stay on this card so the user has the ready AMH-PAIR code.
+      //    If fetch() was blocked by Chrome LNA/CORS, navigate top-level to http://localhost:45731/oauth-callback#...
+      if (isLocalReturnUrl) {
+        if (sessionSid && !postedViaLocalBridge && !bridgeExpired) {
+          const oauthHash = new URLSearchParams();
+          oauthHash.set('sid', sessionSid);
+          if (idToken) oauthHash.set('id_token', idToken);
+          if (accessToken) oauthHash.set('access_token', accessToken);
+          if (email) oauthHash.set('email', email);
+          const callbackUrl = `${returnOrigin}/oauth-callback#${oauthHash.toString()}`;
+          setReturnTargetUrl(callbackUrl);
+          window.location.replace(callbackUrl);
+          return;
+        }
+        // Stay on this confirmation card with the AMH-PAIR code rather than opening the desktop UI inside Chrome.
+        setReturnTargetUrl('');
         return;
       }
 
-      // 4) Otherwise redirect this window directly back to localhost:45731 with hash tokens.
+      // 4) Fallback redirect only for non-local targets.
       if (resolvedReturnUrl) {
         window.location.replace(resolvedReturnUrl);
       }
@@ -364,7 +373,18 @@ export function DesktopAuthBridge() {
         expiresInSec,
       });
     } catch (err) {
-      setError(formatGoogleAuthErrorArabic(err));
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (/popup-blocked/i.test(`${code} ${msg}`)) {
+        setError(
+          'حظر المتصفح نافذة Google المنبثقة. اضغط أيقونة السماح بالنوافذ المنبثقة أعلى شريط العنوان ثم اضغط «إعادة المحاولة الآن».'
+        );
+      } else {
+        setError(formatGoogleAuthErrorArabic(err));
+      }
       setBusy(false);
     }
   };

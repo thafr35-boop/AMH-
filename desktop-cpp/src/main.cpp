@@ -405,7 +405,11 @@ public:
       CoTaskMemFree(rawUri);
       // Block embedded popup browser tabs; open only explicit HTTPS OAuth/external links in system browser
       args->put_Handled(TRUE);
-      if (uri.rfind(L"https://", 0) == 0 && uri.length() <= 2048) {
+      bool isExternalAuthUrl =
+          (uri.rfind(L"https://", 0) == 0) ||
+          ((uri.rfind(L"http://localhost:45731/", 0) == 0 || uri.rfind(L"http://127.0.0.1:45731/", 0) == 0) &&
+           uri.find(L"authBridge=1") != std::wstring::npos);
+      if (isExternalAuthUrl && uri.length() <= 2048) {
         ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       }
     } else {

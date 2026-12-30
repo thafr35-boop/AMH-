@@ -108,7 +108,14 @@ export default defineConfig(({command}) => {
           skipWaiting: true,
           importScripts: ['/sw-notify.js'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/downloads\//, /^\/__\//, /^\/__amh_/, /^\/api\//, /^\/oauth-callback/],
+          navigateFallbackDenylist: [
+            /^\/downloads\//,
+            /^\/__\//,
+            /^\/__amh_/,
+            /^\/api\//,
+            /^\/oauth-callback/,
+            /^\/desktop-auth/,
+          ],
           ignoreURLParametersMatching: [
             /^platform$/,
             /^autosync$/,
@@ -123,6 +130,8 @@ export default defineConfig(({command}) => {
             /^returnOrigin$/,
             /^sid$/,
             /^prompt$/,
+            /^localBridge$/,
+            /^pkg$/,
           ],
           runtimeCaching: [
             {
@@ -130,7 +139,7 @@ export default defineConfig(({command}) => {
                 sameOrigin && (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/src/assets/')),
               handler: 'CacheFirst',
               options: {
-                cacheName: 'amh-static-assets-v12',
+                cacheName: 'amh-static-assets-v13',
                 expiration: {
                   maxEntries: 300,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
@@ -146,11 +155,13 @@ export default defineConfig(({command}) => {
                 !url.pathname.startsWith('/downloads/') &&
                 !url.pathname.startsWith('/api/') &&
                 !url.pathname.startsWith('/__amh_') &&
+                !url.pathname.startsWith('/desktop-auth') &&
+                !url.pathname.startsWith('/oauth-callback') &&
                 !url.pathname.startsWith('/@vite/') &&
                 !url.pathname.startsWith('/@react-refresh'),
               handler: 'StaleWhileRevalidate',
               options: {
-                cacheName: 'amh-embedded-ui-shell-v12',
+                cacheName: 'amh-embedded-ui-shell-v13',
                 expiration: {
                   maxEntries: 300,
                   maxAgeSeconds: 60 * 60 * 24 * 180,

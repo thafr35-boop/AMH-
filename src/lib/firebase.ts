@@ -1005,19 +1005,24 @@ function isMobileBrowserEnv(): boolean {
   return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
 }
 
-function isExternalDesktopAuthBridgePage(): boolean {
+function isDesktopAuthBridgePage(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     const params = new URLSearchParams(window.location.search);
+    const isBridgeRoute =
+      window.location.pathname === '/desktop-auth' || params.get('authBridge') === '1';
     return (
-      params.get('authBridge') === '1' &&
-      !isLocalhostOrigin() &&
+      isBridgeRoute &&
       !isNativeMobileWebView() &&
       !isCppWebView2Host()
     );
   } catch {
     return false;
   }
+}
+
+function isExternalDesktopAuthBridgePage(): boolean {
+  return isDesktopAuthBridgePage() && !isLocalhostOrigin();
 }
 
 const BRIDGE_REDIRECT_ATTEMPT_KEY = 'amh_bridge_redirect_attempted_v1';
@@ -1037,18 +1042,9 @@ export async function signInWithGoogle(forceAccountPicker = false) {
   };
 
   const provider = createProvider(true);
-  try {
-    await Promise.race([
-      setPersistence(auth, indexedDBLocalPersistence).catch(() =>
-        setPersistence(auth, browserLocalPersistence).catch(() => {
-          // Persistence already active
-        })
-      ),
-      new Promise<void>((resolve) => setTimeout(resolve, 250)),
-    ]);
-  } catch {
-    // Persistence already active
-  }
+  // IMPORTANT: Never await setPersistence() before signInWithPopup() — initializeAuth() already
+  // configures [indexedDBLocalPersistence, browserLocalPersistence], and awaiting async storage
+  // breaks transient user-gesture activation in Edge/Chrome --app windows, causing auth/popup-blocked.
   try {
     const res = await signInWithPopup(auth, provider);
     if (typeof window !== 'undefined') {
@@ -1072,14 +1068,17 @@ export async function signInWithGoogle(forceAccountPicker = false) {
         combined
       );
 
-    // For real external browsers running DesktopAuthBridge (?authBridge=1) or regular mobile browsers:
-    // fall back once to full-page signInWithRedirect so popup/COOP/partitioned-cookie errors never block EXE login.
+    // For regular mobile browsers (or when same-origin with Firebase authDomain), fall back once
+    // to signInWithRedirect on popup blocks. Avoid cross-origin signInWithRedirect on desktop
+    // Chrome bridges where third-party storage partitioning causes getRedirectResult() to return null.
+    const sameAsAuthDomain =
+      typeof window !== 'undefined' &&
+      window.location.hostname === String((auth as { config?: { authDomain?: string } })?.config?.authDomain || '');
     const canUseRedirectFallback =
       isPopupRecoverable &&
       !isNativeMobileWebView() &&
       !isCppWebView2Host() &&
-      !isLocalhostOrigin() &&
-      (isMobileBrowserEnv() || isExternalDesktopAuthBridgePage());
+      ((!isLocalhostOrigin() && isMobileBrowserEnv()) || (isDesktopAuthBridgePage() && sameAsAuthDomain));
 
     if (canUseRedirectFallback) {
       let alreadyTriedRedirect = false;
@@ -1102,12 +1101,12 @@ export async function signInWithGoogle(forceAccountPicker = false) {
       }
     }
 
-    // Secondary fallback for DesktopAuthBridge & Windows Setup EXE: if Drive OAuth scope caused an internal/consent failure,
-    // retry popup once with basic Google sign-in scopes so the EXE login still completes cleanly.
-    if (
-      (isExternalDesktopAuthBridgePage() || isSetupDesktopExeRuntime()) &&
-      /internal-error|invalid-oauth|access_denied|admin_policy_enforced/i.test(combined)
-    ) {
+    // Secondary fallback: if Drive OAuth scope caused an internal/consent failure,
+    // retry popup once with basic Google sign-in scopes so login still completes cleanly.
+    const isScopeConsentError = /invalid-oauth|access_denied|admin_policy_enforced/i.test(combined);
+    const isBridgeOrExeInternal =
+      (isDesktopAuthBridgePage() || isSetupDesktopExeRuntime()) && /internal-error/i.test(combined);
+    if (isScopeConsentError || isBridgeOrExeInternal) {
       try {
         return await signInWithPopup(auth, createProvider(false));
       } catch {
@@ -1188,12 +1187,23 @@ export async function signInWithGoogleTokens(
   if (accessToken) {
     setGoogleDriveAccessToken(accessToken, expiresInSec, authInstance.currentUser?.uid || null);
   }
-  const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
-  const res = await signInWithCredential(auth, credential);
-  if (accessToken) {
-    setGoogleDriveAccessToken(accessToken, expiresInSec, res.user?.uid);
+  const cleanIdToken = idToken?.trim() || null;
+  const cleanAccessToken = accessToken?.trim() || null;
+  try {
+    const credential = GoogleAuthProvider.credential(cleanIdToken, cleanAccessToken);
+    const res = await signInWithCredential(auth, credential);
+    if (cleanAccessToken) {
+      setGoogleDriveAccessToken(cleanAccessToken, expiresInSec, res.user?.uid);
+    }
+    return res;
+  } catch (err) {
+    if (cleanIdToken && cleanAccessToken) {
+      const idOnlyCredential = GoogleAuthProvider.credential(cleanIdToken, null);
+      const res = await signInWithCredential(auth, idOnlyCredential);
+      return res;
+    }
+    throw err;
   }
-  return res;
 }
 
 export async function signOutUser() {

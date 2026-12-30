@@ -44,7 +44,7 @@ export const LOCAL_UI_ORIGIN = `http://localhost:${LOCAL_UI_PORT}`;
 export const LOCAL_EMBEDDED_APP_URL = `${LOCAL_UI_ORIGIN}/?platform=exe&embedded=1&autosync=1`;
 
 export const FIXED_ORIGIN_PLACEHOLDER =
-  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+  'https://amh-studio.ai.studio';
 export const ORIGIN_SLOT_CHAR_LEN = 160; // Fixed 160 chars so runtime origin patching never changes offsets
 const UTF16_FALLBACK_SLOT_CHARS = ORIGIN_SLOT_CHAR_LEN + 48; // Null-padded UTF-16LE slot (zero trailing spaces)
 
@@ -1090,6 +1090,20 @@ function Stop-AmhRunningServices {
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
       $_.CommandLine -like "*local-server.ps1*" -or $_.CommandLine -like "*AMH-Print-Bridge*bridge.ps1*"
     } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  } catch {}
+  try {
+    Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'" | Where-Object {
+      $_.CommandLine -and
+      $_.CommandLine -notmatch '--type=' -and
+      ($_.CommandLine -like '*AMH-Accounting\Data\WebView2*' -or $_.CommandLine -like '*AMH-Edge-Direct*' -or $_.CommandLine -like "*--app=*${LOCAL_UI_PORT}*")
+    } | ForEach-Object {
+      try {
+        $p = Get-Process -Id $_.ProcessId -ErrorAction Stop
+        if (-not $p.CloseMainWindow()) { Stop-Process -Id $_.ProcessId -Force }
+      } catch {
+        Stop-Process -Id $_.ProcessId -Force
+      }
+    }
   } catch {}
   try {
     Get-Process -Name "AMH-Accounting" -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -2372,6 +2386,8 @@ public class AMHLocalUiServer {
   [DllImport("user32.dll")]
   private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")]
+  private static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")]
   private static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -2483,6 +2499,7 @@ public class AMHLocalUiServer {
   private bool _isVirtualMaximized = true;
   private bool _hasClientWorkArea = false;
   private WINRECT _clientWorkArea;
+  private static IntPtr _lastAmhWindowHandle = IntPtr.Zero;
 
   private static bool IsAmhWindowTitle(string title) {
     if (string.IsNullOrEmpty(title)) return false;
@@ -2498,9 +2515,17 @@ public class AMHLocalUiServer {
   private static IntPtr FindAmhWindowHandle() {
     try {
       IntPtr target = FindWindowW("AMHAccountingCppHostWnd", null);
-      if (target != IntPtr.Zero && IsWindowVisible(target)) return target;
+      if (target != IntPtr.Zero && IsWindowVisible(target)) {
+        _lastAmhWindowHandle = target;
+        return target;
+      }
 
-      IntPtr foundByEnum = IntPtr.Zero;
+      if (_lastAmhWindowHandle != IntPtr.Zero && IsWindow(_lastAmhWindowHandle) && IsWindowVisible(_lastAmhWindowHandle)) {
+        return _lastAmhWindowHandle;
+      }
+
+      IntPtr framelessMatch = IntPtr.Zero;
+      IntPtr fallbackMatch = IntPtr.Zero;
       EnumWindows((hWnd, lParam) => {
         try {
           if (!IsWindowVisible(hWnd)) return true;
@@ -2516,15 +2541,36 @@ public class AMHLocalUiServer {
           StringBuilder tSb = new StringBuilder(tLen + 2);
           if (GetWindowTextW(hWnd, tSb, tSb.Capacity) <= 0) return true;
           if (IsAmhWindowTitle(tSb.ToString())) {
-            foundByEnum = hWnd;
-            return false;
+            const int GWL_STYLE_CHECK = -16;
+            const int WS_CAPTION_CHECK = 0x00C00000;
+            bool isFramelessApp = (GetWindowLongW(hWnd, GWL_STYLE_CHECK) & WS_CAPTION_CHECK) == 0;
+            if (isFramelessApp) {
+              framelessMatch = hWnd;
+              return false;
+            }
+            if (fallbackMatch == IntPtr.Zero) {
+              try {
+                uint pid = 0;
+                GetWindowThreadProcessId(hWnd, out pid);
+                string procName = pid != 0 ? Process.GetProcessById((int)pid).ProcessName : "";
+                if (!string.Equals(procName, "chrome", StringComparison.OrdinalIgnoreCase)) {
+                  fallbackMatch = hWnd;
+                }
+              } catch {
+                fallbackMatch = hWnd;
+              }
+            }
           }
         } catch {}
         return true;
       }, IntPtr.Zero);
-      if (foundByEnum != IntPtr.Zero) return foundByEnum;
+      if (framelessMatch != IntPtr.Zero) {
+        _lastAmhWindowHandle = framelessMatch;
+        return framelessMatch;
+      }
+      if (fallbackMatch != IntPtr.Zero) return fallbackMatch;
 
-      string[] procNames = new string[] { "AMH-Accounting", "msedge", "chrome", "brave" };
+      string[] procNames = new string[] { "AMH-Accounting", "msedge", "brave" };
       foreach (string pn in procNames) {
         Process[] procs = null;
         try { procs = Process.GetProcessesByName(pn); } catch { continue; }
@@ -2758,6 +2804,128 @@ public class AMHLocalUiServer {
         }
       }
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private static string GetDefaultHttpsBrowserExe() {
+    try {
+      string progId = "";
+      using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")) {
+        if (k != null) progId = (k.GetValue("ProgId") as string ?? "").Trim();
+      }
+      if (!string.IsNullOrEmpty(progId)) {
+        string cmd = "";
+        using (var k = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(progId + @"\shell\open\command")) {
+          if (k != null) cmd = (k.GetValue(null) as string ?? "").Trim();
+        }
+        if (!string.IsNullOrEmpty(cmd)) {
+          string exe = "";
+          if (cmd.StartsWith("\"")) {
+            int endQ = cmd.IndexOf('"', 1);
+            if (endQ > 1) exe = cmd.Substring(1, endQ - 1);
+          } else {
+            int sp = cmd.IndexOf(' ');
+            exe = sp > 0 ? cmd.Substring(0, sp) : cmd;
+          }
+          if (!string.IsNullOrEmpty(exe) && File.Exists(exe)) return exe;
+        }
+      }
+    } catch {}
+    try {
+      string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+      string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+      string la = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+      string[] fallbacks = new[] {
+        string.IsNullOrEmpty(pf) ? "" : Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+        string.IsNullOrEmpty(pf86) ? "" : Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+        string.IsNullOrEmpty(la) ? "" : Path.Combine(la, @"Google\Chrome\Application\chrome.exe"),
+        string.IsNullOrEmpty(pf86) ? "" : Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+        string.IsNullOrEmpty(pf) ? "" : Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe")
+      };
+      for (int i = 0; i < fallbacks.Length; i++) {
+        if (!string.IsNullOrEmpty(fallbacks[i]) && File.Exists(fallbacks[i])) return fallbacks[i];
+      }
+    } catch {}
+    return "";
+  }
+
+  private static bool BringExternalBrowserToFront(IntPtr amhWnd, int launchedPid) {
+    try {
+      IntPtr bridgeMatch = IntPtr.Zero;
+      IntPtr pidMatch = IntPtr.Zero;
+      IntPtr browserMatch = IntPtr.Zero;
+      EnumWindows((hWnd, lParam) => {
+        try {
+          if (hWnd == amhWnd || !IsWindowVisible(hWnd)) return true;
+          int tLen = GetWindowTextLengthW(hWnd);
+          if (tLen <= 0 || tLen > 512) return true;
+          StringBuilder tSb = new StringBuilder(tLen + 2);
+          if (GetWindowTextW(hWnd, tSb, tSb.Capacity) <= 0) return true;
+          string title = tSb.ToString();
+          if (IsAmhWindowTitle(title)) return true;
+
+          uint pid = 0;
+          GetWindowThreadProcessId(hWnd, out pid);
+          string procName = "";
+          try { if (pid != 0) procName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch {}
+          bool isBrowserProc =
+            procName == "chrome" || procName == "firefox" || procName == "brave" ||
+            procName == "opera" || procName == "vivaldi" || procName == "msedge";
+          if (!isBrowserProc) return true;
+
+          if (procName == "msedge") {
+            const int GWL_STYLE_EXT = -16;
+            const int WS_CAPTION_EXT = 0x00C00000;
+            if ((GetWindowLongW(hWnd, GWL_STYLE_EXT) & WS_CAPTION_EXT) == 0) return true;
+          }
+
+          if (title.IndexOf("تأكيد تسجيل الدخول", StringComparison.OrdinalIgnoreCase) >= 0 ||
+              title.IndexOf("تأكيد الدخول", StringComparison.OrdinalIgnoreCase) >= 0 ||
+              title.IndexOf("desktop-auth", StringComparison.OrdinalIgnoreCase) >= 0 ||
+              title.IndexOf("accounts.google", StringComparison.OrdinalIgnoreCase) >= 0) {
+            bridgeMatch = hWnd;
+            return false;
+          }
+          if (launchedPid > 0 && pid == (uint)launchedPid && pidMatch == IntPtr.Zero) {
+            pidMatch = hWnd;
+          }
+          if (browserMatch == IntPtr.Zero) {
+            browserMatch = hWnd;
+          }
+        } catch {}
+        return true;
+      }, IntPtr.Zero);
+
+      IntPtr extWnd = bridgeMatch != IntPtr.Zero ? bridgeMatch : (pidMatch != IntPtr.Zero ? pidMatch : browserMatch);
+      if (extWnd == IntPtr.Zero) return false;
+
+      try { AllowSetForegroundWindow(-1); } catch {}
+      if (IsIconic(extWnd)) {
+        ShowWindow(extWnd, 9); // SW_RESTORE
+      } else {
+        ShowWindow(extWnd, 5); // SW_SHOW
+      }
+      uint fgPid = 0;
+      IntPtr fgWnd = GetForegroundWindow();
+      uint fgTid = fgWnd != IntPtr.Zero ? GetWindowThreadProcessId(fgWnd, out fgPid) : 0;
+      uint curTid = GetCurrentThreadId();
+      bool attached = false;
+      try {
+        if (fgTid != 0 && fgTid != curTid) {
+          attached = AttachThreadInput(curTid, fgTid, true);
+        }
+        SetWindowPos(extWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); // HWND_TOPMOST
+        SetWindowPos(extWnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); // HWND_NOTOPMOST
+        BringWindowToTop(extWnd);
+        SetForegroundWindow(extWnd);
+      } finally {
+        if (attached) {
+          try { AttachThreadInput(curTid, fgTid, false); } catch {}
+        }
+      }
+      return bridgeMatch != IntPtr.Zero || pidMatch != IntPtr.Zero;
     } catch {
       return false;
     }
@@ -3198,6 +3366,10 @@ public class AMHLocalUiServer {
         string rawTarget = reqParts.Length >= 2 ? reqParts[1] : "/";
         int qIdx = rawTarget.IndexOf('?');
         string pathOnly = qIdx >= 0 ? rawTarget.Substring(0, qIdx) : rawTarget;
+        string rawReqOrigin = GetHeaderValue(headerText, "Origin");
+        string reqCorsOrigin = (!string.IsNullOrEmpty(rawReqOrigin) && Regex.IsMatch(rawReqOrigin, @"^https?://[a-z0-9\.\-:]+$", RegexOptions.IgnoreCase))
+          ? rawReqOrigin
+          : "*";
 
         if (pathOnly == "/__amh_heartbeat") {
           WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
@@ -3251,7 +3423,7 @@ public class AMHLocalUiServer {
           int avail = Math.Max(0, allBytes.Length - headerEnd);
           int take = contentLength > 0 ? Math.Min(contentLength, avail) : avail;
           string bodyStr = take > 0 ? Encoding.UTF8.GetString(allBytes, headerEnd, take) : "";
-          var mUrl = Regex.Match(bodyStr, "\"url\"\\s*:\\s*\"(https://[^\"\\s<>\\x60]+)\"");
+          var mUrl = Regex.Match(bodyStr, "\"url\"\\s*:\\s*\"((?:https://|http://(?:localhost|127\\.0\\.0\\.1):45731/)[^\"\\s<>\\x60]+)\"");
           if (!mUrl.Success || mUrl.Groups[1].Value.Length > 2048) {
             WriteBytes(stream, 400, "Bad Request", "application/json; charset=utf-8",
               Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"INVALID_EXTERNAL_URL\"}"), "no-store", false);
@@ -3259,7 +3431,35 @@ public class AMHLocalUiServer {
           }
           try {
             string extUrl = mUrl.Groups[1].Value;
-            Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+            try { AllowSetForegroundWindow(-1); } catch {}
+            IntPtr amhWnd = FindAmhWindowHandle();
+            int launchedPid = 0;
+            bool launched = false;
+            string browserExe = GetDefaultHttpsBrowserExe();
+            if (!string.IsNullOrEmpty(browserExe)) {
+              string exeName = Path.GetFileName(browserExe).ToLowerInvariant();
+              string argFlag = exeName == "firefox.exe" ? "-new-window" : "--new-window";
+              try {
+                var psi = new ProcessStartInfo(browserExe, argFlag + " \"" + extUrl + "\"");
+                psi.UseShellExecute = false;
+                var proc = Process.Start(psi);
+                if (proc != null) launchedPid = proc.Id;
+                launched = true;
+              } catch {
+                launched = false;
+              }
+            }
+            if (!launched) {
+              var proc = Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+              if (proc != null) launchedPid = proc.Id;
+            }
+            ThreadPool.QueueUserWorkItem(_ => {
+              int[] delays = new[] { 140, 220, 320, 480, 700 };
+              for (int di = 0; di < delays.Length; di++) {
+                Thread.Sleep(delays[di]);
+                if (BringExternalBrowserToFront(amhWnd, launchedPid) && di >= 1) break;
+              }
+            });
             WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
               Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
           } catch {
@@ -3271,11 +3471,14 @@ public class AMHLocalUiServer {
 
         if (pathOnly.StartsWith("/__amh_window/", StringComparison.OrdinalIgnoreCase)) {
           if (method == "OPTIONS") {
-            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true);
+            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true, reqCorsOrigin);
             return;
           }
           string winAction = pathOnly.Substring("/__amh_window/".Length).Trim('/').ToLowerInvariant();
           IntPtr target = FindAmhWindowHandle();
+          if (target != IntPtr.Zero) {
+            _lastAmhWindowHandle = target;
+          }
           if (target == IntPtr.Zero) {
             WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
               Encoding.UTF8.GetBytes("{\"ok\":true,\"supported\":false,\"frameless\":false,\"maximized\":false}"),
@@ -3462,18 +3665,33 @@ public class AMHLocalUiServer {
                 return;
               }
             }
-            string hashRelay = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>إكمال تسجيل الدخول — AMH</title></head>" +
-              "<body style=\"background:#0B0D11;color:#F4D87B;font-family:Tahoma,sans-serif;text-align:center;padding:48px\">" +
-              "<h2>جارٍ إعادة الجلسة بأمان إلى برنامج AMH للمحاسبة...</h2>" +
+            string hashRelay = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>تأكيد تسجيل الدخول السحابي لبرنامج المحاسبة</title>" +
+              "<style>body{margin:0;min-height:100vh;background:#0B0D11;color:#F8F9FA;font-family:Tahoma,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}" +
+              ".card{max-width:460px;width:100%;background:#12161F;border:1px solid rgba(212,175,55,.4);border-radius:16px;padding:26px}" +
+              "textarea{width:100%;box-sizing:border-box;background:#0B0D11;color:#E5C158;border:1px solid rgba(255,255,255,.15);border-radius:10px;padding:10px;font-family:monospace;font-size:11px;margin:12px 0;direction:ltr}" +
+              "button{background:#D4AF37;color:#0B0D11;border:0;border-radius:10px;padding:10px 18px;font-weight:700;cursor:pointer;font-size:13px;margin:4px}</style></head>" +
+              "<body><div class=\"card\" id=\"box\"><h2 style=\"color:#E5C158;margin-top:0\">جارٍ إعادة الجلسة بأمان إلى برنامج المحاسبة...</h2></div>" +
               "<script>(function(){var q=new URLSearchParams(location.search),h=new URLSearchParams((location.hash||'').replace(/^#/,''));" +
               "var sid=q.get('sid')||q.get('state')||h.get('sid')||h.get('state')||'';" +
               "var idToken=h.get('id_token')||h.get('idToken')||q.get('id_token')||q.get('idToken')||'';" +
               "var accessToken=h.get('access_token')||h.get('accessToken')||q.get('access_token')||q.get('accessToken')||'';" +
               "var email=h.get('email')||q.get('email')||'';" +
+              "function showPair(msg){var raw=JSON.stringify({v:1,idToken:idToken||undefined,accessToken:accessToken||undefined,email:email||undefined,ts:Date.now()});" +
+              "var bytes=new TextEncoder().encode(raw);var bin='';for(var i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);" +
+              "var code='AMH-PAIR-'+btoa(bin).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');" +
+              "var box=document.getElementById('box');" +
+              "box.innerHTML='<h2 style=\"color:#E5C158;margin-top:0\">'+msg+'</h2><p style=\"font-size:13px;color:#cbd5e1;line-height:1.7\">انسخ رمز الربط السريع التالي وألصقه في شاشة الدخول داخل البرنامج:</p>'+" +
+              "'<textarea id=\"pc\" rows=\"3\" readonly></textarea><div><button id=\"cp\">نسخ رمز الربط</button><button id=\"bk\" style=\"background:#1E2434;color:#F8F9FA\">إظهار البرنامج</button></div>';" +
+              "document.getElementById('pc').value=code;" +
+              "document.getElementById('cp').onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(code);this.textContent='تم النسخ ✓';};" +
+              "document.getElementById('bk').onclick=function(){fetch('/__amh_focus_app',{method:'POST'});};}" +
               "if(sid&&(idToken||accessToken)){fetch('/__amh_auth_bridge/complete',{method:'POST',headers:{'Content-Type':'application/json'}," +
               "body:JSON.stringify({sid:sid,idToken:idToken,accessToken:accessToken,email:email})})" +
-              ".then(function(){location.replace('/__amh_auth_done');}).catch(function(){document.body.innerHTML='<h2 style=\"color:#f87171\">تعذر إرسال بيانات الدخول</h2>';});}" +
-              "else{location.replace('/__amh_auth_done');}})();</script></body></html>";
+              ".then(function(r){if(r&&r.ok){location.replace('/__amh_auth_done');}" +
+              "else{showPair('تم التحقق من حساب Google — استخدم رمز الربط');}})" +
+              ".catch(function(){showPair('تم التحقق من حساب Google — استخدم رمز الربط');});}" +
+              "else if(idToken||accessToken){showPair('تم التحقق من حساب Google — استخدم رمز الربط');}" +
+              "else{document.getElementById('box').innerHTML='<h2 style=\"color:#fbbf24\">بيانات جلسة الدخول غير مكتملة</h2><p style=\"color:#cbd5e1;font-size:13px\">ارجع إلى برنامج المحاسبة وأعد المحاولة.</p>';}})();</script></body></html>";
             WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
               Encoding.UTF8.GetBytes(hashRelay), "no-store", false);
             return;
@@ -3485,7 +3703,7 @@ public class AMHLocalUiServer {
 
         if (pathOnly.StartsWith("/__amh_auth_bridge/", StringComparison.OrdinalIgnoreCase)) {
           if (method == "OPTIONS") {
-            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true);
+            WriteBytes(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0], "no-store", true, reqCorsOrigin);
             return;
           }
 
@@ -3495,7 +3713,7 @@ public class AMHLocalUiServer {
           if (bridgeAction == "start" && method == "POST") {
             string sid = GenerateHexToken(16);
             string pollSecret = GenerateHexToken(24);
-            long ttlMs = 300000;
+            long ttlMs = 900000;
             lock (_authBridgeLock) {
               var expired = new List<string>();
               foreach (var kv in _authBridgeSessions) {
@@ -3536,7 +3754,7 @@ public class AMHLocalUiServer {
                   "no-store", false);
               } else {
                 WriteBytes(stream, 400, "Bad Request", "application/json; charset=utf-8",
-                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"MISSING_FIELDS\"}"), "no-store", false);
+                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"MISSING_FIELDS\"}"), "no-store", false, reqCorsOrigin);
               }
               return;
             }
@@ -3557,10 +3775,10 @@ public class AMHLocalUiServer {
               if (isForm) {
                 WriteBytes(stream, 410, "Gone", "text/html; charset=utf-8",
                   Encoding.UTF8.GetBytes("<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>انتهت الجلسة</title></head><body style=\"background:#0B0D11;color:#fbbf24;font-family:Tahoma,sans-serif;text-align:center;padding:40px\">انتهت صلاحية جلسة تسجيل الدخول. أعد المحاولة من داخل البرنامج.</body></html>"),
-                  "no-store", false);
+                  "no-store", false, reqCorsOrigin);
               } else {
                 WriteBytes(stream, 410, "Gone", "application/json; charset=utf-8",
-                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"SESSION_EXPIRED_OR_USED\"}"), "no-store", false);
+                  Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"SESSION_EXPIRED_OR_USED\"}"), "no-store", false, reqCorsOrigin);
               }
               return;
             }
@@ -3568,10 +3786,10 @@ public class AMHLocalUiServer {
             BringAmhWindowToFront();
             if (isForm) {
               WriteBytes(stream, 200, "OK", "text/html; charset=utf-8",
-                Encoding.UTF8.GetBytes(BuildAuthDoneHtml()), "no-store", false);
+                Encoding.UTF8.GetBytes(BuildAuthDoneHtml()), "no-store", false, reqCorsOrigin);
             } else {
               WriteBytes(stream, 200, "OK", "application/json; charset=utf-8",
-                Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false);
+                Encoding.UTF8.GetBytes("{\"ok\":true}"), "no-store", false, reqCorsOrigin);
             }
             return;
           }
@@ -3994,14 +4212,21 @@ public class AMHLocalUiServer {
   }
 
   private void WriteBytes(NetworkStream stream, int code, string statusText, string contentType, byte[] body, string cacheControl, bool headOnly) {
+    WriteBytes(stream, code, statusText, contentType, body, cacheControl, headOnly, "*");
+  }
+
+  private void WriteBytes(NetworkStream stream, int code, string statusText, string contentType, byte[] body, string cacheControl, bool headOnly, string corsOrigin) {
+    string allowOrigin = string.IsNullOrWhiteSpace(corsOrigin) ? "*" : corsOrigin;
     string hdr = "HTTP/1.1 " + code + " " + statusText + "\r\n" +
       "Content-Type: " + contentType + "\r\n" +
       "Content-Length: " + body.Length + "\r\n" +
       "Cache-Control: " + cacheControl + "\r\n" +
-      "Access-Control-Allow-Origin: *\r\n" +
+      "Access-Control-Allow-Origin: " + allowOrigin + "\r\n" +
       "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
-      "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, Last-Event-ID, X-Requested-With\r\n" +
+      "Access-Control-Allow-Headers: Content-Type, Content-Encoding, Authorization, X-AMH-Refresh-Token, X-AMH-Poll-Secret, X-AMH-UID, Last-Event-ID, X-Requested-With, Access-Control-Request-Private-Network\r\n" +
       "Access-Control-Allow-Private-Network: true\r\n" +
+      "Access-Control-Max-Age: 86400\r\n" +
+      "Vary: Origin\r\n" +
       "Connection: close\r\n\r\n";
     byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
     stream.Write(hdrBytes, 0, hdrBytes.Length);

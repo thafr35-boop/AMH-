@@ -3169,7 +3169,7 @@ export function buildWindowsSilentPrintBridgeBat(appUrl?: string): string {
     (appUrl && appUrl.trim()) ||
     (typeof window !== 'undefined' && window.location?.origin
       ? `${window.location.origin}${window.location.pathname || '/'}`
-      : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app/');
+      : 'https://amh-studio.ai.studio/');
 
   const ps1Bridge = [
     '$ErrorActionPreference = "SilentlyContinue"',

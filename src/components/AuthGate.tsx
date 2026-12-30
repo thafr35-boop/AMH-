@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import {
   formatGoogleAuthErrorArabic,
-  isCppWebView2Host,
   isDesktopLocalExe,
   isLocalhostMobileApp,
   isNativeMobileWebView,
@@ -32,7 +31,6 @@ import {
   launchExternalChromeAuth,
   launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
-  resolveDesktopAuthBridgeCandidates,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
   type MobileAuthBridgeSession,
@@ -71,7 +69,9 @@ function loadPersistedBridgeSession(): MobileAuthBridgeSession | null {
       !parsed.sid ||
       !parsed.pollSecret ||
       Date.now() > Number(parsed.expiresAt || 0) ||
-      (parsed.clientType === 'windows-exe' && isPreviewAuthGateOrigin(parsed.chromeFallbackUrl))
+      (parsed.clientType === 'windows-exe' &&
+        (isPreviewAuthGateOrigin(parsed.chromeFallbackUrl) ||
+          !parsed.chromeFallbackUrl.includes('/desktop-auth')))
     ) {
       window.localStorage.removeItem(MOBILE_BRIDGE_STORAGE_KEY);
       return null;
@@ -120,11 +120,17 @@ export function AuthGate({ bridgeAuthError }: Props) {
   const [mobileCloudUrlMsg, setMobileCloudUrlMsg] = useState<string | null>(null);
   const completingRelayRef = useRef(false);
   const authPopupRef = useRef<Window | null>(null);
+  const relaunchGuardRef = useRef(0);
   const isOnline = useOnlineStatus();
 
   const currentMobileCloudOrigin =
     getSavedCustomCloudOrigin() || AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN;
   const mobileUsesPreviewGate = isPreviewAuthGateOrigin(currentMobileCloudOrigin);
+
+  const updateActiveBridgeSession = useCallback((next: MobileAuthBridgeSession | null) => {
+    persistBridgeSession(next);
+    setActiveBridgeSession(next);
+  }, []);
 
   const handleSaveMobileCloudUrl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,11 +164,6 @@ export function AuthGate({ bridgeAuthError }: Props) {
         : 'تم حفظ رابط الخادم السحابي بنجاح ✓ يمكنك الآن الدخول بحساب Google.'
     );
   };
-
-  const updateActiveBridgeSession = useCallback((next: MobileAuthBridgeSession | null) => {
-    persistBridgeSession(next);
-    setActiveBridgeSession(next);
-  }, []);
 
   const completeLoginWithBridgeTokens = useCallback(
     async (tokens: { idToken?: string; accessToken?: string; expiresInSec?: number }) => {
@@ -388,58 +389,6 @@ export function AuthGate({ bridgeAuthError }: Props) {
     }
   };
 
-  const handleDesktopExeDirectLogin = async (forceAccountPicker = false) => {
-    if (!isOnline) {
-      setError(
-        'الجهاز غير متصل بالإنترنت حالياً — يرجى الاتصال بالإنترنت لتسجيل الدخول السحابي.'
-      );
-      return;
-    }
-
-    updateActiveBridgeSession(null);
-    setBusy(true);
-    setError(null);
-
-    try {
-      const cred = await signInWithGoogleAndExtractTokens(forceAccountPicker);
-      if (cred?.user) {
-        saveCachedUserSession(cred.user);
-      }
-      void focusDesktopExeWindow();
-    } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code || '')
-          : '';
-      const msg = err instanceof Error ? err.message : String(err || '');
-      const combined = `${code} ${msg}`;
-
-      const isRecoverablePopupFailure =
-        /unauthorized-domain|operation-not-allowed|internal-error|missing-initial-state|disallowed_useragent|popup-blocked|operation-not-supported|web-storage-unsupported/i.test(
-          combined
-        );
-
-      if (isRecoverablePopupFailure) {
-        try {
-          const candidates = await resolveDesktopAuthBridgeCandidates();
-          const bestOrigin = candidates[0] || '';
-          if (bestOrigin && !isPreviewAuthGateOrigin(bestOrigin)) {
-            setBusy(false);
-            await handleOpenDesktopAuthBridge(forceAccountPicker);
-            return;
-          }
-        } catch {
-          // Fall through to showing error + pairing box
-        }
-        setShowPairingBox(true);
-      }
-
-      setError(formatGoogleAuthErrorArabic(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleDirectGoogleLogin = async (forceAccountPicker = false) => {
     if (!isOnline) {
       setError(
@@ -471,17 +420,62 @@ export function AuthGate({ bridgeAuthError }: Props) {
     }
   };
 
+  const handleResumeOrRefreshDesktopBridge = async (forceAccountPicker = false) => {
+    if (!isOnline) {
+      setError(
+        'الجهاز غير متصل بالإنترنت حالياً — يرجى الاتصال بالإنترنت لتسجيل الدخول السحابي.'
+      );
+      return;
+    }
+
+    if (
+      !forceAccountPicker &&
+      activeBridgeSession?.clientType === 'windows-exe' &&
+      activeBridgeSession.chromeFallbackUrl
+    ) {
+      if (activeBridgeSession.sid && activeBridgeSession.pollSecret) {
+        try {
+          const check = await pollMobileAuthBridgeSession(activeBridgeSession);
+          if (check.status === 'ready' && check.tokens) {
+            await completeLoginWithBridgeTokens(check.tokens);
+            return;
+          }
+          if (check.status === 'expired') {
+            updateActiveBridgeSession(null);
+            await handleOpenDesktopAuthBridge(false);
+            return;
+          }
+        } catch {
+          // Transient poll error; fall through to guarded relaunch
+        }
+      }
+      const now = Date.now();
+      if (now - relaunchGuardRef.current < 1500) {
+        return;
+      }
+      relaunchGuardRef.current = now;
+      const opened = await launchExternalDesktopBrowserAuth(activeBridgeSession.chromeFallbackUrl);
+      if (!opened) {
+        await handleOpenDesktopAuthBridge(false);
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (now - relaunchGuardRef.current < 1200) {
+      return;
+    }
+    relaunchGuardRef.current = now;
+    await handleOpenDesktopAuthBridge(forceAccountPicker);
+  };
+
   const handlePrimaryLogin = (forceAccountPicker = false) => {
     if (isMobileApp || isLocalhostMobile) {
       void handleOpenMobileChromeAuthBridge(forceAccountPicker);
       return;
     }
     if (isSetupDesktop) {
-      if (!isCppWebView2Host()) {
-        void handleDesktopExeDirectLogin(forceAccountPicker);
-      } else {
-        void handleOpenDesktopAuthBridge(forceAccountPicker);
-      }
+      void handleResumeOrRefreshDesktopBridge(forceAccountPicker);
       return;
     }
     void handleDirectGoogleLogin(forceAccountPicker);
@@ -659,17 +653,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                     <>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (activeBridgeSession?.chromeFallbackUrl) {
-                            void launchExternalDesktopBrowserAuth(
-                              activeBridgeSession.chromeFallbackUrl
-                            ).then((opened) => {
-                              if (!opened) void handleOpenDesktopAuthBridge(false);
-                            });
-                          } else {
-                            void handleOpenDesktopAuthBridge(false);
-                          }
-                        }}
+                        onClick={() => void handleResumeOrRefreshDesktopBridge(false)}
                         className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                       >
                         <ExternalLink className="w-3.5 h-3.5 shrink-0" />
@@ -744,8 +728,8 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   />
                 </svg>
                 <span>
-                  {activeBridgeSession && (!isSetupDesktop || isCppWebView2Host())
-                    ? 'إعادة فتح نافذة Google لإكمال الدخول'
+                  {activeBridgeSession?.clientType === 'windows-exe'
+                    ? 'التحقق من إكمال الدخول أو إعادة الفتح'
                     : busy
                       ? 'جارٍ الاتصال بالسحابة...'
                       : 'تسجيل الدخول بحساب Google السحابي'}

@@ -56,7 +56,7 @@ const ENV_WA_CLOUD_ORIGIN =
 const FALLBACK_REMOTE_ORIGIN =
   ENV_WA_CLOUD_ORIGIN && /^https:\/\//i.test(ENV_WA_CLOUD_ORIGIN)
     ? ENV_WA_CLOUD_ORIGIN
-    : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+    : 'https://amh-studio.ai.studio';
 const KEEPALIVE_INTERVAL_MS = 35_000;
 const RESUME_THROTTLE_MS = 6_000;
 export const OPEN_BG_WA_LINKER_EVENT = 'amh-open-bg-wa-linker';

@@ -57,7 +57,7 @@ import {
 } from './server/syncRelayService.ts';
 
 const PERMANENT_PROD_ORIGIN =
-  'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+  'https://amh-studio.ai.studio';
 
 function sanitizeProductionOrigin(raw: string): string {
   const clean = String(raw || '').trim().replace(/\/+$/, '');
@@ -835,6 +835,7 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   const TRUSTED_APP_HOSTS = new Set([
+    'amh-studio.ai.studio',
     'ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app',
     'ais-dev-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app',
   ]);
@@ -1044,7 +1045,7 @@ async function startServer() {
     expiresInSec?: number;
   }
 
-  const AUTH_BRIDGE_TTL_MS = 5 * 60 * 1000;
+  const AUTH_BRIDGE_TTL_MS = 15 * 60 * 1000;
   const AUTH_BRIDGE_MAX_ENTRIES = 500;
   const authBridgeSessions = new Map<string, AuthBridgeEntry>();
   const authBridgeRateMap = new Map<string, { count: number; windowStart: number }>();
@@ -4105,9 +4106,44 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
       },
       appType: 'spa',
     });
+    app.get('/desktop-auth', async (req, res, next) => {
+      try {
+        const indexPath = path.resolve(__dirname, 'index.html');
+        const template = fs
+          .readFileSync(indexPath, 'utf8')
+          .replace(
+            /<title>[\s\S]*?<\/title>/i,
+            '<title>تأكيد تسجيل الدخول السحابي لبرنامج المحاسبة</title>'
+          );
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        res.status(200).type('html').send(transformed);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    app.get('/desktop-auth', (_req, res) => {
+      const indexHtml = path.join(distDir, 'index.html');
+      if (!fs.existsSync(indexHtml)) {
+        res.status(404).send('Build artifacts not found. Run npm run build first.');
+        return;
+      }
+      const bridgeHtml = fs
+        .readFileSync(indexHtml, 'utf8')
+        .replace(
+          /<title>[\s\S]*?<\/title>/i,
+          '<title>تأكيد تسجيل الدخول السحابي لبرنامج المحاسبة</title>'
+        );
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.status(200).type('html').send(bridgeHtml);
+    });
     app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');

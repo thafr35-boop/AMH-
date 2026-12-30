@@ -17,7 +17,7 @@ const ENV_CLOUD_ORIGIN =
 export const PERMANENT_SHARED_APP_URL =
   ENV_CLOUD_ORIGIN && /^https:\/\//i.test(ENV_CLOUD_ORIGIN)
     ? ENV_CLOUD_ORIGIN
-    : 'https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+    : 'https://amh-studio.ai.studio';
 
 export const AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN = PERMANENT_SHARED_APP_URL;
 
@@ -688,7 +688,7 @@ function buildAndroidFiles(opts: PackageBuilderOptions) {
     try {
       return new URL(safeBase).host;
     } catch {
-      return 'ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app';
+      return 'amh-studio.ai.studio';
     }
   })();
   const safeVersion = /^\d+\.\d+\.\d+$/.test((opts.appVersion || '').trim())

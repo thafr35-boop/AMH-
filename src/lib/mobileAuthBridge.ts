@@ -230,35 +230,40 @@ export async function startDesktopAuthBridgeSession(
   // (http://localhost:45731/__amh_auth_bridge/start). This completely eliminates AI Studio cookie-check
   // 302 redirects, CORS issues, Cloud Run restarts, and network stalls!
   if (typeof window !== 'undefined' && isLocalhostOrigin()) {
-    try {
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 2000);
-      try {
-        const localRes = await fetch('/__amh_auth_bridge/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ client: 'windows-exe' }),
-          signal: ctrl.signal,
-        });
-        if (localRes.ok) {
-          const parsed = (await localRes.json()) as {
-            ok?: boolean;
-            sid?: string;
-            pollSecret?: string;
-            expiresInMs?: number;
-          };
-          if (parsed?.sid && parsed?.pollSecret) {
-            sid = parsed.sid;
-            pollSecret = parsed.pollSecret;
-            expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
-            isLocalBridge = true;
-          }
-        }
-      } finally {
-        window.clearTimeout(timer);
+    for (let attempt = 0; attempt < 2 && !isLocalBridge; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => window.setTimeout(r, 250));
       }
-    } catch {
-      // Older EXE shell without /__amh_auth_bridge/start; fall back to cloud relay
+      try {
+        const ctrl = new AbortController();
+        const timer = window.setTimeout(() => ctrl.abort(), 2500);
+        try {
+          const localRes = await fetch('/__amh_auth_bridge/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client: 'windows-exe' }),
+            signal: ctrl.signal,
+          });
+          if (localRes.ok) {
+            const parsed = (await localRes.json()) as {
+              ok?: boolean;
+              sid?: string;
+              pollSecret?: string;
+              expiresInMs?: number;
+            };
+            if (parsed?.sid && parsed?.pollSecret) {
+              sid = parsed.sid;
+              pollSecret = parsed.pollSecret;
+              expiresInMs = Number(parsed.expiresInMs) || expiresInMs;
+              isLocalBridge = true;
+            }
+          }
+        } finally {
+          window.clearTimeout(timer);
+        }
+      } catch {
+        // Retry once or fall back cleanly
+      }
     }
   }
 
@@ -332,7 +337,15 @@ export async function startDesktopAuthBridgeSession(
     query.set('prompt', 'select_account');
   }
 
-  const bridgeUrl = `${chosenOrigin}/?${query.toString()}`;
+  // If the only HTTPS origin is an AI Studio protected preview gate (ais-pre- / ais-dev-)
+  // AND our local loopback bridge (http://localhost:45731) is active, route the system browser
+  // to the local loopback DesktopAuthBridge so Google Sign-In works immediately with zero preview gate!
+  const effectiveBridgeOrigin =
+    isLocalBridge && returnOrigin && isPreviewAuthGateOrigin(chosenOrigin)
+      ? returnOrigin
+      : chosenOrigin;
+
+  const bridgeUrl = `${effectiveBridgeOrigin}/desktop-auth?${query.toString()}`;
 
   return {
     sid,
@@ -381,10 +394,13 @@ export function launchExternalChromeAuth(session: MobileAuthBridgeSession): void
 export async function launchExternalDesktopBrowserAuth(url: string): Promise<boolean> {
   if (typeof window === 'undefined' || !isLocalhostOrigin()) return false;
   const cleanUrl = String(url || '').trim();
-  if (!/^https:\/\//i.test(cleanUrl) || cleanUrl.length > 2048) return false;
+  const isSafeExternalUrl =
+    /^https:\/\//i.test(cleanUrl) ||
+    /^http:\/\/(localhost|127\.0\.0\.1):45731(\/|\?|$)/i.test(cleanUrl);
+  if (!isSafeExternalUrl || cleanUrl.length > 2048) return false;
   try {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 3000);
+    const timer = window.setTimeout(() => ctrl.abort(), 4500);
     try {
       const res = await fetch('/__amh_open_external', {
         method: 'POST',

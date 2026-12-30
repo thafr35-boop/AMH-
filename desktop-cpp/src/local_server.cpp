@@ -603,7 +603,10 @@ void LocalHttpServer::HandleClient(SOCKET clientSock) {
   // 5. Launch external system browser safely for Google OAuth / Drive Auth Bridge
   if (pathOnly == "/__amh_open_external" && method == "POST") {
     std::string targetUrl = ExtractJsonStringField(body, "url");
-    bool safeUrl = targetUrl.rfind("https://", 0) == 0 && targetUrl.size() <= 2048;
+    bool safeUrl = (targetUrl.rfind("https://", 0) == 0 ||
+                    targetUrl.rfind("http://localhost:45731/", 0) == 0 ||
+                    targetUrl.rfind("http://127.0.0.1:45731/", 0) == 0) &&
+                   targetUrl.size() <= 2048;
     if (safeUrl) {
       for (char ch : targetUrl) {
         unsigned char uc = static_cast<unsigned char>(ch);
