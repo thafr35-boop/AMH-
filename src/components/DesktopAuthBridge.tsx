@@ -293,33 +293,18 @@ export function DesktopAuthBridge() {
         return;
       }
 
-      // 3) If this is a localBridge session and fetch() was blocked by browser PNA, use a standard
-      //    top-level form POST directly to http://localhost:45731/__amh_auth_bridge/complete (no CORS/PNA block!).
+      // 3) If this is a localBridge session and fetch() was blocked by browser PNA/Shields,
+      //    navigate top-level to http://localhost:45731/oauth-callback#... (never blocked by CORS, PNA, or insecure-form warnings!).
       if (isLocalBridge && sessionSid && isLocalReturnUrl && !postedViaLocalBridge) {
-        try {
-          const form = document.createElement('form');
-          form.method = 'POST';
-          form.action = `${returnOrigin}/__amh_auth_bridge/complete`;
-          form.style.display = 'none';
-          const fields: Record<string, string> = {
-            sid: sessionSid,
-            idToken,
-            accessToken,
-            email,
-          };
-          for (const [k, v] of Object.entries(fields)) {
-            const input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = k;
-            input.value = v;
-            form.appendChild(input);
-          }
-          document.body.appendChild(form);
-          form.submit();
-          return;
-        } catch {
-          // Fall through to hash redirect below
-        }
+        const oauthHash = new URLSearchParams();
+        oauthHash.set('sid', sessionSid);
+        if (idToken) oauthHash.set('id_token', idToken);
+        if (accessToken) oauthHash.set('access_token', accessToken);
+        if (email) oauthHash.set('email', email);
+        const callbackUrl = `${returnOrigin}/oauth-callback#${oauthHash.toString()}`;
+        setReturnTargetUrl(callbackUrl);
+        window.location.replace(callbackUrl);
+        return;
       }
 
       // 4) Otherwise redirect this window directly back to localhost:45731 with hash tokens.

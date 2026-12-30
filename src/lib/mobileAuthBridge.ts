@@ -92,6 +92,11 @@ export async function resolveDesktopAuthBridgeCandidates(): Promise<string[]> {
   if (fallback && !candidates.includes(fallback)) {
     candidates.push(fallback);
   }
+  candidates.sort((a, b) => {
+    const aPrev = isPreviewAuthGateOrigin(a) ? 1 : 0;
+    const bPrev = isPreviewAuthGateOrigin(b) ? 1 : 0;
+    return aPrev - bPrev;
+  });
   return candidates;
 }
 

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   formatGoogleAuthErrorArabic,
+  isCppWebView2Host,
   isDesktopLocalExe,
   isLocalhostMobileApp,
   isNativeMobileWebView,
@@ -31,6 +32,7 @@ import {
   launchExternalChromeAuth,
   launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
+  resolveDesktopAuthBridgeCandidates,
   startDesktopAuthBridgeSession,
   startMobileAuthBridgeSession,
   type MobileAuthBridgeSession,
@@ -123,7 +125,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     getSavedCustomCloudOrigin() || AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN;
   const mobileUsesPreviewGate = isPreviewAuthGateOrigin(currentMobileCloudOrigin);
 
-  const handleSaveMobileCloudUrl = (e: React.FormEvent) => {
+  const handleSaveMobileCloudUrl = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = mobileCloudUrlInput.trim();
     if (!raw) {
@@ -135,6 +137,17 @@ export function AuthGate({ bridgeAuthError }: Props) {
     if (!saved) {
       setMobileCloudUrlMsg('يرجى إدخال رابط https:// صحيح غير رابط معاينة داخلي.');
       return;
+    }
+    if (isSetupDesktop) {
+      try {
+        await fetch('/__amh_update_cloud', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cloudOrigin: saved }),
+        });
+      } catch {
+        // Ignore if local update route unavailable
+      }
     }
     setMobileCloudUrlInput(saved);
     updateActiveBridgeSession(null);
@@ -325,6 +338,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
       // Prefer native EXE external system-browser launcher (avoids WebView2/popup blocks & keeps EXE open)
       const openedExternally = await launchExternalDesktopBrowserAuth(session.chromeFallbackUrl);
       if (openedExternally) {
+        setBusy(false);
         return;
       }
 
@@ -341,6 +355,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
 
       if (popup && !popup.closed) {
         authPopupRef.current = popup;
+        setBusy(false);
         try {
           popup.focus();
         } catch {
@@ -353,6 +368,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
       // only navigate the current window if there is no relay session id to poll.
       if (session.sid && session.pollSecret) {
         setShowPairingBox(true);
+        setBusy(false);
         setError(
           'تعذر فتح المتصفح تلقائياً. اضغط «نسخ الرابط» بالأسفل وافتحه في Chrome/Edge لإتمام الدخول وسيعود الحساب تلقائياً.'
         );
@@ -367,6 +383,58 @@ export function AuthGate({ bridgeAuthError }: Props) {
         msg ||
           'تعذر فتح بوابة Google السحابية. استخدم «رمز الربط السحابي AMH-PAIR» بالأسفل لتفعيل حسابك.'
       );
+      setBusy(false);
+    }
+  };
+
+  const handleDesktopExeDirectLogin = async (forceAccountPicker = false) => {
+    if (!isOnline) {
+      setError(
+        'الجهاز غير متصل بالإنترنت حالياً — يرجى الاتصال بالإنترنت لتسجيل الدخول السحابي.'
+      );
+      return;
+    }
+
+    updateActiveBridgeSession(null);
+    setBusy(true);
+    setError(null);
+
+    try {
+      const cred = await signInWithGoogle(forceAccountPicker);
+      if (cred?.user) {
+        saveCachedUserSession(cred.user);
+      }
+      void focusDesktopExeWindow();
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const msg = err instanceof Error ? err.message : String(err || '');
+      const combined = `${code} ${msg}`;
+
+      const isRecoverablePopupFailure =
+        /unauthorized-domain|operation-not-allowed|internal-error|missing-initial-state|disallowed_useragent|popup-blocked|operation-not-supported|web-storage-unsupported/i.test(
+          combined
+        );
+
+      if (isRecoverablePopupFailure) {
+        try {
+          const candidates = await resolveDesktopAuthBridgeCandidates();
+          const bestOrigin = candidates[0] || '';
+          if (bestOrigin && !isPreviewAuthGateOrigin(bestOrigin)) {
+            setBusy(false);
+            await handleOpenDesktopAuthBridge(forceAccountPicker);
+            return;
+          }
+        } catch {
+          // Fall through to showing error + pairing box
+        }
+        setShowPairingBox(true);
+      }
+
+      setError(formatGoogleAuthErrorArabic(err));
+    } finally {
       setBusy(false);
     }
   };
@@ -408,7 +476,11 @@ export function AuthGate({ bridgeAuthError }: Props) {
       return;
     }
     if (isSetupDesktop) {
-      void handleOpenDesktopAuthBridge(forceAccountPicker);
+      if (!isCppWebView2Host()) {
+        void handleDesktopExeDirectLogin(forceAccountPicker);
+      } else {
+        void handleOpenDesktopAuthBridge(forceAccountPicker);
+      }
       return;
     }
     void handleDirectGoogleLogin(forceAccountPicker);
@@ -671,7 +743,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   />
                 </svg>
                 <span>
-                  {activeBridgeSession
+                  {activeBridgeSession && (!isSetupDesktop || isCppWebView2Host())
                     ? 'إعادة فتح نافذة Google لإكمال الدخول'
                     : busy
                       ? 'جارٍ الاتصال بالسحابة...'
@@ -787,7 +859,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   الدخول برمز الربط (AMH-PAIR)
                 </button>
               )}
-              {(isMobileApp || isLocalhostMobile) && (
+              {(isMobileApp || isLocalhostMobile || isSetupDesktop) && (
                 <button
                   type="button"
                   onClick={() => setShowMobileCloudConfig((v) => !v)}
@@ -800,20 +872,25 @@ export function AuthGate({ bridgeAuthError }: Props) {
               )}
             </div>
 
-            {(isMobileApp || isLocalhostMobile) && (showMobileCloudConfig || mobileUsesPreviewGate) && (
+            {((isMobileApp || isLocalhostMobile) && (showMobileCloudConfig || mobileUsesPreviewGate) ||
+              (isSetupDesktop && showMobileCloudConfig)) && (
               <form
-                onSubmit={handleSaveMobileCloudUrl}
+                onSubmit={(e) => void handleSaveMobileCloudUrl(e)}
                 className="p-3 rounded-xl bg-[#171C28] border border-amber-500/30 space-y-2 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-amber-300">رابط الخادم السحابي (للهاتف)</span>
+                  <span className="font-bold text-amber-300">
+                    {isSetupDesktop ? 'رابط الخادم السحابي (للكمبيوتر)' : 'رابط الخادم السحابي (للهاتف)'}
+                  </span>
                   <span className="text-[10px] text-[#9BA2B0] font-mono-num truncate max-w-[160px]" dir="ltr">
                     {currentMobileCloudOrigin.replace(/^https:\/\//i, '')}
                   </span>
                 </div>
                 {mobileUsesPreviewGate && (
                   <p className="text-[11px] text-amber-200/90 leading-snug">
-                    الرابط الحالي رابط معاينة خاص. لتفعيل الربط المباشر بجوجل والمزامنة على الهاتف، الصق رابط الخادم العام (Publish) هنا:
+                    {isSetupDesktop
+                      ? 'الرابط الحالي رابط معاينة خاص. لتفعيل المزامنة السحابية وواتساب على الكمبيوتر، الصق رابط الخادم العام (Publish) هنا:'
+                      : 'الرابط الحالي رابط معاينة خاص. لتفعيل الربط المباشر بجوجل والمزامنة على الهاتف، الصق رابط الخادم العام (Publish) هنا:'}
                   </p>
                 )}
                 <div className="flex items-center gap-1.5">
