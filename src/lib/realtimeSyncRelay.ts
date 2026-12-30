@@ -353,6 +353,8 @@ export function clearStoredRelayOutbox(uid: string): void {
   try {
     window.localStorage.removeItem(`${OUTBOX_STORAGE_PREFIX}${uid}`);
     window.localStorage.removeItem(`${SEQ_STORAGE_PREFIX}${uid}`);
+    window.localStorage.removeItem(`${MOBILE_VOUCHER_OUTBOX_PREFIX}${uid}`);
+    window.localStorage.removeItem(`${MOBILE_REMINDER_OUTBOX_PREFIX}${uid}`);
   } catch {
     // ignore storage errors
   }
@@ -360,7 +362,7 @@ export function clearStoredRelayOutbox(uid: string): void {
 
 function readOutbox(uid: string): Map<string, SyncRelayOp> {
   const map = new Map<string, SyncRelayOp>();
-  if (typeof window === 'undefined' || !uid) return map;
+  if (isPhoneReadOnlyMode() || typeof window === 'undefined' || !uid) return map;
   try {
     const raw = window.localStorage.getItem(`${OUTBOX_STORAGE_PREFIX}${uid}`);
     if (!raw) return map;
@@ -390,7 +392,7 @@ const CRITICAL_OUTBOX_COLS = new Set([
 ]);
 
 function writeOutbox(uid: string, map: Map<string, SyncRelayOp>): void {
-  if (typeof window === 'undefined' || !uid) return;
+  if (isPhoneReadOnlyMode() || typeof window === 'undefined' || !uid) return;
   const key = `${OUTBOX_STORAGE_PREFIX}${uid}`;
   if (map.size === 0) {
     try {
@@ -1819,7 +1821,7 @@ function writeMobileVoucherOutbox(uid: string, map: Map<string, MobileVoucherOut
 }
 
 export function getMobileVoucherOutboxCount(uid: string | null | undefined): number {
-  if (!uid) return 0;
+  if (isPhoneReadOnlyMode() || !uid) return 0;
   return readMobileVoucherOutbox(uid).size;
 }
 
@@ -1838,11 +1840,14 @@ export async function pushMobileVoucherToRelay(
   voucher: Record<string, unknown>,
   options?: { platform?: string; updatedAtMs?: number }
 ): Promise<MobileVoucherUpsertResult> {
+  if (isPhoneReadOnlyMode() || !canMutateVouchersOnMobile()) {
+    return {
+      ok: false,
+      error: 'الهاتف في وضع العرض والمراجعة فقط — لا يتم رفع أي بيانات من الهاتف',
+    };
+  }
   if (!uid || !voucher || typeof voucher !== 'object') {
     return { ok: false, error: 'بيانات السند غير مكتملة' };
-  }
-  if (!canMutateVouchersOnMobile() && isPhoneReadOnlyMode()) {
-    return { ok: false, error: 'غير مسموح بهذه العملية على هذا الجهاز' };
   }
   const docId = String(voucher.id || '').trim();
   if (!docId) {
@@ -1951,6 +1956,10 @@ let mobileVoucherFlushPromise: Promise<number> | null = null;
 
 export async function flushMobileVoucherOutbox(uid: string): Promise<number> {
   if (!uid) return 0;
+  if (isPhoneReadOnlyMode()) {
+    writeMobileVoucherOutbox(uid, new Map());
+    return 0;
+  }
   if (mobileVoucherFlushPromise) return mobileVoucherFlushPromise;
   const task = (async () => {
     const outbox = readMobileVoucherOutbox(uid);
@@ -2057,7 +2066,7 @@ export function queueMobileReminderSettingsPatch(
     updatedAtMs?: number;
   }
 ): void {
-  if (!uid) return;
+  if (isPhoneReadOnlyMode() || !uid) return;
   const nowMs = patch.updatedAtMs && patch.updatedAtMs > 0 ? patch.updatedAtMs : Date.now();
   const state = readMobileReminderOutbox(uid);
   if (patch.autoSchedule && typeof patch.autoSchedule === 'object') {
@@ -2089,6 +2098,12 @@ export async function pushAutoSendSettingsToRelay(
     platform?: string;
   }
 ): Promise<AutoSendSettingsPushResult> {
+  if (isPhoneReadOnlyMode()) {
+    return {
+      ok: false,
+      error: 'الهاتف في وضع العرض والمراجعة فقط — لا يتم رفع أي بيانات من الهاتف',
+    };
+  }
   if (!uid) {
     return { ok: false, error: 'يرجى تسجيل الدخول أولاً لمزامنة الإعدادات' };
   }
@@ -2165,6 +2180,10 @@ let mobileReminderFlushPromise: Promise<number> | null = null;
 
 export async function flushMobileReminderSettingsOutbox(uid: string): Promise<number> {
   if (!uid) return 0;
+  if (isPhoneReadOnlyMode()) {
+    writeMobileReminderOutbox(uid, { parties: {} });
+    return 0;
+  }
   if (mobileReminderFlushPromise) return mobileReminderFlushPromise;
   const task = (async () => {
     const state = readMobileReminderOutbox(uid);

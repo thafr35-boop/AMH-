@@ -3604,8 +3604,11 @@ export function MuhasibSoftMobileView({
             onUpdateParty={onUpdateParty}
           />
 
-          {/* Mobile Auto-Send Settings Card (Editable + Sync to PC via Relay) */}
-          {onUpdateAutoSendConfig && onBulkApplyAutoSendToAllCustomers && onPushAutoSendSettingsToPc && (
+          {/* Mobile Auto-Send Settings Card (Hidden in strict view & review mode on phone) */}
+          {!readOnlyPhone &&
+            onUpdateAutoSendConfig &&
+            onBulkApplyAutoSendToAllCustomers &&
+            onPushAutoSendSettingsToPc && (
             <MobileAutoSendSettingsCard
               enabled={autoSendEnabled}
               sendTime={autoSendTime}

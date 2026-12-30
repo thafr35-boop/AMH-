@@ -6599,6 +6599,10 @@ export function AccountingView({
                                 href={waUrl}
                                 onClick={(e) => {
                                   e.preventDefault();
+                                  if (isPhoneDevice()) {
+                                    openInstalledWhatsAppApp(p.phone || '', msg, countryCode);
+                                    return;
+                                  }
                                   void (async () => {
                                     let bg = getCachedBackgroundWaStatus();
                                     if (!bg.connected) {

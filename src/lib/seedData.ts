@@ -1,5 +1,6 @@
 import { doc, serverTimestamp, writeBatch as rawWriteBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { isPhoneReadOnlyMode, PHONE_READ_ONLY_MESSAGE } from './appMode';
 import {
   type EmbeddedBatchOp,
   isEmbeddedLocalModeActive,
@@ -39,6 +40,9 @@ function writeBatch(firestore: typeof db) {
 }
 
 export async function seedStandardAccounts(ownerId: string, currency: CurrencyCode = 'YER') {
+  if (isPhoneReadOnlyMode()) {
+    throw new Error(PHONE_READ_ONLY_MESSAGE);
+  }
   const batch = writeBatch(db);
   const now = serverTimestamp();
 
@@ -75,6 +79,9 @@ export async function seedStandardAccounts(ownerId: string, currency: CurrencyCo
 }
 
 export async function seedFullDemoWorkspace(ownerId: string, currency: CurrencyCode = 'YER') {
+  if (isPhoneReadOnlyMode()) {
+    throw new Error(PHONE_READ_ONLY_MESSAGE);
+  }
   await seedStandardAccounts(ownerId, currency);
 
   const batch = writeBatch(db);

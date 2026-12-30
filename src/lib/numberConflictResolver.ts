@@ -14,6 +14,7 @@ import {
   localCommitBatch,
 } from './embeddedDesktopDb';
 import { enqueueRelayPush, type SyncRelayOp } from './realtimeSyncRelay';
+import { isPhoneReadOnlyMode } from './appMode';
 import { formatSyncTimestamp, getOrCreateDeviceIdentity } from './syncEngine';
 import {
   Account,
@@ -414,6 +415,7 @@ export async function resolveNumberConflictsInFirestore(
   imeis: ImeiRecord[],
   context?: NumberConflictReversalContext
 ): Promise<NumberConflictEvent[]> {
+  if (isPhoneReadOnlyMode()) return [];
   const {
     invoicePlans,
     voucherPlans,

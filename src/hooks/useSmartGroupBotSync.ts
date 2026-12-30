@@ -103,7 +103,7 @@ export function useSmartGroupBotSync(params: {
   // 1. Debounced live snapshot push to server WhatsApp Group Bot whenever ERP data changes
   //    Computed inside the debounced timer so it NEVER blocks main-thread UI interactions!
   useEffect(() => {
-    if (loading || !isOnline || !botConfig.enabled) return;
+    if (loading || !isOnline || !botConfig.enabled || isPhoneDevice()) return;
     if (
       parties.length === 0 &&
       products.length === 0 &&
@@ -184,7 +184,7 @@ export function useSmartGroupBotSync(params: {
 
   // 1b. Immediately re-push snapshot whenever background WhatsApp transitions to connected
   useEffect(() => {
-    if (loading || !isOnline) return;
+    if (loading || !isOnline || isPhoneDevice()) return;
     let wasConnected = getCachedBackgroundWaStatus().connected;
     return subscribeBackgroundWaStatus((st) => {
       if (st.connected && !wasConnected && botConfigRef.current.enabled) {

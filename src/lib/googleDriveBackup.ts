@@ -5,6 +5,7 @@ import {
   requestSilentDriveTokenRefresh,
 } from './firebase';
 import type { FullBackupPayload } from '../types/amh';
+import { isPhoneReadOnlyMode, PHONE_READ_ONLY_MESSAGE } from './appMode';
 
 export const AMH_DRIVE_FOLDER_NAME = 'نسخ محاسب AMH الجديدة';
 const DRIVE_META_STORAGE_PREFIX = 'amh_drive_backup_meta_v1_';
@@ -271,6 +272,9 @@ export async function uploadDataSnapshotToGoogleDrive(params: {
   triggerType: 'hourly' | 'manual' | 'auto_daily' | 'pre_restore';
   onProgress?: (pct: number, stageLabel: string) => void;
 }): Promise<{ ok: true; file: DriveBackupFileEntry; meta: DriveBackupMeta; prunedCount?: number }> {
+  if (isPhoneReadOnlyMode()) {
+    throw new Error(PHONE_READ_ONLY_MESSAGE);
+  }
   params.onProgress?.(10, `جارٍ التحقق من مجلد «${AMH_DRIVE_FOLDER_NAME}»...`);
   const folderId = await ensureAmhDriveFolder();
   const now = new Date();
@@ -581,6 +585,7 @@ export async function pruneGoogleDriveBackups(params?: {
   folderId?: string;
   keepFileIds?: string[];
 }): Promise<number> {
+  if (isPhoneReadOnlyMode()) return 0;
   const folderId = params?.folderId || (await ensureAmhDriveFolder());
   const allFiles = await listGoogleDriveBackupsInternal(folderId, 200);
   const toDelete = selectDriveBackupsToPrune(allFiles, params?.keepFileIds || []);

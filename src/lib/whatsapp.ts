@@ -174,6 +174,17 @@ export function openInstalledWhatsAppApp(
 
   const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
 
+  // Fastest offline path: direct Android OS Intent to WhatsApp / WhatsApp Business (~5ms, zero network)
+  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
+    try {
+      if (w.AMHNativeSms.openWhatsAppDirect(normalized || '', message || '', pkg)) {
+        return;
+      }
+    } catch {
+      // Fall through to accessibility bridge / direct whatsapp:// scheme
+    }
+  }
+
   if (normalized && w.AMHNativeAccessibility && typeof w.AMHNativeAccessibility.sendWhatsAppAuto === 'function') {
     try {
       const launched = w.AMHNativeAccessibility.sendWhatsAppAuto(
@@ -189,28 +200,26 @@ export function openInstalledWhatsAppApp(
         return;
       }
     } catch {
-      // Fall through to native direct WhatsApp intent / scheme
-    }
-  }
-
-  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
-    try {
-      if (w.AMHNativeSms.openWhatsAppDirect(normalized || '', message || '', pkg)) {
-        return;
-      }
-    } catch {
       // Fall through to direct whatsapp:// scheme
     }
   }
 
   suppressBeforeUnloadTemporarily(3000);
   const url = buildWhatsAppUrl(phone, message, defaultCountryCode, preferredApp);
-  const link = document.createElement('a');
-  link.href = url;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch {
+    try {
+      window.location.href = url;
+    } catch {
+      // ignore navigation error
+    }
+  }
 }
 
 /**
@@ -266,6 +275,17 @@ export function openWhatsAppDirectChat(
 
   const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
 
+  // Fastest offline path: direct Android OS Intent to WhatsApp / WhatsApp Business (~5ms, zero network)
+  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
+    try {
+      if (w.AMHNativeSms.openWhatsAppDirect(normalized, '', pkg)) {
+        return true;
+      }
+    } catch {
+      // Fall through to accessibility bridge / direct whatsapp:// scheme
+    }
+  }
+
   if (w.AMHNativeAccessibility && typeof w.AMHNativeAccessibility.sendWhatsAppAuto === 'function') {
     try {
       const launched = w.AMHNativeAccessibility.sendWhatsAppAuto(
@@ -281,16 +301,6 @@ export function openWhatsAppDirectChat(
         return true;
       }
     } catch {
-      // Fall through to native direct WhatsApp intent / scheme
-    }
-  }
-
-  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
-    try {
-      if (w.AMHNativeSms.openWhatsAppDirect(normalized, '', pkg)) {
-        return true;
-      }
-    } catch {
       // Fall through to direct whatsapp:// scheme
     }
   }
@@ -298,12 +308,20 @@ export function openWhatsAppDirectChat(
   const url = buildWhatsAppDirectChatUrl(phone, defaultCountryCode, preferredApp);
   if (!url) return false;
   suppressBeforeUnloadTemporarily(3000);
-  const link = document.createElement('a');
-  link.href = url;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch {
+    try {
+      window.location.href = url;
+    } catch {
+      return false;
+    }
+  }
   return true;
 }
 

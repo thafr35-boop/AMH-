@@ -150,7 +150,7 @@ import {
   MuhasibBottomTab,
   MuhasibSoftMobileView,
 } from './MuhasibSoftMobileView';
-import { isPhoneDevice } from '../../lib/appMode';
+import { isPhoneDevice, isPhoneReadOnlyMode, notifyPhoneReadOnlyBlocked } from '../../lib/appMode';
 import type { GlobalAutoTextSchedulerController } from '../../hooks/useGlobalAutoTextScheduler';
 import type { DailyBackupController } from '../../hooks/useDailyBackup';
 
@@ -892,6 +892,10 @@ export function DebtCollectionsView({
   };
 
   const handleSendAuxiliaryWhatsApp = async (phone: string, message: string, label: string) => {
+    if (isPhoneDevice()) {
+      openInstalledWhatsAppApp(phone, message, countryCode, customerAutoSchedule.channel);
+      return;
+    }
     if ((phone || '').replace(/\D/g, '').endsWith('777853253')) {
       await sendOmarDailyReportNow({ mode: 'manual_whatsapp' });
       return;
@@ -938,8 +942,21 @@ export function DebtCollectionsView({
     openInstalledWhatsAppApp(phone, message, countryCode);
   };
 
-  // Send single customer WhatsApp silently in background (never opens WhatsApp app when strict mode is ON)
+  // Send single customer WhatsApp silently in background (on phone: instant direct chat launch, works 100% offline)
   const handleDirectCustomerWhatsApp = async (party: Party, message: string) => {
+    if (isPhoneDevice()) {
+      if (!isValidAutoTextPhone(party.phone, countryCode)) {
+        setNotifFeedback(`لا يوجد رقم هاتف مسجل للعميل «${party.name}».`);
+        return;
+      }
+      openInstalledWhatsAppApp(
+        party.phone || '',
+        message,
+        countryCode,
+        customerAutoSchedule.channel
+      );
+      return;
+    }
     setSendingSingleBgId(party.id);
     try {
       let currentStatus = getCachedBackgroundWaStatus();
@@ -2046,6 +2063,10 @@ export function DebtCollectionsView({
   };
 
   const handleBulkApplyAutoSendToAllCustomers = async () => {
+    if (isPhoneReadOnlyMode()) {
+      notifyPhoneReadOnlyBlocked();
+      return;
+    }
     const includeAmt = customerAutoSchedule.includeAmount !== false;
     const enabled = Boolean(customerAutoSchedule.enabled);
     const freq: DebtReminderFrequency =
@@ -2070,6 +2091,10 @@ export function DebtCollectionsView({
   };
 
   const handlePushAutoSendSettingsToPc = async () => {
+    if (isPhoneReadOnlyMode()) {
+      notifyPhoneReadOnlyBlocked();
+      return;
+    }
     setAutoSendSyncBusy(true);
     setAutoSendSyncFeedback(null);
     try {

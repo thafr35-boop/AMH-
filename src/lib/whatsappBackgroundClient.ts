@@ -7,6 +7,7 @@ import {
   isPreviewAuthGateOrigin,
   saveCustomCloudOrigin,
 } from './customCloudOrigin';
+import { isPhoneDevice } from './appMode';
 
 export type BackgroundWaConnectionState =
   | 'disconnected'
@@ -1695,6 +1696,7 @@ export async function syncGroupBotSnapshot(
     lastBriefingDate?: string;
   }
 ): Promise<{ ok: boolean; status?: SmartGroupBotStatus }> {
+  if (isPhoneDevice()) return { ok: false };
   try {
     const res = await authedFetch(
       '/api/whatsapp/group-bot/sync',

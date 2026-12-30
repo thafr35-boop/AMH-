@@ -48,7 +48,11 @@ import {
   WorkspaceSettings,
 } from '../types/amh';
 
-import { canRunInvoicesVouchersAutoSendOnThisDevice } from '../lib/appMode';
+import {
+  canRunInvoicesVouchersAutoSendOnThisDevice,
+  isPhoneDevice,
+  isPhoneReadOnlyMode,
+} from '../lib/appMode';
 import { formatPartyMultiCurrencyRemainingSummary } from '../lib/multiCurrencyStatement';
 
 export type WhatsAppDispatchTarget =
@@ -618,22 +622,26 @@ export function WhatsAppDispatchModal({
   };
 
   const handleOpenWhatsAppManual = async () => {
-    const approved = await requestSendConfirmation({
-      channel: 'whatsapp',
-      channelLabel: 'فتح واتساب للإرسال',
-      title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
-      recipientLabel,
-      recipientPhone: phone,
-      previewText: message,
-      isAutomatic: false,
-    });
-    if (!approved) return;
+    if (!isPhoneDevice()) {
+      const approved = await requestSendConfirmation({
+        channel: 'whatsapp',
+        channelLabel: 'فتح واتساب للإرسال',
+        title: `هل تريد إرسال ${docTitle} عبر واتساب؟`,
+        recipientLabel,
+        recipientPhone: phone,
+        previewText: message,
+        isAutomatic: false,
+      });
+      if (!approved) return;
+    }
     openInstalledWhatsAppApp(phone, message, activeCode);
     setSentDone('manual');
     setSentRecipientIndices((prev) =>
       prev.includes(activeRecipientIdx) ? prev : [...prev, activeRecipientIdx]
     );
-    void onMarkSent(cleanPhoneForSave(phone, activeCode));
+    if (!isPhoneReadOnlyMode()) {
+      void onMarkSent(cleanPhoneForSave(phone, activeCode));
+    }
     if (target.kind === 'voucher' && multiVoucherTargets.length > 1) {
       const nextIdx = (activeRecipientIdx + 1) % multiVoucherTargets.length;
       if (nextIdx !== activeRecipientIdx) {

@@ -107,10 +107,10 @@ export function isComputerDevice(): boolean {
 }
 
 /**
- * Policy: Schedule send-time editing is allowed ONLY on Phone.
+ * Policy: Phone is strictly view & review only; schedule edits are disabled on phone.
  */
 export function canEditScheduleTimesOnThisDevice(): boolean {
-  return isPhoneDevice();
+  return false;
 }
 
 /**
@@ -191,27 +191,25 @@ export function canRunInvoicesVouchersAutoSendOnThisDevice(): boolean {
 
 export const PHONE_READ_ONLY_EVENT = 'amh-phone-readonly-blocked';
 export const PHONE_READ_ONLY_MESSAGE =
-  'الهاتف في وضع العرض فقط: تتم المزامنة يدوياً عند الضغط على زر «مزامنة» ولا يُسمح بأي تعديل أو إضافة أو حذف من الهاتف.';
+  'الهاتف في وضع العرض والمراجعة فقط: يستقبل ويطابق جميع البيانات من الكمبيوتر والسحابة ولا يرفع أو يعدّل أو يضيف أو يحذف أي بيانات.';
 
 export const MOBILE_VOUCHER_DANGER_TITLE = 'إشعار خطر محاسبي';
 export const MOBILE_VOUCHER_DANGER_MESSAGE =
-  'تنبيه محاسبي هام: سيتم حفظ السند على الهاتف وإرساله إلى الكمبيوتر لتحديث الأرصدة وكشف الحساب فوراً. تأكد من صحة المبلغ والعملة واسم الحساب قبل المتابعة.';
+  'الهاتف في وضع العرض والمراجعة فقط ولا يُسمح بإنشاء أو تعديل أو رفع السندات من الهاتف.';
 
 /**
- * Policy: Phone / APK / Mobile browser is strictly READ-ONLY for ALL data
- * (Invoices, Inventory, Parties, Products, Repairs, Installments, Settings, and all Deletes),
- * EXCEPT guarded Voucher create/edit which requires the red إشعار خطر confirmation dialog.
+ * Policy: Phone / APK / Mobile browser is strictly VIEW & REVIEW ONLY
+ * (zero mutations, zero uploads, receive & match everything from PC/cloud only).
  */
 export function isPhoneReadOnlyMode(): boolean {
   return isPhoneDevice();
 }
 
 /**
- * Guarded Mobile Voucher Create/Edit is allowed ONLY after the user confirms the red
- * `إشعار خطر محاسبي` modal, routing safely to local Embedded DB + Relay `/api/relay/mobile-voucher-upsert`.
+ * Disabled: Phone is strictly view & review only and must never create/edit/upload vouchers.
  */
 export function canMutateVouchersOnMobile(): boolean {
-  return true;
+  return false;
 }
 
 export function notifyPhoneReadOnlyBlocked(customMessage?: string): void {

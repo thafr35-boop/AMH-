@@ -1144,6 +1144,7 @@ export async function pruneCloudBackups(
   manifests: CloudBackupManifest[],
   retentionDays: number
 ): Promise<void> {
+  if (isPhoneReadOnlyMode()) return;
   const safeKeep = Math.min(90, Math.max(7, Math.round(retentionDays || 30)));
   const autoDaily = manifests
     .filter((m) => m.triggerType === 'auto_daily')
@@ -1738,6 +1739,7 @@ export async function parseImportedBackupFile(file: File): Promise<FullBackupPay
 async function commitBatchedOps(
   ops: Array<(batch: ReturnType<typeof writeBatch>) => void>
 ): Promise<boolean> {
+  if (isPhoneReadOnlyMode()) return false;
   if (isFirestoreQuotaPaused() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return false;
   }

@@ -3070,11 +3070,9 @@ export function useAmhData(
         setLocalBalanceChecksum(preChk);
       }
 
-      // Flush queued offline Mobile vouchers AND debt sending/reminder timings BEFORE pulling
-      // so all mobile edits survive offline/quota pauses and reach PC on every sync.
-      if (deviceRole === 'mobile_secondary') {
-        await flushMobileVoucherOutbox(targetUid);
-        await flushMobileReminderSettingsOutbox(targetUid);
+      // Strict view & review mode on phone: clear any stale mobile outboxes and NEVER upload from phone.
+      if (deviceRole === 'mobile_secondary' || isPhoneReadOnlyMode()) {
+        clearStoredRelayOutbox(targetUid);
       }
 
       const pushRes = await flushRelayOutboxDetailed(targetUid, currentDevice.platform);
@@ -3698,8 +3696,9 @@ export function useAmhData(
       }
       if (effectivePullRes.mode === 'snapshot' && effectivePullRes.collections) {
         const readOnlyPhone = isPhoneReadOnlyMode();
-        const hasUnsyncedLocalMobileChanges =
-          getPendingCloudOpsCount(targetUid) > 0 || getMobileVoucherOutboxCount(targetUid) > 0;
+        const hasUnsyncedLocalMobileChanges = readOnlyPhone
+          ? false
+          : getPendingCloudOpsCount(targetUid) > 0 || getMobileVoucherOutboxCount(targetUid) > 0;
         const canVerbatimReplaceOnMobile =
           deviceRole === 'mobile_secondary' &&
           (!options?.skipCollections || options.skipCollections.size === 0) &&
@@ -4007,7 +4006,11 @@ export function useAmhData(
             forceSnapshot: deviceRole === 'mobile_secondary' && Boolean(options?.force),
           });
           let resolvedConflictsCount = 0;
-          if (safetyPrefs.autoResolveNumberConflicts && !resolvingConflictsRef.current) {
+          if (
+            !isPhoneReadOnlyMode() &&
+            safetyPrefs.autoResolveNumberConflicts &&
+            !resolvingConflictsRef.current
+          ) {
             try {
               resolvingConflictsRef.current = true;
               const snapAfter = readEmbeddedWorkspaceData(uid);
@@ -4881,7 +4884,11 @@ export function useAmhData(
 
         // Run automatic conflict check immediately after sync converges
         let resolvedConflictsCount = 0;
-        if (activeSafetyPrefs.autoResolveNumberConflicts && !resolvingConflictsRef.current) {
+        if (
+          !isPhoneReadOnlyMode() &&
+          activeSafetyPrefs.autoResolveNumberConflicts &&
+          !resolvingConflictsRef.current
+        ) {
           try {
             resolvingConflictsRef.current = true;
             const resolved = await resolveNumberConflictsInFirestore(
@@ -5890,6 +5897,10 @@ export function useAmhData(
   // ---------------------------------------------------------------------------
   const runSeedDemo = useCallback(async () => {
     if (!uid) return;
+    if (isPhoneReadOnlyMode()) {
+      notifyPhoneReadOnlyBlocked();
+      return;
+    }
     setSeeding(true);
     try {
       await seedFullDemoWorkspace(uid, activeSettings.baseCurrency);
@@ -5900,6 +5911,10 @@ export function useAmhData(
 
   const runSeedAccountsOnly = useCallback(async () => {
     if (!uid) return;
+    if (isPhoneReadOnlyMode()) {
+      notifyPhoneReadOnlyBlocked();
+      return;
+    }
     setSeeding(true);
     try {
       await seedStandardAccounts(uid, activeSettings.baseCurrency);
@@ -9928,68 +9943,9 @@ export function useAmhData(
       ]);
       const isReminderOnlyPatch = Object.keys(clean).every((k) => REMINDER_ONLY_KEYS.has(k));
 
-      if (isPhoneReadOnlyMode() && isReminderOnlyPatch) {
-        const nowMs = Date.now();
-        const plainPatch: Record<string, unknown> = {
-          ...clean,
-          updatedAt: new Date(nowMs).toISOString(),
-        };
-        await localUpdateDoc(`parties/${id}`, plainPatch);
-        const relayPartyPatch = {
-          id,
-          ...(patch.debtReminderEnabled !== undefined
-            ? { debtReminderEnabled: Boolean(patch.debtReminderEnabled) }
-            : {}),
-          ...(patch.debtReminderIncludeAmount !== undefined
-            ? { debtReminderIncludeAmount: Boolean(patch.debtReminderIncludeAmount) }
-            : {}),
-          ...(patch.debtReminderFrequency !== undefined
-            ? { debtReminderFrequency: String(patch.debtReminderFrequency) }
-            : {}),
-          ...(patch.debtReminderChannel !== undefined
-            ? { debtReminderChannel: String(patch.debtReminderChannel) }
-            : {}),
-          ...(patch.debtNotifyStaff !== undefined
-            ? { debtNotifyStaff: Boolean(patch.debtNotifyStaff) }
-            : {}),
-          ...(patch.nextReminderDate !== undefined
-            ? { nextReminderDate: clampStr(patch.nextReminderDate, 32) }
-            : {}),
-          ...(patch.lastReminderSentAt !== undefined
-            ? { lastReminderSentAt: clampStr(patch.lastReminderSentAt, 40) }
-            : {}),
-          ...(patch.debtReminderNote !== undefined
-            ? { debtReminderNote: clampStr(patch.debtReminderNote, 300) }
-            : {}),
-          ...(patch.smsReminderEnabled !== undefined
-            ? { smsReminderEnabled: Boolean(patch.smsReminderEnabled) }
-            : {}),
-          ...(patch.smsReminderFrequency !== undefined
-            ? { smsReminderFrequency: String(patch.smsReminderFrequency) }
-            : {}),
-          ...(patch.smsReminderSimSlot !== undefined
-            ? { smsReminderSimSlot: String(patch.smsReminderSimSlot) }
-            : {}),
-          ...(patch.nextSmsReminderDate !== undefined
-            ? { nextSmsReminderDate: clampStr(patch.nextSmsReminderDate, 32) }
-            : {}),
-          ...(patch.lastSmsSentAt !== undefined
-            ? { lastSmsSentAt: clampStr(patch.lastSmsSentAt, 40) }
-            : {}),
-          ...(patch.customReminders !== undefined
-            ? { customReminders: clean.customReminders as unknown[] }
-            : {}),
-          updatedAtMs: nowMs,
-        };
-        queueMobileReminderSettingsPatch(uid, {
-          partyUpdate: relayPartyPatch,
-          updatedAtMs: nowMs,
-        });
-        void pushAutoSendSettingsToRelay(uid, {
-          partyUpdates: [relayPartyPatch],
-          updatedAtMs: nowMs,
-        });
-        return;
+      if (isPhoneReadOnlyMode()) {
+        notifyPhoneReadOnlyBlocked();
+        throw new Error(PHONE_READ_ONLY_MESSAGE);
       }
 
       try {
@@ -10701,47 +10657,10 @@ export function useAmhData(
         }
       }
 
-      // Guarded Mobile Voucher Create: persist locally & queue into Relay /api/relay/mobile-voucher-upsert (ZERO Firestore quota writes)
+      // Strict view & review mode on phone: never create or upload vouchers from mobile.
       if (isPhoneReadOnlyMode()) {
-        if (!canMutateVouchersOnMobile()) {
-          notifyPhoneReadOnlyBlocked();
-          throw new Error(PHONE_READ_ONLY_MESSAGE);
-        }
-        const nowIso = new Date().toISOString();
-        const mobileDoc: Record<string, unknown> = {
-          ...voucherPayload,
-          id,
-          sourceDevice: 'mobile',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        const mobileLocalOps: EmbeddedBatchOp[] = [
-          { type: 'set', path: `vouchers/${id}`, data: mobileDoc },
-        ];
-        for (const [code, delta] of Object.entries(accDeltas)) {
-          if (Math.abs(delta) < 0.005) continue;
-          const acc = findAccountByCode(code);
-          if (acc) {
-            mobileLocalOps.push({
-              type: 'update',
-              path: `accounts/${acc.id}`,
-              data: { balance: atomicIncrement(delta), updatedAt: nowIso },
-            });
-          }
-        }
-        for (const [pId, delta] of linePartyDeltas.entries()) {
-          if (Math.abs(delta) < 0.005) continue;
-          mobileLocalOps.push({
-            type: 'update',
-            path: `parties/${pId}`,
-            data: { balance: atomicIncrement(delta), updatedAt: nowIso },
-          });
-        }
-        await localCommitBatch(mobileLocalOps);
-        markLocalDataChanged();
-        const createdMobileVoucher = mobileDoc as unknown as Voucher;
-        void pushMobileVoucherToRelay(uid, mobileDoc, { platform: currentDevice.platform });
-        return createdMobileVoucher;
+        notifyPhoneReadOnlyBlocked();
+        throw new Error(PHONE_READ_ONLY_MESSAGE);
       }
 
       batch.set(doc(db, 'vouchers', id), voucherPayload);
@@ -11002,53 +10921,10 @@ export function useAmhData(
         }
       }
 
-      // Guarded Mobile Voucher Edit: commit locally + push to Relay outbox (ZERO Firestore writes)
+      // Strict view & review mode on phone: never edit or upload vouchers from mobile.
       if (isPhoneReadOnlyMode()) {
-        if (!canMutateVouchersOnMobile()) {
-          notifyPhoneReadOnlyBlocked();
-          throw new Error(PHONE_READ_ONLY_MESSAGE);
-        }
-        const nowIso = new Date().toISOString();
-        const mobilePatch: Record<string, unknown> = {
-          ...updatePatch,
-          sourceDevice: 'mobile',
-          updatedAt: nowIso,
-        };
-        const mobileLocalOps: EmbeddedBatchOp[] = [
-          { type: 'update', path: `vouchers/${existingVoucher.id}`, data: mobilePatch },
-        ];
-        for (const [code, delta] of Object.entries(netAccDeltas)) {
-          if (Math.abs(delta) < 0.005) continue;
-          const acc = findAccountByCode(code);
-          if (acc) {
-            mobileLocalOps.push({
-              type: 'update',
-              path: `accounts/${acc.id}`,
-              data: { balance: atomicIncrement(delta), updatedAt: nowIso },
-            });
-          }
-        }
-        for (const [pId, delta] of partyDeltas.entries()) {
-          if (Math.abs(delta) < 0.005) continue;
-          mobileLocalOps.push({
-            type: 'update',
-            path: `parties/${pId}`,
-            data: { balance: atomicIncrement(delta), updatedAt: nowIso },
-          });
-        }
-        await localCommitBatch(mobileLocalOps);
-        markLocalDataChanged();
-        const updatedMobileVoucher: Voucher = {
-          ...existingVoucher,
-          ...updatePatch,
-          updatedAt: nowIso,
-        };
-        void pushMobileVoucherToRelay(
-          uid,
-          updatedMobileVoucher as unknown as Record<string, unknown>,
-          { platform: currentDevice.platform }
-        );
-        return updatedMobileVoucher;
+        notifyPhoneReadOnlyBlocked();
+        throw new Error(PHONE_READ_ONLY_MESSAGE);
       }
 
       batch.update(doc(db, 'vouchers', existingVoucher.id), updatePatch);
@@ -13343,37 +13219,9 @@ export function useAmhData(
       });
       if (!hasEffectiveChange) return;
 
-      // Allow Mobile APK to edit debt auto-send schedule timings (`autoSchedule`)
-      // even when Read-Only mode is active for invoices/inventory/balances!
-      const isScheduleOnlySettingsPatch = patchEntries.every(
-        ([k]) => k === 'autoSchedule' || k === 'whatsappDebtReminderTemplate'
-      );
-      if (isPhoneReadOnlyMode() && isScheduleOnlySettingsPatch) {
-        const nowMs = Date.now();
-        const normAuto = normalizeAutoScheduleSettings({
-          ...(activeSettings.autoSchedule || {}),
-          ...(patch.autoSchedule || {}),
-          updatedAtMs: nowMs,
-        });
-        const localPatch: Record<string, unknown> = {
-          autoSchedule: normAuto,
-          updatedAt: new Date(nowMs).toISOString(),
-        };
-        if (patch.whatsappDebtReminderTemplate !== undefined) {
-          localPatch.whatsappDebtReminderTemplate = clampStr(
-            patch.whatsappDebtReminderTemplate,
-            1500
-          );
-        }
-        await localSetDoc(`settings/${uid}`, localPatch, true);
-        queueMobileReminderSettingsPatch(uid, {
-          autoSchedule: normAuto as unknown as Record<string, unknown>,
-          updatedAtMs: nowMs,
-        });
-        void pushAutoSendSettingsToRelay(uid, {
-          autoSchedule: normAuto as unknown as Record<string, unknown>,
-          updatedAtMs: nowMs,
-        });
+      // Strict view & review mode on phone: never modify or upload settings from mobile.
+      if (isPhoneReadOnlyMode()) {
+        notifyPhoneReadOnlyBlocked();
         return;
       }
 

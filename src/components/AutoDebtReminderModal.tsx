@@ -156,6 +156,12 @@ export function AutoDebtReminderModal({
   };
 
   const handleSendWhatsApp = async (customer: Party, allowManualFallback = false) => {
+    if (isPhoneDevice()) {
+      openInstalledWhatsAppApp(customer.phone || '', draftMessage, countryCode);
+      setSentCount((n) => n + 1);
+      advanceOrFinish(customer.id);
+      return;
+    }
     setBusy(true);
     setStatusNotice(null);
     try {

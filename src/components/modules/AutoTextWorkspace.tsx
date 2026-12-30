@@ -82,7 +82,7 @@ import {
   WorkspaceSettings,
 } from '../../types/amh';
 import { ContactPickerButton } from '../ContactPickerButton';
-import { isPhoneDevice } from '../../lib/appMode';
+import { isPhoneDevice, isPhoneReadOnlyMode } from '../../lib/appMode';
 
 export interface ActiveRunnerState {
   taskId: string;
@@ -668,30 +668,36 @@ export function AutoTextWorkspace({
               <span>3. الاعتماد والمزامنة</span>
             </div>
 
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => void onBulkApplyAutoSendToAllCustomers?.()}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
-              >
-                <Users className="w-4 h-4" />
-                <span>اعتماد الإعدادات لكل العملاء</span>
-              </button>
+            {isPhoneReadOnlyMode() ? (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 px-3 py-2.5 text-[11px] leading-relaxed text-amber-200 font-bold text-center">
+                الهاتف في وضع العرض والمراجعة فقط — يستقبل ويطابق البيانات من الكمبيوتر ولا يرفع أي تعديلات.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => void onBulkApplyAutoSendToAllCustomers?.()}
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <Users className="w-4 h-4" />
+                  <span>اعتماد الإعدادات لكل العملاء</span>
+                </button>
 
-              <button
-                type="button"
-                disabled={autoSendSyncBusy}
-                onClick={() => void onPushAutoSendSettingsToPc?.()}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
-              >
-                <Save className="w-4 h-4" />
-                <span>
-                  {autoSendSyncBusy
-                    ? 'جاري الرفع للكمبيوتر...'
-                    : 'حفظ ورفع الإعدادات للكمبيوتر'}
-                </span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={autoSendSyncBusy}
+                  onClick={() => void onPushAutoSendSettingsToPc?.()}
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>
+                    {autoSendSyncBusy
+                      ? 'جاري الرفع للكمبيوتر...'
+                      : 'حفظ ورفع الإعدادات للكمبيوتر'}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {autoSendSyncFeedback && (
               <div className="text-[11px] text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-2.5 py-1.5 text-center">
