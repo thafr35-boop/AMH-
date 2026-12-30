@@ -464,9 +464,30 @@ async function fetchWithTimeout(
   timeoutMs: number
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    try {
+      const reason = new Error('انتهت مهلة الاتصال بالخادم السحابي');
+      reason.name = 'AbortError';
+      controller.abort(reason);
+    } catch {
+      controller.abort();
+    }
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (
+      timedOut ||
+      (err instanceof Error &&
+        (err.name === 'AbortError' || /signal is aborted|aborted without reason/i.test(err.message)))
+    ) {
+      const timeoutErr = new Error('انتهت مهلة الاتصال بالخادم السحابي');
+      timeoutErr.name = 'AbortError';
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
   }
@@ -1869,6 +1890,16 @@ export async function sendBackgroundWaGroupDocument(params: {
   }
 
   try {
+    const liveOrigin = isEmbeddedLocalDesktopServer()
+      ? await resolveLiveCloudOrigin()
+      : getRemoteCloudOrigin();
+    if ((isEmbeddedLocalDesktopServer() || isLocalApkClient()) && isPreviewAuthGateOrigin(liveOrigin)) {
+      return {
+        ok: false,
+        error: WA_AUTH_GATE_ERROR,
+      };
+    }
+
     const utf8Bytes = new TextEncoder().encode(params.jsonContent);
     let binary = '';
     const chunkSize = 0x8000;
@@ -1890,34 +1921,50 @@ export async function sendBackgroundWaGroupDocument(params: {
           caption: params.caption || '',
         }),
       },
-      40_000
+      60_000
     );
     if (!res) {
       return { ok: false, error: 'يرجى تسجيل الدخول بحساب Google أولاً.' };
     }
-    const data = (await res.json()) as {
+    const rawText = await res.text().catch(() => '');
+    type GroupDocResponse = {
       ok?: boolean;
+      authGate?: boolean;
       groupJid?: string;
       groupName?: string;
       fileName?: string;
       messageId?: string;
       error?: string;
     };
+    let data: GroupDocResponse | null = null;
+    try {
+      data = rawText ? (JSON.parse(rawText) as GroupDocResponse) : null;
+    } catch {
+      data = null;
+    }
+    if (data?.authGate || /__cookie_check|applet-auth-bridge|<!doctype html|<html/i.test(rawText.slice(0, 512))) {
+      return { ok: false, error: WA_AUTH_GATE_ERROR };
+    }
     return {
-      ok: Boolean(res.ok && data.ok),
-      groupJid: data.groupJid,
-      groupName: data.groupName,
-      fileName: data.fileName,
-      messageId: data.messageId,
-      error: data.error,
+      ok: Boolean(res.ok && data?.ok),
+      groupJid: data?.groupJid,
+      groupName: data?.groupName,
+      fileName: data?.fileName,
+      messageId: data?.messageId,
+      error: data?.error || (!res.ok ? `تعذر إرسال النسخة إلى مجموعة واتساب (HTTP ${res.status}).` : undefined),
     };
   } catch (err) {
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || /signal is aborted|aborted without reason|abort|timeout/i.test(err.message));
+    const msg = isAbort
+      ? 'انتهت مهلة إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.'
+      : err instanceof Error && err.message && !/signal is aborted/i.test(err.message)
+      ? err.message
+      : 'تعذر إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.';
     return {
       ok: false,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'تعذر إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.',
+      error: msg,
     };
   }
 }

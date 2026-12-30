@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
+  auth,
   clearFirestoreQuotaPaused,
   connectGoogleDriveWithPopup,
   db,
+  enableFirestoreSync,
   formatGoogleAuthErrorArabic,
   hydratePersistedGoogleDriveToken,
   isFirestoreQuotaPaused,
   isGoogleDriveTokenValid,
+  isLocalhostMobileApp,
+  isNativeMobileWebView,
   isQuotaExceededError,
   isSetupDesktopExeRuntime,
   isTransientTargetIdError,
@@ -19,9 +23,11 @@ import {
 } from '../lib/firebase';
 import {
   focusDesktopExeWindow,
+  launchExternalChromeAuth,
   launchExternalDesktopBrowserAuth,
   pollMobileAuthBridgeSession,
   startDesktopAuthBridgeSession,
+  startMobileAuthBridgeSession,
 } from '../lib/mobileAuthBridge';
 import { saveCachedUserSession } from '../lib/offlineAuth';
 import {
@@ -66,7 +72,10 @@ import {
   uploadUnifiedBackupToRelayDetailed,
 } from '../lib/realtimeSyncRelay';
 import { formatSyncTimestamp, isPcPrimaryPlatform } from '../lib/syncEngine';
-import { sendBackgroundWaGroupDocument } from '../lib/whatsappBackgroundClient';
+import {
+  isBackgroundWaReadyOrSaved,
+  sendBackgroundWaGroupDocument,
+} from '../lib/whatsappBackgroundClient';
 import {
   Account,
   AuditLogEntry,
@@ -149,6 +158,33 @@ async function clearQuotaWithTimeout(timeoutMs = 3000): Promise<void> {
   }
 }
 
+function formatBackupErrorArabic(err: unknown, fallback: string): string {
+  const name =
+    typeof err === 'object' && err !== null && 'name' in err
+      ? String((err as { name?: unknown }).name || '')
+      : '';
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (
+    name === 'AbortError' ||
+    /signal is aborted|aborted without reason|the operation was aborted/i.test(msg)
+  ) {
+    return 'انتهت مهلة الاتصال بالخادم — يرجى المحاولة مرة أخرى.';
+  }
+  if (/^FIRESTORE_BATCH_TIMEOUT_/.test(msg)) {
+    return 'انتهت مهلة الرفع إلى حساب جوجل — تأكد من اتصال الإنترنت وحاول مجدداً (النسخة محفوظة محلياً).';
+  }
+  if (msg === 'FIRESTORE_UNAUTHENTICATED') {
+    return 'جلسة حساب جوجل غير مفعّلة على هذا الجهاز — اضغط «ربط السحابة» ثم أعد المحاولة.';
+  }
+  if (msg === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED') {
+    return 'حجم البيانات يتجاوز حد Firestore (60 قسم) — النسخة محفوظة محلياً بالكامل.';
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return 'تعذر الاتصال بالشبكة مؤقتاً — النسخة محفوظة محلياً بأمان.';
+  }
+  return msg || fallback;
+}
+
 export interface DailyBackupSourceData {
   accounts: Account[];
   parties: Party[];
@@ -198,7 +234,7 @@ export interface DailyBackupController {
   };
   runBackupNow: (triggerType?: BackupTriggerType) => Promise<void>;
   uploadBackupToGoogleAccountNow: () => Promise<GoogleBackupUploadResult>;
-  sendBackupToWhatsAppGroupNow: () => Promise<boolean>;
+  sendBackupToWhatsAppGroupNow: (triggerMode?: 'manual' | 'auto') => Promise<boolean>;
   verifyLocalSnapshot: (snap: LocalBackupSnapshot) => Promise<void>;
   verifyCloudSnapshot: (manifest: CloudBackupManifest) => Promise<void>;
   uploadLocalToCloud: (snap: LocalBackupSnapshot) => Promise<void>;
@@ -611,12 +647,26 @@ export function useDailyBackup(
         if (
           !mobileReadOnly &&
           !alreadyBackedUpInCloudToday &&
-          !isFirestoreQuotaPaused() &&
+          (isManual || !isFirestoreQuotaPaused()) &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
-          steps = updateStepList(steps, 'firestore', 'active', 'جارٍ تجهيز دفعات Firestore...');
+          steps = updateStepList(steps, 'firestore', 'active', 'جارٍ الاتصال بخزنة حساب جوجل...');
           emitProgress(35, 'المرحلة 4/6: جارٍ رفع النسخة إلى خزنة حساب جوجل (Firestore)...');
           try {
+            if (isManual) {
+              await clearQuotaWithTimeout(3000);
+            } else {
+              await enableFirestoreSync().catch(() => {});
+            }
+            if (typeof auth.authStateReady === 'function' && !auth.currentUser) {
+              await Promise.race([
+                auth.authStateReady(),
+                new Promise<void>((r) => setTimeout(r, 1500)),
+              ]).catch(() => {});
+            }
+            if (source.isCloudAuthenticated === false && !auth.currentUser) {
+              throw new Error('FIRESTORE_UNAUTHENTICATED');
+            }
             const manifest = await uploadCloudBackupSnapshot({
               ownerId: uid,
               payload,
@@ -660,7 +710,13 @@ export function useDailyBackup(
               cloudErr instanceof Error
                 ? cloudErr.message === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED'
                   ? 'حجم البيانات يتجاوز حد Firestore (60 قسم) — تم الاعتماد على النسخة الموحدة الكاملة في خادم المزامنة.'
-                  : cloudErr.message
+                  : /^FIRESTORE_BATCH_TIMEOUT_/.test(cloudErr.message)
+                  ? 'انتهت مهلة الرفع إلى حساب جوجل (Firestore) — تأكد من اتصال الإنترنت وحاول مجدداً.'
+                  : cloudErr.message === 'FIRESTORE_UNAUTHENTICATED'
+                  ? 'جلسة حساب جوجل بحاجة لتنشيط السحابة أولاً.'
+                  : isQuotaExceededError(cloudErr)
+                  ? 'توقفت حصة Firestore اليومية مؤقتاً'
+                  : formatBackupErrorArabic(cloudErr, 'تعذر الرفع إلى Firestore')
                 : '';
             cloudOk = false;
             steps = updateStepList(
@@ -683,6 +739,7 @@ export function useDailyBackup(
 
         let relayOk = false;
         let relayErrMsg = '';
+        let relayAuthGate = false;
         if (typeof navigator === 'undefined' || navigator.onLine) {
           steps = updateStepList(steps, 'relay', 'active', 'جارٍ ضغط ورفع النسخة...');
           emitProgress(66, 'المرحلة 5/6: جارٍ ضغط ورفع النسخة إلى خادم المزامنة الموحد...');
@@ -702,6 +759,9 @@ export function useDailyBackup(
               totalRecords,
             },
             (p) => {
+              if (p.phase === 'error' && /غير منشور بعد|رابط المعاينة/i.test(p.detail)) {
+                return;
+              }
               steps = updateStepList(
                 steps,
                 'relay',
@@ -718,6 +778,15 @@ export function useDailyBackup(
             if (!cloudOk) {
               await markLocalBackupCloudSynced(localId, relayRes.manifest.id);
             }
+          } else if (relayRes.authGate) {
+            relayAuthGate = true;
+            relayErrMsg = '';
+            steps = updateStepList(
+              steps,
+              'relay',
+              'skipped',
+              'خادم المزامنة الإضافي غير منشور بعد — النسخة تُرفع مباشرة لحساب جوجل والجهاز'
+            );
           } else {
             relayErrMsg = relayRes.error || '';
             steps = updateStepList(steps, 'relay', 'error', relayErrMsg || 'تعذر الرفع لخادم المزامنة');
@@ -744,8 +813,8 @@ export function useDailyBackup(
               : cloudOk && relayOk
               ? `تم حفظ النسخة الموحدة بنجاح في حساب جوجل وخادم المزامنة (${totalRecords} سجل) ✓`
               : cloudOk
-              ? `تم حفظ النسخة بنجاح في حساب جوجل (${totalRecords} سجل) ✓${
-                  relayErrMsg ? ` (ملاحظة المزامنة: ${relayErrMsg})` : ''
+              ? `تم حفظ النسخة بنجاح محلياً وفي خزنة حساب جوجل (${totalRecords} سجل) ✓${
+                  relayErrMsg && !relayAuthGate ? ` (ملاحظة المزامنة: ${relayErrMsg})` : ''
                 }`
               : `تم حفظ النسخة الموحدة عبر خادم المزامنة (${totalRecords} سجل) — متاحة فوراً للاستعادة على الهاتف والكمبيوتر حتى مع توقف Firestore ✓`;
           setStatusMessage(okText);
@@ -759,7 +828,7 @@ export function useDailyBackup(
           emitProgress(100, localOnlyText, 'error');
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'تعذر إنشاء النسخة الاحتياطية حالياً.';
+        const msg = formatBackupErrorArabic(err, 'تعذر إنشاء النسخة الاحتياطية حالياً.');
         setErrorMessage(msg);
         emitProgress(0, msg, 'error');
       } finally {
@@ -915,6 +984,13 @@ export function useDailyBackup(
       const relayManifest = relayUpload.manifest;
       if (relayManifest) {
         steps = updateStepList(steps, 'relay', 'done', 'تم الرفع إلى خادم المزامنة ✓');
+      } else if (relayUpload.authGate) {
+        steps = updateStepList(
+          steps,
+          'relay',
+          'skipped',
+          'خادم المزامنة الإضافي غير منشور بعد — سيتم الاعتماد على خزنة حساب جوجل'
+        );
       } else {
         steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');
       }
@@ -955,7 +1031,7 @@ export function useDailyBackup(
             ? 'تم بلوغ الحصة اليومية لـ Firestore'
             : fErr instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(fErr.message)
             ? 'انتهت مهلة إحدى دفعات Firestore'
-            : 'تعذر الرفع إلى Firestore';
+            : formatBackupErrorArabic(fErr, 'تعذر الرفع إلى Firestore');
         steps = updateStepList(steps, 'firestore', relayManifest ? 'skipped' : 'error', fMsg);
       }
 
@@ -977,7 +1053,7 @@ export function useDailyBackup(
         const okMsg = relayManifest
           ? `تم رفع النسخة الموحدة إلى حساب جوجل وخادم المزامنة بنجاح (${totalRecords} سجل) — قابلة للاستعادة من الهاتف والكمبيوتر بدون تكرار ✓`
           : `تم رفع النسخة إلى حساب جوجل بنجاح (${totalRecords} سجل) ✓${
-              relayUpload.error ? ` (خادم المزامنة: ${relayUpload.error})` : ''
+              relayUpload.error && !relayUpload.authGate ? ` (خادم المزامنة: ${relayUpload.error})` : ''
             }`;
         steps = updateStepList(steps, 'finalize', 'done', 'تم التأكيد ✓');
         setStatusMessage(okMsg);
@@ -1019,14 +1095,10 @@ export function useDailyBackup(
         new Error(relayUpload.error || 'تعذر رفع النسخة إلى حساب جوجل أو خادم المزامنة.')
       );
     } catch (err) {
-      let msg = err instanceof Error ? err.message : 'تعذر رفع النسخة إلى حساب جوجل.';
+      let msg = formatBackupErrorArabic(err, 'تعذر رفع النسخة إلى حساب جوجل.');
       if (isQuotaExceededError(err)) {
         markFirestoreQuotaPaused();
         msg = 'تم الوصول للحد اليومي للسحابة في Firebase — حُفظت النسخة محلياً ويمكنك تصدير ملف JSON.';
-      } else if (msg === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED') {
-        msg = 'حجم البيانات يتجاوز حد Firestore (60 قسم) — حُفظت النسخة محلياً ويمكنك تصدير ملف JSON.';
-      } else if (/^FIRESTORE_BATCH_TIMEOUT_/.test(msg)) {
-        msg = 'انتهت مهلة الرفع إلى حساب جوجل — تأكد من اتصال الإنترنت وحاول مجدداً (النسخة محفوظة محلياً).';
       } else if (/permission|unauthenticated/i.test(msg)) {
         msg = 'تعذر الرفع لحساب جوجل — تأكد من تسجيل الدخول بنفس حساب جوجل وربط السحابة.';
       }
@@ -1106,6 +1178,9 @@ export function useDailyBackup(
             totalRecords: snap.totalRecords,
           },
           (p) => {
+            if (p.phase === 'error' && /غير منشور بعد|رابط المعاينة/i.test(p.detail)) {
+              return;
+            }
             steps = updateStepList(
               steps,
               'relay',
@@ -1118,6 +1193,13 @@ export function useDailyBackup(
         if (relayUpload.manifest) {
           steps = updateStepList(steps, 'relay', 'done', 'تم الرفع لخادم المزامنة ✓');
           await refreshRelayBackups();
+        } else if (relayUpload.authGate) {
+          steps = updateStepList(
+            steps,
+            'relay',
+            'skipped',
+            'خادم المزامنة الإضافي غير منشور بعد — سيتم الاعتماد على خزنة حساب جوجل'
+          );
         } else {
           steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');
         }
@@ -1151,7 +1233,9 @@ export function useDailyBackup(
             steps,
             'firestore',
             relayUpload.manifest ? 'skipped' : 'error',
-            isQuotaExceededError(fErr) ? 'حصة Firestore متوقفة مؤقتاً' : 'تعذر الرفع إلى Firestore'
+            isQuotaExceededError(fErr)
+              ? 'حصة Firestore متوقفة مؤقتاً'
+              : formatBackupErrorArabic(fErr, 'تعذر الرفع إلى Firestore')
           );
         }
 
@@ -1192,9 +1276,7 @@ export function useDailyBackup(
       } catch (err) {
         const msg = isQuotaExceededError(err)
           ? 'تم بلوغ الحد اليومي للسحابة — النسخة محفوظة محلياً بأمان.'
-          : err instanceof Error
-          ? err.message
-          : 'فشل رفع النسخة إلى حساب جوجل.';
+          : formatBackupErrorArabic(err, 'فشل رفع النسخة إلى حساب جوجل.');
         if (isQuotaExceededError(err)) {
           markFirestoreQuotaPaused();
         }
@@ -1709,80 +1791,98 @@ export function useDailyBackup(
     }
   }, []);
 
-  const sendBackupToWhatsAppGroupNow = useCallback(async (): Promise<boolean> => {
-    if (!uid || waGroupBackupLockRef.current) return false;
-    waGroupBackupLockRef.current = true;
-    setSendingGroupBackup(true);
-    setErrorMessage('');
-    try {
-      const payload = buildCurrentPayload();
-      const checksumSha256 = await computeBackupChecksumSha256(payload);
-      payload.checksumSha256 = checksumSha256;
-      const totalRecords = sumBackupCounts(payload.counts);
-      const backupDate = payload.backupDate || todayISO();
-      const fileName = `AMH-Backup-${backupDate}.amh-backup.json`;
-      const jsonContent = JSON.stringify(payload);
-      const groupJid =
-        source.settings.backupWhatsAppGroupJid ||
-        source.settings.whatsappGroupBot?.groupJid ||
-        undefined;
-
-      const caption = [
-        `🛡️ *النسخة الاحتياطية اليومية الشاملة — ${source.settings.companyName || 'AMH للمحاسبة'}*`,
-        `📅 *التاريخ:* ${backupDate}`,
-        `📦 *إجمالي السجلات المحمية:* ${totalRecords} سجل`,
-        `• الفواتير: ${payload.counts.invoices} | السندات: ${payload.counts.vouchers}`,
-        `• العملاء والموردون: ${payload.counts.parties} | الأصناف: ${payload.counts.products}`,
-        `• بطاقات الصيانة: ${payload.counts.repairs} | العقود: ${payload.counts.installments}`,
-        `✅ *فحص السلامة (SHA-256):* سليمة ومؤكدة ✓ (${checksumSha256.slice(0, 12)})`,
-        `💡 احتفظ بهذا الملف في المجموعة — يمكنك استعادة النظام بالكامل منه في أي وقت بضغطة زر.`,
-      ].join('\n');
-
-      const res = await sendBackgroundWaGroupDocument({
-        groupJid,
-        jsonContent,
-        fileName,
-        caption,
-        isAutomatic: true,
-      });
-
-      if (res.cancelledByUser) {
-        try {
-          window.sessionStorage.setItem(`amh_declined_wa_group_backup_${uid}_${backupDate}`, '1');
-        } catch {
-          // ignore
-        }
-        setStatusMessage('تم إلغاء إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.');
+  const sendBackupToWhatsAppGroupNow = useCallback(
+    async (triggerMode: 'manual' | 'auto' = 'manual'): Promise<boolean> => {
+      const isAuto = triggerMode === 'auto';
+      if (!uid || waGroupBackupLockRef.current) return false;
+      if (isAuto && (backupLockRef.current || !isBackgroundWaReadyOrSaved())) {
         return false;
       }
-
-      if (res.ok) {
-        try {
-          window.localStorage.setItem(`amh_last_wa_group_backup_date_${uid}`, backupDate);
-        } catch {
-          // Ignore storage error
-        }
-        setStatusMessage(
-          `تم إرسال ملف النسخة الاحتياطية (${fileName}) وملخص السلامة إلى مجموعة واتساب بنجاح ✓`
-        );
-        return true;
+      waGroupBackupLockRef.current = true;
+      if (!isAuto) {
+        setSendingGroupBackup(true);
+        setErrorMessage('');
       }
-      setErrorMessage(
-        res.error || 'تعذر إرسال النسخة الاحتياطية إلى مجموعة واتساب — تأكد من ربط المجموعة.'
-      );
-      return false;
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'تعذر إرسال النسخة الاحتياطية إلى مجموعة واتساب.'
-      );
-      return false;
-    } finally {
-      waGroupBackupLockRef.current = false;
-      setSendingGroupBackup(false);
-    }
-  }, [uid, buildCurrentPayload, source.settings]);
+      try {
+        const payload = buildCurrentPayload();
+        const checksumSha256 = await computeBackupChecksumSha256(payload);
+        payload.checksumSha256 = checksumSha256;
+        const totalRecords = sumBackupCounts(payload.counts);
+        const backupDate = payload.backupDate || todayISO();
+        const fileName = `AMH-Backup-${backupDate}.amh-backup.json`;
+        const jsonContent = JSON.stringify(payload);
+        const groupJid =
+          source.settings.backupWhatsAppGroupJid ||
+          source.settings.whatsappGroupBot?.groupJid ||
+          undefined;
+
+        const caption = [
+          `🛡️ *النسخة الاحتياطية اليومية الشاملة — ${source.settings.companyName || 'AMH للمحاسبة'}*`,
+          `📅 *التاريخ:* ${backupDate}`,
+          `📦 *إجمالي السجلات المحمية:* ${totalRecords} سجل`,
+          `• الفواتير: ${payload.counts.invoices} | السندات: ${payload.counts.vouchers}`,
+          `• العملاء والموردون: ${payload.counts.parties} | الأصناف: ${payload.counts.products}`,
+          `• بطاقات الصيانة: ${payload.counts.repairs} | العقود: ${payload.counts.installments}`,
+          `✅ *فحص السلامة (SHA-256):* سليمة ومؤكدة ✓ (${checksumSha256.slice(0, 12)})`,
+          `💡 احتفظ بهذا الملف في المجموعة — يمكنك استعادة النظام بالكامل منه في أي وقت بضغطة زر.`,
+        ].join('\n');
+
+        const res = await sendBackgroundWaGroupDocument({
+          groupJid,
+          jsonContent,
+          fileName,
+          caption,
+          isAutomatic: true,
+        });
+
+        if (res.cancelledByUser) {
+          try {
+            window.sessionStorage.setItem(`amh_declined_wa_group_backup_${uid}_${backupDate}`, '1');
+          } catch {
+            // ignore
+          }
+          if (!isAuto) {
+            setStatusMessage('تم إلغاء إرسال ملف النسخة الاحتياطية إلى مجموعة واتساب.');
+          }
+          return false;
+        }
+
+        if (res.ok) {
+          try {
+            window.localStorage.setItem(`amh_last_wa_group_backup_date_${uid}`, backupDate);
+          } catch {
+            // Ignore storage error
+          }
+          setStatusMessage(
+            `تم إرسال ملف النسخة الاحتياطية (${fileName}) وملخص السلامة إلى مجموعة واتساب بنجاح ✓`
+          );
+          return true;
+        }
+        if (!isAuto) {
+          setErrorMessage(
+            formatBackupErrorArabic(
+              res.error,
+              'تعذر إرسال النسخة الاحتياطية إلى مجموعة واتساب — تأكد من ربط المجموعة.'
+            )
+          );
+        }
+        return false;
+      } catch (err) {
+        if (!isAuto) {
+          setErrorMessage(
+            formatBackupErrorArabic(err, 'تعذر إرسال النسخة الاحتياطية إلى مجموعة واتساب.')
+          );
+        }
+        return false;
+      } finally {
+        waGroupBackupLockRef.current = false;
+        if (!isAuto) {
+          setSendingGroupBackup(false);
+        }
+      }
+    },
+    [uid, buildCurrentPayload, source.settings]
+  );
 
   // Automatic Daily WhatsApp Group Backup (Computer-only per user rule!)
   useEffect(() => {
@@ -1815,7 +1915,7 @@ export function useDailyBackup(
     }
 
     const timer = window.setTimeout(() => {
-      void sendBackupToWhatsAppGroupNow();
+      void sendBackupToWhatsAppGroupNow('auto');
     }, 11_000);
     return () => window.clearTimeout(timer);
   }, [
@@ -2039,6 +2139,109 @@ export function useDailyBackup(
         void focusDesktopExeWindow();
         if (!tokens.accessToken) {
           throw new Error('لم يتم استلام صلاحية Google Drive من المتصفح.');
+        }
+        setDriveConnected(true);
+        const files = await listGoogleDriveBackups().catch(() => []);
+        setDriveBackups(files);
+        return true;
+      }
+
+      if (isLocalhostMobileApp() || isNativeMobileWebView()) {
+        driveAuthPollCleanupRef.current?.();
+        const session = await startMobileAuthBridgeSession(false);
+        launchExternalChromeAuth(session);
+
+        const tokens = await new Promise<{
+          idToken?: string;
+          accessToken?: string;
+          expiresInSec?: number;
+        }>((resolve, reject) => {
+          let settled = false;
+          const cleanup = () => {
+            window.clearInterval(timerId);
+            window.removeEventListener('amh-mobile-auth-tokens', onMobileTokens as EventListener);
+            window.removeEventListener('focus', onFocus);
+            document.removeEventListener('visibilitychange', onFocus);
+            if (driveAuthPollCleanupRef.current === cancel) {
+              driveAuthPollCleanupRef.current = null;
+            }
+          };
+          const cancel = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('تم إلغاء انتظار ربط Google Drive. اضغط «ربط Google Drive» للمحاولة مجدداً.'));
+          };
+          const finish = (t: { idToken?: string; accessToken?: string; expiresInSec?: number }) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(t);
+          };
+          const fail = (message: string) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(message));
+          };
+          const onMobileTokens = (ev: Event) => {
+            const detail = (ev as CustomEvent<{ idToken?: string; accessToken?: string; expiresInSec?: number }>).detail;
+            if (detail && (detail.accessToken || detail.idToken)) {
+              finish({
+                idToken: detail.idToken,
+                accessToken: detail.accessToken,
+                expiresInSec: Number(detail.expiresInSec) || 3600,
+              });
+            }
+          };
+          const check = async () => {
+            if (settled) return;
+            if (Date.now() > session.expiresAt) {
+              fail('انتهت مهلة انتظار ربط Google Drive في Chrome. اضغط «ربط Google Drive» مرة أخرى.');
+              return;
+            }
+            if (!session.sid || !session.pollSecret) return;
+            try {
+              const res = await pollMobileAuthBridgeSession(session);
+              if (settled) return;
+              if (res.status === 'expired') {
+                fail('انتهت صلاحية جلسة الربط. اضغط «ربط Google Drive» مرة أخرى.');
+              } else if (res.status === 'ready' && res.tokens) {
+                finish(res.tokens);
+              }
+            } catch {
+              // Keep polling on transient network hiccup
+            }
+          };
+          const onFocus = () => {
+            if (document.visibilityState === 'visible') {
+              void check();
+            }
+          };
+          const timerId = window.setInterval(() => void check(), 1500);
+          window.addEventListener('amh-mobile-auth-tokens', onMobileTokens as EventListener);
+          window.addEventListener('focus', onFocus);
+          document.addEventListener('visibilitychange', onFocus);
+          driveAuthPollCleanupRef.current = cancel;
+        });
+
+        if (tokens.accessToken) {
+          setGoogleDriveAccessToken(tokens.accessToken, tokens.expiresInSec || 3600, uid || null);
+        }
+        try {
+          const cred = await signInWithGoogleTokens(
+            tokens.idToken || null,
+            tokens.accessToken || null,
+            tokens.expiresInSec || 3600
+          );
+          if (cred?.user) {
+            saveCachedUserSession(cred.user);
+          }
+        } catch {
+          // Keep Drive access token usable even if Firebase session is already active
+        }
+        if (!tokens.accessToken) {
+          throw new Error('لم يتم استلام صلاحية Google Drive من Chrome.');
         }
         setDriveConnected(true);
         const files = await listGoogleDriveBackups().catch(() => []);

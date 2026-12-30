@@ -37,7 +37,7 @@ export function DesktopAuthBridge() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [returnTargetUrl, setReturnTargetUrl] = useState('');
 
-  const { returnOrigin, isMobileBridge, isLocalBridge, forcePicker, sessionSid, isValidReturn } = useMemo(() => {
+  const { returnOrigin, isMobileBridge, isLocalBridge, forcePicker, sessionSid, returnPkg, isValidReturn } = useMemo(() => {
     if (typeof window === 'undefined') {
       return {
         returnOrigin: '',
@@ -45,6 +45,7 @@ export function DesktopAuthBridge() {
         isLocalBridge: false,
         forcePicker: false,
         sessionSid: '',
+        returnPkg: '',
         isValidReturn: false,
       };
     }
@@ -54,8 +55,9 @@ export function DesktopAuthBridge() {
     let isDesktopParam = params.get('desktop') === '1';
     let isMobileParam = params.get('mobile') === '1';
     let isLocalBridgeParam = params.get('localBridge') === '1';
+    let pkgParam = (params.get('pkg') || '').trim();
 
-    if (sid || rawOrigin || isDesktopParam || isMobileParam || isLocalBridgeParam) {
+    if (sid || rawOrigin || isDesktopParam || isMobileParam || isLocalBridgeParam || pkgParam) {
       try {
         const ctx = {
           sid,
@@ -63,6 +65,7 @@ export function DesktopAuthBridge() {
           isDesktopParam,
           isMobileParam,
           isLocalBridgeParam,
+          pkgParam,
           at: Date.now(),
         };
         window.sessionStorage.setItem(PENDING_BRIDGE_CTX_KEY, JSON.stringify(ctx));
@@ -82,6 +85,7 @@ export function DesktopAuthBridge() {
             isDesktopParam?: boolean;
             isMobileParam?: boolean;
             isLocalBridgeParam?: boolean;
+            pkgParam?: string;
             at?: number;
           };
           if (parsed && Date.now() - Number(parsed.at || 0) < 10 * 60 * 1000) {
@@ -90,6 +94,7 @@ export function DesktopAuthBridge() {
             isDesktopParam = Boolean(parsed.isDesktopParam);
             isMobileParam = Boolean(parsed.isMobileParam);
             isLocalBridgeParam = Boolean(parsed.isLocalBridgeParam);
+            pkgParam = (parsed.pkgParam || '').trim();
           }
         }
       } catch {
@@ -114,6 +119,7 @@ export function DesktopAuthBridge() {
       isLocalBridge: isDesktop && isLocalBridgeParam,
       forcePicker: params.get('prompt') === 'select_account',
       sessionSid: sid,
+      returnPkg: pkgParam,
       isValidReturn: valid,
     };
   }, []);
@@ -246,7 +252,7 @@ export function DesktopAuthBridge() {
           const isAndroid = /android/i.test(navigator.userAgent || '');
           if (isAndroid) {
             window.setTimeout(() => {
-              window.location.href = buildReturnToAmhApkIntentUrl();
+              window.location.href = buildReturnToAmhApkIntentUrl(returnPkg);
             }, 700);
           }
           return;
@@ -321,7 +327,7 @@ export function DesktopAuthBridge() {
         window.location.replace(resolvedReturnUrl);
       }
     },
-    [isLocalBridge, isMobileBridge, returnOrigin, sessionSid]
+    [isLocalBridge, isMobileBridge, returnOrigin, returnPkg, sessionSid]
   );
 
   // If browser fell back to signInWithRedirect, complete automatically upon return
@@ -389,7 +395,7 @@ export function DesktopAuthBridge() {
     }
   };
 
-  const returnApkUrl = buildReturnToAmhApkIntentUrl();
+  const returnApkUrl = buildReturnToAmhApkIntentUrl(returnPkg);
 
   return (
     <div

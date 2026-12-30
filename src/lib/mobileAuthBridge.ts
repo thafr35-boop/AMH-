@@ -114,10 +114,16 @@ export function buildAndroidChromeIntentUrl(httpsUrl: string): string {
 }
 
 /**
- * Builds an Android Intent URI to return the user from Chrome directly back into AMH-Accounting.apk.
+ * Builds an Android Intent URI to return the user from Chrome directly back into the AMH APK.
  */
-export function buildReturnToAmhApkIntentUrl(): string {
-  return 'intent:#Intent;package=com.amh.accounting;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end';
+export function buildReturnToAmhApkIntentUrl(pkg?: string): string {
+  const isDebt =
+    pkg === 'debt' ||
+    pkg === 'com.amh.debtcollector' ||
+    (typeof window !== 'undefined' &&
+      (window as unknown as { __AMH_APP_MODE__?: string }).__AMH_APP_MODE__ === 'debt-collector');
+  const resolvedPkg = isDebt ? 'com.amh.debtcollector' : 'com.amh.accounting';
+  return `intent:#Intent;package=${resolvedPkg};action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end`;
 }
 
 export async function startMobileAuthBridgeSession(
@@ -129,9 +135,13 @@ export async function startMobileAuthBridgeSession(
   let pollSecret = '';
   let expiresInMs = 5 * 60 * 1000;
 
-  for (const origin of candidates) {
+  // Never stall 2.5s+ calling cross-origin /api/auth-bridge/start against AI Studio preview gates
+  // (ais-pre- / ais-dev- return 302 /__cookie_check.html to APK WebViews). Launch Chrome directly via amh://auth.
+  const relayCandidates = candidates.filter((o) => !isPreviewAuthGateOrigin(o));
+
+  for (const origin of relayCandidates) {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 2500) : 0;
+    const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 2000) : 0;
     try {
       const res = await fetch(`${origin}/api/auth-bridge/start`, {
         method: 'POST',
@@ -154,18 +164,25 @@ export async function startMobileAuthBridgeSession(
         }
       }
     } catch {
-      // Cross-origin proxy 302 /__cookie_check.html or timeout in Android WebView:
+      // Cross-origin proxy failure or timeout in Android WebView:
       // fall through cleanly to direct Chrome deep-link auth (amh://auth) + AMH-PAIR.
     } finally {
       if (timer) window.clearTimeout(timer);
     }
   }
 
+  const isDebtApk =
+    typeof window !== 'undefined' &&
+    (window as unknown as { __AMH_APP_MODE__?: string }).__AMH_APP_MODE__ === 'debt-collector';
+
   const query = new URLSearchParams({
     authBridge: '1',
     mobile: '1',
     returnOrigin: 'amh://auth',
   });
+  if (isDebtApk) {
+    query.set('pkg', 'debt');
+  }
   if (sid) {
     query.set('sid', sid);
   }

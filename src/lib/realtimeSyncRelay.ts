@@ -1373,7 +1373,19 @@ function postJsonWithUploadProgress(params: {
 
   return (async () => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let timedOut = false;
+    const timer = controller
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            const reason = new Error('انتهت مهلة الاتصال بخادم المزامنة أثناء رفع النسخة');
+            reason.name = 'AbortError';
+            controller.abort(reason);
+          } catch {
+            controller.abort();
+          }
+        }, timeoutMs)
+      : null;
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -1388,6 +1400,15 @@ function postJsonWithUploadProgress(params: {
         text,
         contentType: res.headers.get('content-type') || '',
       };
+    } catch (err) {
+      if (
+        timedOut ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' || /signal is aborted|aborted without reason/i.test(err.message)))
+      ) {
+        throw new Error('انتهت مهلة الاتصال بخادم المزامنة أثناء رفع النسخة');
+      }
+      throw err;
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
@@ -1411,7 +1432,7 @@ export async function uploadUnifiedBackupToRelayDetailed(
     totalRecords?: number;
   },
   onProgress?: (info: RelayBackupUploadProgress) => void
-): Promise<{ manifest: RelayUnifiedBackupManifest | null; error?: string }> {
+): Promise<{ manifest: RelayUnifiedBackupManifest | null; error?: string; authGate?: boolean }> {
   if (isPhoneReadOnlyMode()) {
     return { manifest: null, error: 'الهاتف في وضع العرض فقط' };
   }
@@ -1419,6 +1440,16 @@ export async function uploadUnifiedBackupToRelayDetailed(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { manifest: null, error: 'لا يوجد اتصال بالإنترنت' };
   }
+
+  const origin = await resolveRelayStreamOrigin();
+  const exeLocal = isDesktopExeLocalOrigin();
+  if (exeLocal && isPreviewAuthGateOrigin(origin)) {
+    const gateNote =
+      'خادم المزامنة الإضافي غير منشور بعد (رابط المعاينة محمي) — يتم الحفظ في خزنة حساب جوجل والجهاز مباشرة.';
+    onProgress?.({ phase: 'error', pct: 0, detail: gateNote });
+    return { manifest: null, authGate: true, error: gateNote };
+  }
+
   onProgress?.({ phase: 'preparing', pct: 5, detail: 'جارٍ التحقق من جلسة حساب جوجل...' });
   const idToken = await getFreshIdToken(uid);
   if (!idToken) return { manifest: null, error: 'انتهت جلسة تسجيل الدخول بجوجل — أعد الربط' };
@@ -1445,8 +1476,6 @@ export async function uploadUnifiedBackupToRelayDetailed(
       : body.length;
 
   const primaryUrl = await resolveRelayHttpUrl('/api/sync/backup');
-  const origin = await resolveRelayStreamOrigin();
-  const exeLocal = isDesktopExeLocalOrigin();
 
   const endpointCandidates: Array<{ url: string; label: string }> = exeLocal
     ? [
@@ -1464,6 +1493,7 @@ export async function uploadUnifiedBackupToRelayDetailed(
 
   let lastError = '';
   let terminalAuthOrSizeError = false;
+  let authGateDetected = false;
 
   const tryPost = async (
     url: string,
@@ -1505,9 +1535,9 @@ export async function uploadUnifiedBackupToRelayDetailed(
         parsedErr = null;
       }
       if (parsedErr?.authGate) {
+        authGateDetected = true;
         lastError =
-          parsedErr.error ||
-          'الرابط السحابي الحالي محمي ببوابة معاينة AI Studio — أضف رابط الخادم المنشور العام في الإعدادات.';
+          'خادم المزامنة الإضافي غير منشور بعد (رابط المعاينة محمي) — يتم الحفظ في خزنة حساب جوجل والجهاز مباشرة.';
         terminalAuthOrSizeError = true;
       } else if (res.status === 413) {
         lastError = 'حجم النسخة أكبر من الحد المسموح على الخادم (25MB)';
@@ -1576,7 +1606,11 @@ export async function uploadUnifiedBackupToRelayDetailed(
     pct: 0,
     detail: lastError || 'تعذر حفظ النسخة الموحدة على خادم المزامنة',
   });
-  return { manifest: null, error: lastError || 'تعذر حفظ النسخة الموحدة على خادم المزامنة' };
+  return {
+    manifest: null,
+    error: lastError || 'تعذر حفظ النسخة الموحدة على خادم المزامنة',
+    ...(authGateDetected ? { authGate: true } : {}),
+  };
 }
 
 export async function uploadUnifiedBackupToRelay(

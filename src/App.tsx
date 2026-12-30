@@ -4303,49 +4303,78 @@ export default function App() {
     }
   }, []);
 
-  // Consume Google OAuth tokens returned from the authorized Auth Bridge
+  // Consume Google OAuth tokens returned from the authorized Auth Bridge (mount, hashchange, and Android APK onNewIntent)
   useEffect(() => {
     if (typeof window === 'undefined' || bridgeMode) return;
-    const rawHash = (window.location.hash || '').replace(/^#/, '');
-    if (!rawHash.includes('amh_id_token=') && !rawHash.includes('amh_access_token=')) {
-      return;
-    }
-    const params = new URLSearchParams(rawHash);
-    const idToken = params.get('amh_id_token');
-    const accessToken = params.get('amh_access_token');
 
-    try {
-      const cleanUrl = `${window.location.pathname}${window.location.search}`;
-      window.history.replaceState({}, '', cleanUrl);
-    } catch {
-      // Ignore history error
-    }
+    const consumeAuthHash = (explicitFragment?: string) => {
+      const rawHash = String(explicitFragment ?? window.location.hash ?? '').replace(/^#/, '');
+      if (!rawHash.includes('amh_id_token=') && !rawHash.includes('amh_access_token=')) {
+        return;
+      }
+      const params = new URLSearchParams(rawHash);
+      const idToken = params.get('amh_id_token');
+      const accessToken = params.get('amh_access_token');
 
-    if (!idToken && !accessToken) {
-      setBridgeAuthBusy(false);
-      return;
-    }
+      if (explicitFragment === undefined) {
+        try {
+          const cleanUrl = `${window.location.pathname}${window.location.search}`;
+          window.history.replaceState({}, '', cleanUrl);
+        } catch {
+          // Ignore history error
+        }
+      }
 
-    setBridgeAuthBusy(true);
-    setBridgeAuthError(null);
-    void signInWithGoogleTokens(idToken, accessToken)
-      .then((cred) => {
-        saveCachedUserSession(cred.user);
-        setUser(cred.user);
-        setCloudAuthUid(cred.user.uid);
-        setExplicitSignOut(false);
-        setAuthReady(true);
-      })
-      .catch((err) => {
-        setBridgeAuthError(
-          err instanceof Error
-            ? `تعذر إتمام ربط الحساب السحابي: ${err.message}`
-            : 'تعذر إتمام ربط الحساب السحابي. يرجى المحاولة مرة أخرى.'
-        );
-      })
-      .finally(() => {
+      if (!idToken && !accessToken) {
         setBridgeAuthBusy(false);
-      });
+        return;
+      }
+
+      try {
+        window.dispatchEvent(
+          new CustomEvent('amh-mobile-auth-tokens', {
+            detail: { idToken: idToken || '', accessToken: accessToken || '', expiresInSec: 3600 },
+          })
+        );
+      } catch {
+        // Ignore event dispatch errors
+      }
+
+      setBridgeAuthBusy(true);
+      setBridgeAuthError(null);
+      void signInWithGoogleTokens(idToken, accessToken)
+        .then((cred) => {
+          saveCachedUserSession(cred.user);
+          setUser(cred.user);
+          setCloudAuthUid(cred.user.uid);
+          setExplicitSignOut(false);
+          setAuthReady(true);
+        })
+        .catch((err) => {
+          setBridgeAuthError(
+            err instanceof Error
+              ? `تعذر إتمام ربط الحساب السحابي: ${err.message}`
+              : 'تعذر إتمام ربط الحساب السحابي. يرجى المحاولة مرة أخرى.'
+          );
+        })
+        .finally(() => {
+          setBridgeAuthBusy(false);
+        });
+    };
+
+    (window as unknown as { __AMH_CONSUME_AUTH_HASH__?: (fragment: string) => void }).__AMH_CONSUME_AUTH_HASH__ =
+      consumeAuthHash;
+    consumeAuthHash();
+
+    const onHashChange = () => consumeAuthHash();
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      const w = window as unknown as { __AMH_CONSUME_AUTH_HASH__?: (fragment: string) => void };
+      if (w.__AMH_CONSUME_AUTH_HASH__ === consumeAuthHash) {
+        delete w.__AMH_CONSUME_AUTH_HASH__;
+      }
+    };
   }, [bridgeMode]);
 
   useEffect(() => {

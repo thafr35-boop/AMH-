@@ -167,11 +167,15 @@ export function openInstalledWhatsAppApp(
         requestPinPrompt?: boolean
       ) => boolean | string;
     };
+    AMHNativeSms?: {
+      openWhatsAppDirect?: (phone: string, message: string, preferredPackage: string) => boolean;
+    };
   };
+
+  const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
 
   if (normalized && w.AMHNativeAccessibility && typeof w.AMHNativeAccessibility.sendWhatsAppAuto === 'function') {
     try {
-      const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
       const launched = w.AMHNativeAccessibility.sendWhatsAppAuto(
         `+${normalized}`,
         message,
@@ -182,6 +186,16 @@ export function openInstalledWhatsAppApp(
         false
       );
       if (launched === true || launched === 'true' || launched === 'ok') {
+        return;
+      }
+    } catch {
+      // Fall through to native direct WhatsApp intent / scheme
+    }
+  }
+
+  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
+    try {
+      if (w.AMHNativeSms.openWhatsAppDirect(normalized || '', message || '', pkg)) {
         return;
       }
     } catch {
@@ -245,11 +259,15 @@ export function openWhatsAppDirectChat(
         requestPinPrompt?: boolean
       ) => boolean | string;
     };
+    AMHNativeSms?: {
+      openWhatsAppDirect?: (phone: string, message: string, preferredPackage: string) => boolean;
+    };
   };
+
+  const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
 
   if (w.AMHNativeAccessibility && typeof w.AMHNativeAccessibility.sendWhatsAppAuto === 'function') {
     try {
-      const pkg = preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
       const launched = w.AMHNativeAccessibility.sendWhatsAppAuto(
         `+${normalized}`,
         '',
@@ -260,6 +278,16 @@ export function openWhatsAppDirectChat(
         false
       );
       if (launched === true || launched === 'true' || launched === 'ok') {
+        return true;
+      }
+    } catch {
+      // Fall through to native direct WhatsApp intent / scheme
+    }
+  }
+
+  if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
+    try {
+      if (w.AMHNativeSms.openWhatsAppDirect(normalized, '', pkg)) {
         return true;
       }
     } catch {

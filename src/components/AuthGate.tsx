@@ -35,6 +35,12 @@ import {
   startMobileAuthBridgeSession,
   type MobileAuthBridgeSession,
 } from '../lib/mobileAuthBridge';
+import {
+  getSavedCustomCloudOrigin,
+  isPreviewAuthGateOrigin,
+  saveCustomCloudOrigin,
+} from '../lib/customCloudOrigin';
+import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from '../lib/appPackager';
 import { saveCachedUserSession } from '../lib/offlineAuth';
 import { suppressBeforeUnloadTemporarily } from '../lib/navigationSafety';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
@@ -104,9 +110,40 @@ export function AuthGate({ bridgeAuthError }: Props) {
   const [copiedBridgeUrl, setCopiedBridgeUrl] = useState(false);
   const [activeBridgeSession, setActiveBridgeSession] =
     useState<MobileAuthBridgeSession | null>(() => loadPersistedBridgeSession());
+  const [showMobileCloudConfig, setShowMobileCloudConfig] = useState(false);
+  const [mobileCloudUrlInput, setMobileCloudUrlInput] = useState<string>(
+    () => getSavedCustomCloudOrigin() || ''
+  );
+  const [mobileCloudUrlMsg, setMobileCloudUrlMsg] = useState<string | null>(null);
   const completingRelayRef = useRef(false);
   const authPopupRef = useRef<Window | null>(null);
   const isOnline = useOnlineStatus();
+
+  const currentMobileCloudOrigin =
+    getSavedCustomCloudOrigin() || AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN;
+  const mobileUsesPreviewGate = isPreviewAuthGateOrigin(currentMobileCloudOrigin);
+
+  const handleSaveMobileCloudUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = mobileCloudUrlInput.trim();
+    if (!raw) {
+      setMobileCloudUrlMsg('أدخل رابط الخادم السحابي المنشور.');
+      return;
+    }
+    const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const saved = saveCustomCloudOrigin(withProto);
+    if (!saved) {
+      setMobileCloudUrlMsg('يرجى إدخال رابط https:// صحيح غير رابط معاينة داخلي.');
+      return;
+    }
+    setMobileCloudUrlInput(saved);
+    updateActiveBridgeSession(null);
+    setMobileCloudUrlMsg(
+      isPreviewAuthGateOrigin(saved)
+        ? 'تم الحفظ، لكن هذا الرابط خاص بمعاينة AI Studio (يفضل رابط Publish العام).'
+        : 'تم حفظ رابط الخادم السحابي بنجاح ✓ يمكنك الآن الدخول بحساب Google.'
+    );
+  };
 
   const updateActiveBridgeSession = useCallback((next: MobileAuthBridgeSession | null) => {
     persistBridgeSession(next);
@@ -750,7 +787,59 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   الدخول برمز الربط (AMH-PAIR)
                 </button>
               )}
+              {(isMobileApp || isLocalhostMobile) && (
+                <button
+                  type="button"
+                  onClick={() => setShowMobileCloudConfig((v) => !v)}
+                  className={`text-xs hover:underline font-bold ${
+                    mobileUsesPreviewGate ? 'text-amber-400' : 'text-[#9BA2B0]'
+                  }`}
+                >
+                  {showMobileCloudConfig ? 'إخفاء رابط الخادم' : 'إعداد الخادم السحابي'}
+                </button>
+              )}
             </div>
+
+            {(isMobileApp || isLocalhostMobile) && (showMobileCloudConfig || mobileUsesPreviewGate) && (
+              <form
+                onSubmit={handleSaveMobileCloudUrl}
+                className="p-3 rounded-xl bg-[#171C28] border border-amber-500/30 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-amber-300">رابط الخادم السحابي (للهاتف)</span>
+                  <span className="text-[10px] text-[#9BA2B0] font-mono-num truncate max-w-[160px]" dir="ltr">
+                    {currentMobileCloudOrigin.replace(/^https:\/\//i, '')}
+                  </span>
+                </div>
+                {mobileUsesPreviewGate && (
+                  <p className="text-[11px] text-amber-200/90 leading-snug">
+                    الرابط الحالي رابط معاينة خاص. لتفعيل الربط المباشر بجوجل والمزامنة على الهاتف، الصق رابط الخادم العام (Publish) هنا:
+                  </p>
+                )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={mobileCloudUrlInput}
+                    onChange={(e) => {
+                      setMobileCloudUrlInput(e.target.value);
+                      setMobileCloudUrlMsg(null);
+                    }}
+                    placeholder="https://your-app.run.app"
+                    className="flex-1 min-w-0 px-2.5 py-2 text-[11px] font-mono-num rounded-lg border border-white/[0.1] bg-[#0B0D11] text-[#F8F9FA]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold shrink-0"
+                  >
+                    حفظ
+                  </button>
+                </div>
+                {mobileCloudUrlMsg && (
+                  <div className="text-[11px] text-emerald-300">{mobileCloudUrlMsg}</div>
+                )}
+              </form>
+            )}
 
             <div className="pt-2.5 border-t border-white/[0.07] text-xs text-[#9BA2B0] flex items-center justify-between">
               <span>واجهة محلية 100%</span>

@@ -23,8 +23,10 @@ import {
   strToU8,
 } from 'fflate';
 import {
+  auth,
   commitOfflineSafe,
   db,
+  enableFirestoreSync,
   isFirestoreQuotaPaused,
   isQuotaExceededError,
   markFirestoreQuotaPaused,
@@ -739,6 +741,21 @@ export async function uploadCloudBackupSnapshot(params: {
   if (isFirestoreQuotaPaused() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     throw new Error('QUOTA_PAUSED');
   }
+  // Ensure Firebase Auth has hydrated and Firestore network is enabled (Manual Sync mode calls disableNetwork)
+  if (typeof auth.authStateReady === 'function') {
+    try {
+      await Promise.race([
+        auth.authStateReady(),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    } catch {
+      // Non-blocking
+    }
+  }
+  if (!auth.currentUser) {
+    throw new Error('FIRESTORE_UNAUTHENTICATED');
+  }
+  await enableFirestoreSync().catch(() => {});
   const backupDate = params.payload.backupDate || todayISO();
   const nowDate = new Date();
   const backupTime = formatSyncTimestamp(nowDate).slice(11, 19);
@@ -836,10 +853,10 @@ export async function uploadCloudBackupSnapshot(params: {
 
   // Write manifest IN THE FIRST BATCH so firestore.rules existsAfter(/backups/{backupId})
   // always passes even when a workspace spans multiple batches.
-  // Use small, byte-budgeted batches (~280 KB / max 3 sections) so uploads never stall over
-  // Firestore HTTP long-polling inside the Windows EXE or on slower internet connections.
-  const MAX_SECTIONS_PER_BATCH = 3;
-  const MAX_BATCH_BYTES = 280 * 1024;
+  // Keep Batch 1 strictly manifest + settings (1 section) and cap data batches at ~180 KB / 2 sections
+  // so uploads commit reliably over Firestore HTTP long-polling inside the Windows EXE.
+  const MAX_SECTIONS_PER_BATCH = 2;
+  const MAX_BATCH_BYTES = 180 * 1024;
   const totalSections = Math.max(1, sectionWrites.length);
   const sectionSizes = sectionWrites.map((sw) => {
     try {
@@ -855,8 +872,8 @@ export async function uploadCloudBackupSnapshot(params: {
     const current = sectionBatches[sectionBatches.length - 1];
     const currentBytes = current ? current.reduce((sum, item) => sum + item.size, 0) : 0;
     const isFirstBatch = sectionBatches.length === 1;
-    // Keep batch 1 extra light (manifest + first section, max 2 sections) so it commits fast.
-    const batchCap = isFirstBatch ? 2 : MAX_SECTIONS_PER_BATCH;
+    // Keep Batch 1 strictly manifest + settings so existsAfter() anchor commits cleanly and fast.
+    const batchCap = isFirstBatch ? 1 : MAX_SECTIONS_PER_BATCH;
     if (!current || current.length >= batchCap || (current.length > 0 && currentBytes + size > MAX_BATCH_BYTES)) {
       sectionBatches.push([{ sw, size }]);
     } else {
@@ -868,7 +885,7 @@ export async function uploadCloudBackupSnapshot(params: {
   const commitBatchWithRetry = async (
     buildBatch: () => ReturnType<typeof writeBatch>,
     batchNo: number,
-    timeoutMs = 35_000,
+    timeoutMs = 50_000,
     maxAttempts = 2
   ) => {
     let lastErr: unknown = null;
@@ -951,7 +968,7 @@ export async function uploadCloudBackupSnapshot(params: {
               return batch;
             },
             batchIndex,
-            35_000,
+            50_000,
             slice.length > 1 ? 1 : 2
           );
           committedCount += slice.length;
@@ -983,7 +1000,7 @@ export async function uploadCloudBackupSnapshot(params: {
                 return batch;
               },
               batchIndex,
-              45_000,
+              60_000,
               2
             );
             committedCount += 1;

@@ -12,6 +12,7 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -67,6 +68,11 @@ import {
   isDevRelayOrigin,
   type RelayPeerSummary,
 } from '../../lib/realtimeSyncRelay';
+import {
+  getSavedCustomCloudOrigin,
+  isPreviewAuthGateOrigin,
+  saveCustomCloudOrigin,
+} from '../../lib/customCloudOrigin';
 import { OperationTimeBadge } from '../OperationTimeBadge';
 import { ContactPickerButton } from '../ContactPickerButton';
 import { suppressBeforeUnloadTemporarily } from '../../lib/navigationSafety';
@@ -810,10 +816,11 @@ export function MuhasibSoftMobileView({
     return () => window.removeEventListener('amh-open-customer-reminder', onOpenReminder);
   }, [onChangeBottomTab]);
 
-  // Long-press multi-select & sequential contact queue (WhatsApp / SMS / Call)
+  // Long-press / instant offline multi-select & sequential contact queue (WhatsApp / SMS / Call)
   const [multiSelectedIds, setMultiSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectionPanelOpen, setSelectionPanelOpen] = useState(false);
   const seqQueue = useSequentialContactQueue();
-  const multiSelectMode = multiSelectedIds.size > 0;
+  const multiSelectMode = multiSelectedIds.size > 0 || selectionPanelOpen;
 
   // Movements tab controls (Full System Ledger in APK)
   const [moveSearch, setMoveSearch] = useState('');
@@ -2130,7 +2137,37 @@ export function MuhasibSoftMobileView({
     };
   }, [syncState?.lastSyncedAt]);
 
+  const [mobileCloudConfigOpen, setMobileCloudConfigOpen] = useState(false);
+  const [mobileCloudUrlInput, setMobileCloudUrlInput] = useState(
+    () => getSavedCustomCloudOrigin() || ''
+  );
+  const [mobileCloudUrlStatus, setMobileCloudUrlStatus] = useState<string | null>(null);
+
   const isDevOriginMismatch = isDevRelayOrigin(relayOriginLabel);
+  const isPreviewCloudOrigin = isPreviewAuthGateOrigin(relayOriginLabel);
+
+  const handleSaveMobileCloudOrigin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = mobileCloudUrlInput.trim();
+    if (!raw) {
+      setMobileCloudUrlStatus('أدخل رابط الخادم السحابي المنشور.');
+      return;
+    }
+    const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const saved = saveCustomCloudOrigin(withProto);
+    if (!saved) {
+      setMobileCloudUrlStatus('يرجى إدخال رابط https:// صحيح غير رابط معاينة داخلي.');
+      return;
+    }
+    setMobileCloudUrlInput(saved);
+    setRelayOriginLabel(saved);
+    setMobileCloudUrlStatus(
+      isPreviewAuthGateOrigin(saved)
+        ? 'تم الحفظ، لكن هذا الرابط خاص بمعاينة AI Studio (استخدم رابط Publish العام).'
+        : 'تم حفظ رابط الخادم السحابي بنجاح ✓ جارٍ إعادة المزامنة...'
+    );
+    void onTriggerSyncNow?.();
+  };
   const isChecksumMismatch = Boolean(
     syncState?.localBalanceChecksum &&
       syncState?.peerSummary?.balanceChecksum &&
@@ -2308,7 +2345,37 @@ export function MuhasibSoftMobileView({
 
   const handleClearMultiSelect = useCallback(() => {
     setMultiSelectedIds(new Set());
+    setSelectionPanelOpen(false);
   }, []);
+
+  const handleSelectPartySegment = useCallback(
+    (segment: 'first' | 'middle' | 'last' | 'all') => {
+      const total = filteredParties.length;
+      if (total === 0) {
+        setMultiSelectedIds(new Set());
+        return;
+      }
+      let slice: Party[];
+      if (segment === 'all' || total === 1) {
+        slice = filteredParties;
+      } else if (total === 2) {
+        slice =
+          segment === 'first'
+            ? filteredParties.slice(0, 1)
+            : segment === 'last'
+            ? filteredParties.slice(1, 2)
+            : filteredParties;
+      } else {
+        const size = Math.ceil(total / 3);
+        const start = segment === 'first' ? 0 : segment === 'middle' ? size : Math.max(0, total - size);
+        const end = segment === 'first' ? size : segment === 'middle' ? Math.min(total, size * 2) : total;
+        slice = filteredParties.slice(start, end);
+      }
+      setSelectionPanelOpen(true);
+      setMultiSelectedIds(new Set(slice.map((p) => p.id)));
+    },
+    [filteredParties]
+  );
 
   const handleStartSequentialQueue = (mode: SequentialContactMode) => {
     const selectedList = filteredParties.filter((p) => multiSelectedIds.has(p.id));
@@ -2332,20 +2399,21 @@ export function MuhasibSoftMobileView({
       const msg = mode === 'call' ? '' : buildCustomerReminderMsg(p);
       let href = '';
       if (mode === 'whatsapp') {
-        href = `https://wa.me/${normalized}${msg ? `?text=${encodeURIComponent(msg)}` : ''}`;
+        href = `whatsapp://send?phone=${normalized}${msg ? `&text=${encodeURIComponent(msg)}` : ''}`;
       } else if (mode === 'sms') {
         href = buildCustomerSmsUrl(p, msg) || `sms:+${normalized}${msg ? `?body=${encodeURIComponent(msg)}` : ''}`;
       } else {
         href = `tel:+${normalized}`;
       }
       if (href) {
-        items.push({ id: p.id, name: p.name, phone: normalized, href });
+        items.push({ id: p.id, name: p.name, phone: normalized, href, message: msg });
       }
     }
 
     const started = seqQueue.startQueue(mode, items, skippedNoPhone);
     if (started) {
       setMultiSelectedIds(new Set());
+      setSelectionPanelOpen(false);
     }
   };
 
@@ -2836,9 +2904,29 @@ export function MuhasibSoftMobileView({
                     <ChevronDown className="w-3.5 h-3.5 opacity-70" />
                   )}
                 </button>
-                <span className="font-mono-num tabular-nums text-[11px] font-bold text-slate-500 px-1 whitespace-nowrap">
-                  {filteredParties.length} حساب
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectionPanelOpen || multiSelectedIds.size > 0) {
+                        handleClearMultiSelect();
+                      } else {
+                        setSelectionPanelOpen(true);
+                      }
+                    }}
+                    className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap touch-manipulation transition-colors border ${
+                      multiSelectMode
+                        ? 'bg-emerald-600 text-white border-emerald-700'
+                        : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    <span>{multiSelectMode ? `محدد (${multiSelectedIds.size})` : 'تحديد'}</span>
+                  </button>
+                  <span className="font-mono-num tabular-nums text-[11px] font-bold text-slate-500 px-1 whitespace-nowrap">
+                    {filteredParties.length} حساب
+                  </span>
+                </div>
               </div>
 
               {sortMenuOpen && (
@@ -3096,27 +3184,48 @@ export function MuhasibSoftMobileView({
               ) : (
                 <div className="divide-y divide-slate-100 amh-mobile-gpu-list">
                   {multiSelectMode && (
-                    <div className="px-2.5 py-1.5 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-extrabold text-emerald-900">
-                        محدد: <span className="font-mono-num">{multiSelectedIds.size}</span> حساب
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const visibleIds = filteredParties.slice(0, visibleLimit).map((p) => p.id);
-                            setMultiSelectedIds(new Set(visibleIds));
-                          }}
-                          className="px-2 py-0.5 rounded bg-white border border-emerald-300 text-emerald-800 font-bold"
-                        >
-                          تحديد الظاهر
-                        </button>
+                    <div className="px-2.5 py-2 bg-emerald-50 border-b border-emerald-200 space-y-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-emerald-900">
+                          محدد: <span className="font-mono-num">{multiSelectedIds.size}</span> من{' '}
+                          <span className="font-mono-num">{filteredParties.length}</span>
+                        </span>
                         <button
                           type="button"
                           onClick={handleClearMultiSelect}
-                          className="px-2 py-0.5 rounded bg-emerald-700 text-white font-bold"
+                          className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white font-bold touch-manipulation"
                         >
                           إلغاء التحديد
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPartySegment('first')}
+                          className="min-h-[32px] px-1.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-extrabold active:bg-emerald-100 touch-manipulation whitespace-nowrap"
+                        >
+                          الأولى
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPartySegment('middle')}
+                          className="min-h-[32px] px-1.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-extrabold active:bg-emerald-100 touch-manipulation whitespace-nowrap"
+                        >
+                          الوسط
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPartySegment('last')}
+                          className="min-h-[32px] px-1.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-extrabold active:bg-emerald-100 touch-manipulation whitespace-nowrap"
+                        >
+                          الأخيرة
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPartySegment('all')}
+                          className="min-h-[32px] px-1.5 py-1 rounded-lg bg-slate-900 text-[#F4D87B] font-extrabold touch-manipulation whitespace-nowrap"
+                        >
+                          الكل
                         </button>
                       </div>
                     </div>
@@ -3623,6 +3732,54 @@ export function MuhasibSoftMobileView({
                 {syncState?.syncingNow ? 'جارٍ التحديث والمزامنة مع الكمبيوتر...' : 'تحديث ومزامنة فورية الآن'}
               </span>
             </button>
+
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <button
+                type="button"
+                onClick={() => setMobileCloudConfigOpen((v) => !v)}
+                className={`w-full flex items-center justify-between gap-2 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                  isPreviewCloudOrigin || isDevOriginMismatch
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <span>
+                  {isPreviewCloudOrigin || isDevOriginMismatch
+                    ? 'تنبيه: ضبط رابط الخادم السحابي العام'
+                    : 'إعداد رابط الخادم السحابي (للهاتف)'}
+                </span>
+                <span className="font-mono-num text-[10px] opacity-75 truncate max-w-[140px]" dir="ltr">
+                  {relayOriginLabel ? relayOriginLabel.replace(/^https?:\/\//i, '') : 'افتراضي'}
+                </span>
+              </button>
+
+              {(mobileCloudConfigOpen || isPreviewCloudOrigin || isDevOriginMismatch) && (
+                <form onSubmit={handleSaveMobileCloudOrigin} className="space-y-1.5 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={mobileCloudUrlInput}
+                      onChange={(e) => {
+                        setMobileCloudUrlInput(e.target.value);
+                        setMobileCloudUrlStatus(null);
+                      }}
+                      placeholder="https://your-app.run.app"
+                      className="flex-1 min-w-0 px-2.5 py-2 text-[11px] font-mono-num rounded-lg border border-slate-300 bg-white text-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shrink-0"
+                    >
+                      حفظ وتحديث
+                    </button>
+                  </div>
+                  {mobileCloudUrlStatus && (
+                    <div className="text-[11px] font-bold text-emerald-700">{mobileCloudUrlStatus}</div>
+                  )}
+                </form>
+              )}
+            </div>
           </div>
 
           {/* Mobile Backup Restore: Offline Bluetooth / WhatsApp File + Google Drive (محاسب AMH) */}

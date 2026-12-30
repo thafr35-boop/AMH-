@@ -1807,7 +1807,13 @@ export function InvoicesView({
   const processInvoiceBarcodeScan = (
     rawCode: string,
     silentIfMissing = false
-  ): { matched: boolean; status: 'success' | 'warning' | 'error'; message: string } => {
+  ): {
+    matched: boolean;
+    status: 'success' | 'warning' | 'error';
+    message: string;
+    insertedRowIdx?: number;
+    hasImei?: boolean;
+  } => {
     const trimmed = normalizeScannedBarcode(rawCode);
     if (!trimmed) return { matched: false, status: 'warning', message: '' };
     const q = trimmed.toLowerCase();
@@ -1865,21 +1871,30 @@ export function InvoicesView({
           imeiId: matchedImei.id,
           total: roundMoney(unitPrice, 2),
         };
-        setItems((prev) => {
-          const dup = prev.some(
-            (it) =>
-              String(it?.imei || '').trim().toLowerCase() ===
-              String(matchedImei.imei || '').trim().toLowerCase()
-          );
-          if (dup || prev.length >= MAX_INVOICE_ITEMS) return prev;
-          return [...prev, newItem];
-        });
+        const currentItems = itemsRef.current;
+        const resolvedImeiIdx = currentItems.length;
+        const dupNow = currentItems.some(
+          (it) =>
+            String(it?.imei || '').trim().toLowerCase() ===
+            String(matchedImei.imei || '').trim().toLowerCase()
+        );
+        if (!dupNow && currentItems.length < MAX_INVOICE_ITEMS) {
+          const nextItems = [...currentItems, newItem];
+          itemsRef.current = nextItems;
+          setItems(nextItems);
+        }
         setHasUnsavedChanges(true);
         const msg = `تمت إضافة الجهاز تلقائياً بالـ IMEI: ${prod.name} (${matchedImei.imei})`;
         setScanFeedback({ kind: 'success', message: msg });
         resetDraftEntry();
         barcodeInputRef.current?.focus();
-        return { matched: true, status: 'success', message: msg };
+        return {
+          matched: true,
+          status: 'success',
+          message: msg,
+          insertedRowIdx: !dupNow && currentItems.length < MAX_INVOICE_ITEMS ? resolvedImeiIdx : undefined,
+          hasImei: true,
+        };
       }
       const mohsenImeiProd = products.find(
         (p) => p.id === matchedImei.productId && p.warehouse === 'mohsen'
@@ -1987,7 +2002,13 @@ export function InvoicesView({
       setScanFeedback({ kind: 'success', message: msg });
       resetDraftEntry();
       barcodeInputRef.current?.focus();
-      return { matched: true, status: 'success', message: msg };
+      return {
+        matched: true,
+        status: 'success',
+        message: msg,
+        insertedRowIdx: resolvedTargetIdx,
+        hasImei: false,
+      };
     }
 
     const notFoundMsg = `لم يتم العثور على صنف أو IMEI مطابق للرمز "${trimmed}".`;
@@ -2522,10 +2543,13 @@ export function InvoicesView({
     setRowHighlightIdx(0);
     playBarcodeBeep('success');
     // Immediately glide cursor to Quantity (or Price if IMEI-locked) on this row
+    const willHaveImei = Boolean(targetRow && targetRow.productId === prod.id && targetRow.imei);
     focusErpSelector(
-      prod.requiresImei
+      willHaveImei
         ? `[data-inv-row="${idx}"][data-inv-col="price"]`
-        : `[data-inv-row="${idx}"][data-inv-col="qty"]`
+        : `[data-inv-row="${idx}"][data-inv-col="qty"]`,
+      document,
+      12
     );
   };
 
@@ -2588,7 +2612,7 @@ export function InvoicesView({
           message: `تمت زيادة كمية الصنف في الفاتورة: ${prod.name} (+${qtyToInsert})`,
         });
         resetDraftEntry();
-        focusErpSelector(`[data-inv-row="${existingIdx}"][data-inv-col="qty"]`);
+        focusErpSelector(`[data-inv-row="${existingIdx}"][data-inv-col="qty"]`, document, 12);
         return;
       }
     }
@@ -2642,11 +2666,13 @@ export function InvoicesView({
       }
     }
     resetDraftEntry();
-    // Smooth ERP Enter flow: Item Name -> Quantity -> Price -> Next Item Name
+    // Smooth ERP Enter flow: Item Name -> Quantity -> Price -> Notes -> Next Item Name
     focusErpSelector(
       cleanImei
         ? `[data-inv-row="${nextRowIdx}"][data-inv-col="price"]`
-        : `[data-inv-row="${nextRowIdx}"][data-inv-col="qty"]`
+        : `[data-inv-row="${nextRowIdx}"][data-inv-col="qty"]`,
+      document,
+      12
     );
   };
 
@@ -2681,12 +2707,23 @@ export function InvoicesView({
       openOnyxPickerModal('new', '');
       return;
     }
-    const exactMatched = addProductByBarcodeOrImei(raw, true);
-    if (exactMatched) {
+    const res = processInvoiceBarcodeScan(raw, true);
+    if (res.matched) {
+      playBarcodeBeep(res.status === 'success' ? 'success' : 'warning');
       setNewRowBarcodeInput('');
       setBarcodeScanInput('');
       setInlineItemMenuOpen(false);
-      setTimeout(() => newRowBarcodeRef.current?.focus(), 40);
+      if (res.status === 'success' && typeof res.insertedRowIdx === 'number') {
+        focusErpSelector(
+          res.hasImei
+            ? `[data-inv-row="${res.insertedRowIdx}"][data-inv-col="price"]`
+            : `[data-inv-row="${res.insertedRowIdx}"][data-inv-col="qty"]`,
+          document,
+          12
+        );
+      } else {
+        setTimeout(() => newRowBarcodeRef.current?.focus(), 40);
+      }
       return;
     }
     // Open Onyx Pro dedicated product search & selection modal pre-filled with the typed code/text
@@ -2698,14 +2735,18 @@ export function InvoicesView({
     const raw = barcodeScanInput.trim();
     if (!raw) {
       if (selectedProduct) {
-        focusAndSelectField(newRowQtyRef.current);
+        focusAndSelectField(
+          newRowQtyRef.current && !newRowQtyRef.current.disabled
+            ? newRowQtyRef.current
+            : newRowPriceRef.current
+        );
         return;
       }
       openOnyxPickerModal('new', '');
       return;
     }
 
-    // 1. Try exact barcode / SKU match -> insert & advance directly to Quantity (or IMEI match)
+    // 1. Try exact barcode / SKU match -> auto-insert & advance directly to Quantity
     const exactClean = normalizeScannedBarcode(raw).toLowerCase();
     const exactProd = sellableProducts.find(
       (p) =>
@@ -2713,36 +2754,38 @@ export function InvoicesView({
           String(p?.barcode || '').trim() !== '') ||
         String(p?.sku || '').trim().toLowerCase() === exactClean
     );
-    if (exactProd && !exactProd.requiresImei) {
+    if (exactProd) {
       handleQuickInsertProductFromColumn(exactProd);
       playBarcodeBeep('success');
       return;
     }
 
-    const exactMatched = addProductByBarcodeOrImei(raw, true);
-    if (exactMatched) {
+    const res = processInvoiceBarcodeScan(raw, true);
+    if (res.matched) {
+      playBarcodeBeep(res.status === 'success' ? 'success' : 'warning');
       setNewRowBarcodeInput('');
       setInlineItemMenuOpen(false);
+      if (res.status === 'success' && typeof res.insertedRowIdx === 'number') {
+        focusErpSelector(
+          res.hasImei
+            ? `[data-inv-row="${res.insertedRowIdx}"][data-inv-col="price"]`
+            : `[data-inv-row="${res.insertedRowIdx}"][data-inv-col="qty"]`,
+          document,
+          12
+        );
+      }
       return;
     }
 
-    // 2. If inline autocomplete list has a highlighted match, insert/select it smoothly!
+    // 2. If inline autocomplete list has a highlighted match, auto-insert & advance to Quantity
     if (inlineItemMenuOpen && inlineFilteredProducts.length > 0) {
       const targetProd =
         inlineFilteredProducts[
           Math.min(highlightedProdIdx, Math.max(0, inlineFilteredProducts.length - 1))
         ];
       if (targetProd) {
-        if (targetProd.requiresImei) {
-          handleSelectProduct(targetProd.id);
-          setBarcodeScanInput(targetProd.name);
-          setNewRowBarcodeInput(targetProd.barcode || targetProd.sku);
-          setInlineItemMenuOpen(false);
-          setTimeout(() => focusAndSelectField(newRowQtyRef.current), 40);
-        } else {
-          handleQuickInsertProductFromColumn(targetProd);
-          playBarcodeBeep('success');
-        }
+        handleQuickInsertProductFromColumn(targetProd);
+        playBarcodeBeep('success');
         return;
       }
     }
@@ -2779,16 +2822,8 @@ export function InvoicesView({
     setOnyxPickerModal(null);
     setOnyxModalQuery('');
     if (target === 'new') {
-      if (prod.requiresImei) {
-        handleSelectProduct(prod.id);
-        setBarcodeScanInput(prod.name);
-        setNewRowBarcodeInput(prod.barcode || prod.sku);
-        setInlineItemMenuOpen(false);
-        setTimeout(() => focusAndSelectField(newRowQtyRef.current), 40);
-      } else {
-        handleQuickInsertProductFromColumn(prod);
-        playBarcodeBeep('success');
-      }
+      handleQuickInsertProductFromColumn(prod);
+      playBarcodeBeep('success');
     } else {
       handleReplaceRowProduct(target, prod);
     }
@@ -5980,7 +6015,7 @@ export function InvoicesView({
                                     e.preventDefault();
                                     e.stopPropagation();
                                     // Smooth ERP Enter flow: Quantity -> Unit Price
-                                    focusErpSelector(`[data-inv-row="${idx}"][data-inv-col="price"]`);
+                                    focusErpSelector(`[data-inv-row="${idx}"][data-inv-col="price"]`, document, 12);
                                   }
                                 }}
                                 className="w-20 sm:w-24 h-9 text-center text-base font-mono-num font-extrabold border-y border-[#252E40] bg-[#0D1119]"
@@ -6020,7 +6055,7 @@ export function InvoicesView({
                                   e.preventDefault();
                                   e.stopPropagation();
                                   // Smooth ERP Enter flow: Unit Price -> Item Note
-                                  focusErpSelector(`[data-inv-row="${idx}"][data-inv-col="note"]`);
+                                  focusErpSelector(`[data-inv-row="${idx}"][data-inv-col="note"]`, document, 12);
                                 }
                               }}
                               className="w-full h-9 px-2 text-left text-base font-mono-num font-extrabold border border-[#252E40] rounded bg-[#0D1119]"
@@ -6158,7 +6193,7 @@ export function InvoicesView({
                                   e.stopPropagation();
                                   // Smooth ERP Enter flow: Item Note -> Next Row Item Name (or New Item Row!)
                                   if (idx + 1 < items.length) {
-                                    focusErpSelector(`[data-inv-row="${idx + 1}"][data-inv-col="name"]`);
+                                    focusErpSelector(`[data-inv-row="${idx + 1}"][data-inv-col="name"]`, document, 12);
                                   } else {
                                     focusProductEntry();
                                   }

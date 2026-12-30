@@ -2623,6 +2623,44 @@ function AutoTextTaskComposerModal({
                 >
                   تحديد كل العملاء ({allParties.length})
                 </button>
+                {isPhoneDevice() && filteredParties.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = filteredParties.length;
+                        const size = total <= 2 ? 1 : Math.ceil(total / 3);
+                        selectGroup(filteredParties.slice(0, size));
+                      }}
+                      className="px-2 py-1 text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-100"
+                    >
+                      الأولى
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = filteredParties.length;
+                        const size = Math.ceil(total / 3);
+                        const slice = total <= 2 ? filteredParties : filteredParties.slice(size, Math.min(total, size * 2));
+                        selectGroup(slice);
+                      }}
+                      className="px-2 py-1 text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-100"
+                    >
+                      الوسط
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = filteredParties.length;
+                        const size = total <= 2 ? 1 : Math.ceil(total / 3);
+                        selectGroup(filteredParties.slice(Math.max(0, total - size)));
+                      }}
+                      className="px-2 py-1 text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-100"
+                    >
+                      الأخيرة
+                    </button>
+                  </>
+                )}
                 <ContactPickerButton
                   compact
                   multiple

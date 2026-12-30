@@ -8,6 +8,8 @@ export interface SequentialContactItem {
   name: string;
   phone: string;
   href: string;
+  message?: string;
+  preferredApp?: 'whatsapp' | 'whatsapp_business';
 }
 
 export interface ActiveSequentialQueue {
@@ -23,13 +25,35 @@ export const SEQUENTIAL_MODE_LABELS: Record<SequentialContactMode, string> = {
   call: 'مكالمة متسلسلة',
 };
 
-function triggerExternalLinkSafely(href: string, mode: SequentialContactMode): void {
-  if (!href || typeof document === 'undefined') return;
+function triggerExternalLinkSafely(item: SequentialContactItem, mode: SequentialContactMode): void {
+  const href = item.href;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
   suppressBeforeUnloadTemporarily(3000);
+
+  if (mode === 'whatsapp') {
+    const w = window as Window & {
+      AMHNativeSms?: {
+        openWhatsAppDirect?: (phone: string, message: string, preferredPackage: string) => boolean;
+      };
+    };
+    if (w.AMHNativeSms && typeof w.AMHNativeSms.openWhatsAppDirect === 'function') {
+      try {
+        const pkg = item.preferredApp === 'whatsapp_business' ? 'com.whatsapp.w4b' : 'com.whatsapp';
+        if (w.AMHNativeSms.openWhatsAppDirect(item.phone || '', item.message || '', pkg)) {
+          return;
+        }
+      } catch {
+        // Fall through to link click
+      }
+    }
+  }
+
+  if (!href) return;
   try {
     const a = document.createElement('a');
     a.href = href;
-    if (mode === 'whatsapp') {
+    // Never use target="_blank" for native custom schemes (whatsapp://, intent://, sms:, tel:)
+    if (mode === 'whatsapp' && /^https?:\/\//i.test(href)) {
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
     }
@@ -102,7 +126,7 @@ export function useSequentialContactQueue() {
       };
       setQueue(nextState);
       queueRef.current = nextState;
-      triggerExternalLinkSafely(target.href, q.mode);
+      triggerExternalLinkSafely(target, q.mode);
     },
     [showNotice]
   );

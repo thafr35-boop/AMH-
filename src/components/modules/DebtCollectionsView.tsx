@@ -1307,14 +1307,16 @@ export function DebtCollectionsView({
             );
       let href = '';
       if (mode === 'whatsapp') {
-        href = `https://wa.me/${normalized}${msg ? `?text=${encodeURIComponent(msg)}` : ''}`;
+        href = isPhoneDevice()
+          ? `whatsapp://send?phone=${normalized}${msg ? `&text=${encodeURIComponent(msg)}` : ''}`
+          : `https://wa.me/${normalized}${msg ? `?text=${encodeURIComponent(msg)}` : ''}`;
       } else if (mode === 'sms') {
         href = buildCleanCustomerSmsUrl(p, msg) || `sms:+${normalized}${msg ? `?body=${encodeURIComponent(msg)}` : ''}`;
       } else {
         href = `tel:+${normalized}`;
       }
       if (href) {
-        items.push({ id: p.id, name: p.name, phone: normalized, href });
+        items.push({ id: p.id, name: p.name, phone: normalized, href, message: msg });
       }
     }
 
@@ -3198,6 +3200,44 @@ export function DebtCollectionsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {isPhoneDevice() && displayedParties.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = displayedParties.length;
+                        const size = total <= 2 ? 1 : Math.ceil(total / 3);
+                        setSelectedIds(new Set(displayedParties.slice(0, size).map((c) => c.id)));
+                      }}
+                      className="px-2 py-1 font-bold bg-white text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-50"
+                    >
+                      الأولى
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = displayedParties.length;
+                        const size = Math.ceil(total / 3);
+                        const slice = total <= 2 ? displayedParties : displayedParties.slice(size, Math.min(total, size * 2));
+                        setSelectedIds(new Set(slice.map((c) => c.id)));
+                      }}
+                      className="px-2 py-1 font-bold bg-white text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-50"
+                    >
+                      الوسط
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const total = displayedParties.length;
+                        const size = total <= 2 ? 1 : Math.ceil(total / 3);
+                        setSelectedIds(new Set(displayedParties.slice(Math.max(0, total - size)).map((c) => c.id)));
+                      }}
+                      className="px-2 py-1 font-bold bg-white text-emerald-800 border border-emerald-300 rounded-lg hover:bg-emerald-50"
+                    >
+                      الأخيرة
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setSelectedIds(new Set(displayedParties.map((c) => c.id)))}

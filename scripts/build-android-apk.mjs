@@ -191,11 +191,61 @@ public class MainActivity extends BridgeActivity {
         public boolean openExternalAuthUrl(String url) {
             if (url == null || !url.startsWith("https://")) return false;
             try {
+                Intent chromeIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                chromeIntent.setPackage("com.android.chrome");
+                chromeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(chromeIntent);
+                return true;
+            } catch (Exception ignored) {
+                // Fall back to default system browser
+            }
+            try {
                 Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(browserIntent);
                 return true;
             } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openWhatsAppDirect(String phone, String message, String preferredPackage) {
+            String digits = phone != null ? phone.replaceAll("[^0-9]", "") : "";
+            StringBuilder uriBuilder = new StringBuilder("whatsapp://send");
+            boolean hasParam = false;
+            if (!digits.isEmpty()) {
+                uriBuilder.append("?phone=").append(digits);
+                hasParam = true;
+            }
+            if (message != null && !message.isEmpty()) {
+                uriBuilder.append(hasParam ? "&" : "?").append("text=").append(Uri.encode(message));
+            }
+            Uri waUri = Uri.parse(uriBuilder.toString());
+            String primaryPkg = (preferredPackage != null && !preferredPackage.trim().isEmpty())
+                ? preferredPackage.trim()
+                : "com.whatsapp";
+            String secondaryPkg = "com.whatsapp.w4b".equals(primaryPkg) ? "com.whatsapp" : "com.whatsapp.w4b";
+            String[] pkgs = new String[]{ primaryPkg, secondaryPkg };
+            for (String pkg : pkgs) {
+                try {
+                    Intent directIntent = new Intent(Intent.ACTION_VIEW, waUri);
+                    directIntent.setPackage(pkg);
+                    directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                    startActivity(directIntent);
+                    return true;
+                } catch (ActivityNotFoundException ignored) {
+                    // Try secondary WhatsApp package
+                } catch (Exception ignored) {
+                    // Try fallback
+                }
+            }
+            try {
+                Intent genericIntent = new Intent(Intent.ACTION_VIEW, waUri);
+                genericIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(genericIntent);
+                return true;
+            } catch (Exception ignored) {
                 return false;
             }
         }
@@ -649,7 +699,13 @@ public class MainActivity extends BridgeActivity {
                 runOnUiThread(() -> {
                     WebView wv = this.bridge.getWebView();
                     if (wv != null) {
-                        wv.loadUrl("${authReturnUrl}" + fragment);
+                        String safeFragLit = JSONObject.quote(fragment);
+                        String js = "(function(){if(typeof window.__AMH_CONSUME_AUTH_HASH__==='function'){try{window.__AMH_CONSUME_AUTH_HASH__(" + safeFragLit + ");return 'handled';}catch(e){}}return 'fallback';})();";
+                        wv.evaluateJavascript(js, (res) -> {
+                            if (res == null || !res.contains("handled")) {
+                                wv.loadUrl("${authReturnUrl}" + fragment);
+                            }
+                        });
                     }
                 });
             }
@@ -665,6 +721,18 @@ public class MainActivity extends BridgeActivity {
         if (lower.startsWith("amh://auth")) {
             forwardAuthIntentToWebView(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             return true;
+        }
+        if (lower.startsWith("whatsapp://")) {
+            try {
+                Uri parsed = Uri.parse(url);
+                String phone = parsed.getQueryParameter("phone");
+                String text = parsed.getQueryParameter("text");
+                if (new NativeSmsBridge().openWhatsAppDirect(phone, text, "com.whatsapp")) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Fall through to generic handler
+            }
         }
         if (lower.startsWith("whatsapp://")
                 || lower.startsWith("https://wa.me/")
@@ -966,6 +1034,22 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
     });
     if (missing.length > 0) {
       xml = xml.replace('<application', missing.join('\n    ') + '\n\n    <application');
+    }
+    if (!xml.includes('<queries>')) {
+      const queriesBlock = `<queries>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <package android:name="com.android.chrome" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="whatsapp" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>`;
+      xml = xml.replace('<application', `${queriesBlock}\n\n    <application`);
     }
     if (xml.includes('android:launchMode=')) {
       xml = xml.replace(/android:launchMode="[^"]*"/, 'android:launchMode="singleTask"');
