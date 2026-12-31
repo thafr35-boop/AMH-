@@ -142,6 +142,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.MediaScannerConnection;
@@ -150,7 +151,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
+import android.speech.RecognizerIntent;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
@@ -164,6 +167,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
@@ -179,12 +183,15 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
     private static final int AMH_PERMISSION_REQ_CODE = ${reqCode};
     private ValueCallback<Uri[]> mFilePathCallback;
     private ActivityResultLauncher<Intent> mFileChooserLauncher;
+    private ActivityResultLauncher<Intent> mVoiceLauncher;
 
     public class NativeSmsBridge {
         @JavascriptInterface
@@ -244,6 +251,55 @@ public class MainActivity extends BridgeActivity {
                 Intent genericIntent = new Intent(Intent.ACTION_VIEW, waUri);
                 genericIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(genericIntent);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean callPhoneDirect(String phone) {
+            if (phone == null) return false;
+            String trimmed = phone.trim();
+            if (trimmed.isEmpty()) return false;
+            String digits = trimmed.replaceAll("[^0-9]", "");
+            if (digits.isEmpty()) return false;
+            String dialTarget = trimmed.startsWith("+") ? ("+" + digits) : digits;
+            Uri telUri = Uri.parse("tel:" + Uri.encode(dialTarget));
+            boolean hasCallPerm = ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CALL_PHONE)
+                == PackageManager.PERMISSION_GRANTED;
+            if (hasCallPerm) {
+                try {
+                    Intent callIntent = new Intent(Intent.ACTION_CALL, telUri);
+                    callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(callIntent);
+                    return true;
+                } catch (Exception ignored) {
+                    // Fall back to dialer if direct call is blocked by OS policy
+                }
+            }
+            try {
+                Intent dialIntent = new Intent(Intent.ACTION_DIAL, telUri);
+                dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(dialIntent);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openSmsDirect(String phone, String message) {
+            String digits = phone != null ? phone.replaceAll("[^0-9]", "") : "";
+            String raw = phone != null ? phone.trim() : "";
+            String dialTarget = (!digits.isEmpty() && raw.startsWith("+")) ? ("+" + digits) : digits;
+            try {
+                Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(dialTarget)));
+                if (message != null && !message.isEmpty()) {
+                    smsIntent.putExtra("sms_body", message);
+                }
+                smsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(smsIntent);
                 return true;
             } catch (Exception ignored) {
                 return false;
@@ -364,6 +420,158 @@ public class MainActivity extends BridgeActivity {
                 // fallback to default SIM
             }
             return defaultMgr;
+        }
+    }
+
+    public class NativeContactsBridge {
+        @JavascriptInterface
+        public boolean hasPermission() {
+            return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_CONTACTS)
+                == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean requestPermission() {
+            if (hasPermission()) {
+                return true;
+            }
+            runOnUiThread(() -> {
+                try {
+                    ActivityCompat.requestPermissions(
+                        MainActivity.this,
+                        new String[]{Manifest.permission.READ_CONTACTS},
+                        AMH_PERMISSION_REQ_CODE
+                    );
+                } catch (Exception ignored) {
+                    // ignore permission request failure
+                }
+            });
+            return false;
+        }
+
+        @JavascriptInterface
+        public String getAllContactsJson() {
+            return queryContactsInternal("", 2000);
+        }
+
+        @JavascriptInterface
+        public String searchContacts(String query) {
+            return queryContactsInternal(query != null ? query.trim() : "", 40);
+        }
+
+        private String queryContactsInternal(String filterQuery, int maxItems) {
+            JSONArray out = new JSONArray();
+            if (!hasPermission()) {
+                return out.toString();
+            }
+            String qLower = filterQuery != null ? filterQuery.trim().toLowerCase() : "";
+            String qDigits = qLower.replaceAll("[^0-9]", "");
+            Set<String> seen = new HashSet<>();
+            Cursor cursor = null;
+            try {
+                String[] projection = new String[]{
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                };
+                cursor = getContentResolver().query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
+                );
+                if (cursor != null) {
+                    int nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                    int numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                    while (cursor.moveToNext() && out.length() < maxItems) {
+                        String name = (nameIdx >= 0 && !cursor.isNull(nameIdx)) ? cursor.getString(nameIdx) : "";
+                        String phone = (numIdx >= 0 && !cursor.isNull(numIdx)) ? cursor.getString(numIdx) : "";
+                        if (name == null) name = "";
+                        if (phone == null) phone = "";
+                        name = name.trim();
+                        phone = phone.trim();
+                        String digits = phone.replaceAll("[^0-9]", "");
+                        if (digits.length() < 5) continue;
+                        if (!qLower.isEmpty()) {
+                            boolean matchName = name.toLowerCase().contains(qLower);
+                            boolean matchDigits = !qDigits.isEmpty() && digits.contains(qDigits);
+                            if (!matchName && !matchDigits) continue;
+                        }
+                        String tail = digits.length() > 9 ? digits.substring(digits.length() - 9) : digits;
+                        String dedupKey = name.toLowerCase() + "|" + tail;
+                        if (seen.contains(dedupKey)) continue;
+                        seen.add(dedupKey);
+                        JSONObject item = new JSONObject();
+                        item.put("name", name.isEmpty() ? phone : name);
+                        item.put("phone", phone);
+                        out.put(item);
+                    }
+                }
+            } catch (Exception ignored) {
+                // Return whatever contacts were collected safely
+            } finally {
+                if (cursor != null) {
+                    try {
+                        cursor.close();
+                    } catch (Exception ignored) {
+                        // ignore close error
+                    }
+                }
+            }
+            return out.toString();
+        }
+    }
+
+    private void emitNativeVoiceResult(String bestText, String errorCode, JSONArray alternatives) {
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        final WebView wv = this.bridge.getWebView();
+        final String safeBest = JSONObject.quote(bestText != null ? bestText : "");
+        final String safeErr = JSONObject.quote(errorCode != null ? errorCode : "");
+        final String safeAlts = alternatives != null ? alternatives.toString() : "[]";
+        final String js = "try{if(window.__amhOnNativeVoiceResult){window.__amhOnNativeVoiceResult("
+            + safeBest + "," + safeErr + "," + safeAlts + ");}}catch(_e){}";
+        runOnUiThread(() -> wv.evaluateJavascript(js, null));
+    }
+
+    public class NativeVoiceBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            try {
+                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                return intent.resolveActivity(getPackageManager()) != null;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean startListening(String lang) {
+            final String targetLang = (lang != null && !lang.trim().isEmpty()) ? lang.trim() : "ar-YE";
+            runOnUiThread(() -> {
+                try {
+                    if (mVoiceLauncher == null) {
+                        emitNativeVoiceResult("", "unavailable", new JSONArray());
+                        return;
+                    }
+                    Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLang);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLang);
+                    intent.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false);
+                    intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث بالأمر الصوتي الآن...");
+                    intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+                    if (intent.resolveActivity(getPackageManager()) == null) {
+                        emitNativeVoiceResult("", "unavailable", new JSONArray());
+                        return;
+                    }
+                    mVoiceLauncher.launch(intent);
+                } catch (ActivityNotFoundException ex) {
+                    emitNativeVoiceResult("", "unavailable", new JSONArray());
+                } catch (Exception ex) {
+                    emitNativeVoiceResult("", "error", new JSONArray());
+                }
+            });
+            return true;
         }
     }
 
@@ -824,6 +1032,32 @@ public class MainActivity extends BridgeActivity {
                 mFilePathCallback = null;
             }
         );
+        mVoiceLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                if (result == null || result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
+                    emitNativeVoiceResult("", "cancelled", new JSONArray());
+                    return;
+                }
+                ArrayList<String> matches = result.getData().getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (matches == null || matches.isEmpty()) {
+                    emitNativeVoiceResult("", "empty", new JSONArray());
+                    return;
+                }
+                JSONArray alts = new JSONArray();
+                for (String m : matches) {
+                    if (m != null && !m.trim().isEmpty()) {
+                        alts.put(m.trim());
+                    }
+                }
+                String best = alts.length() > 0 ? alts.optString(0, "") : "";
+                if (best.isEmpty()) {
+                    emitNativeVoiceResult("", "empty", new JSONArray());
+                } else {
+                    emitNativeVoiceResult(best, "", alts);
+                }
+            }
+        );
         super.onCreate(savedInstanceState);
         NativeNotifyBridge notifyBridge = new NativeNotifyBridge();
         notifyBridge.ensureCallReminderChannel();
@@ -835,6 +1069,8 @@ public class MainActivity extends BridgeActivity {
             wv.addJavascriptInterface(new NativeSmsBridge(), "AMHNativeSms");
             wv.addJavascriptInterface(notifyBridge, "AMHNativeNotify");
             wv.addJavascriptInterface(fileBridge, "AMHNativeFiles");
+            wv.addJavascriptInterface(new NativeContactsBridge(), "AMHNativeContacts");
+            wv.addJavascriptInterface(new NativeVoiceBridge(), "AMHNativeVoice");
             wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
                 if (url == null) return;
                 String rawMime = (mimetype != null && !mimetype.trim().isEmpty()) ? mimetype : "application/octet-stream";
@@ -986,6 +1222,15 @@ public class MainActivity extends BridgeActivity {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.READ_PHONE_STATE);
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_CONTACTS);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CALL_PHONE);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS);
@@ -1002,6 +1247,15 @@ public class MainActivity extends BridgeActivity {
             ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), AMH_PERMISSION_REQ_CODE);
         }
     }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            final WebView wv = this.bridge.getWebView();
+            runOnUiThread(() -> wv.evaluateJavascript("try{if(window.__amhOnNativePermissionsChanged){window.__amhOnNativePermissionsChanged();}}catch(_e){}", null));
+        }
+    }
 }
 `;
 }
@@ -1016,6 +1270,9 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
       '<uses-permission android:name="android.permission.CAMERA" />',
       '<uses-permission android:name="android.permission.SEND_SMS" />',
       '<uses-permission android:name="android.permission.READ_PHONE_STATE" />',
+      '<uses-permission android:name="android.permission.READ_CONTACTS" />',
+      '<uses-permission android:name="android.permission.CALL_PHONE" />',
+      '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
       '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
       '<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />',
       '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
@@ -1027,6 +1284,7 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
       '<uses-feature android:name="android.hardware.camera" android:required="false" />',
       '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
       '<uses-feature android:name="android.hardware.telephony" android:required="false" />',
+      '<uses-feature android:name="android.hardware.microphone" android:required="false" />',
     ];
     const missing = requiredPermissions.filter((line) => {
       const m = line.match(/android:name="([^"]+)"/);
@@ -1047,6 +1305,24 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.CALL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
     </queries>`;
       xml = xml.replace('<application', `${queriesBlock}\n\n    <application`);

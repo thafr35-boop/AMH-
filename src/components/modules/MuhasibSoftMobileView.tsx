@@ -32,6 +32,7 @@ import {
   Loader2,
   MessageCircle,
   MessageSquare,
+  Mic,
   MoreHorizontal,
   MoreVertical,
   Package,
@@ -75,6 +76,7 @@ import {
 } from '../../lib/customCloudOrigin';
 import { OperationTimeBadge } from '../OperationTimeBadge';
 import { ContactPickerButton } from '../ContactPickerButton';
+import { MobileSmartAccountantModal } from '../MobileSmartAccountantModal';
 import { suppressBeforeUnloadTemporarily } from '../../lib/navigationSafety';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { SequentialQueueBar } from '../SequentialQueueBar';
@@ -911,6 +913,7 @@ export function MuhasibSoftMobileView({
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [statementActionsOpen, setStatementActionsOpen] = useState(true);
   const [statementAutoOpen, setStatementAutoOpen] = useState(false);
+  const [smartAccountantOpen, setSmartAccountantOpen] = useState(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -2865,6 +2868,17 @@ export function MuhasibSoftMobileView({
                 </button>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setSmartAccountantOpen(true)}
+              className="min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-[#0B0D11] hover:bg-[#171C26] text-[#F3D26B] border border-[#D9B23B]/60 font-extrabold text-[11px] sm:text-[11.5px] inline-flex items-center gap-1 shrink-0 transition-colors whitespace-nowrap shadow-xs touch-manipulation"
+              title="المحاسب الذكي الصوتي — اتصال، واتساب، SMS، جهات الاتصال"
+              aria-label="المحاسب الذكي"
+            >
+              <Mic className="w-3.5 h-3.5 shrink-0" />
+              <span>المحاسب الذكي</span>
+            </button>
 
             {!readOnlyPhone && (
               <button
@@ -6416,6 +6430,24 @@ export function MuhasibSoftMobileView({
           </div>,
           document.body
         )}
+
+      <MobileSmartAccountantModal
+        open={smartAccountantOpen}
+        onClose={() => setSmartAccountantOpen(false)}
+        parties={parties}
+        cashboxCards={cashboxCards}
+        invoices={invoices}
+        vouchers={vouchers}
+        countryCode={countryCode}
+        partyMultiCurrencyMap={partyMultiCurrencyMap}
+        buildCustomerReminderMsg={buildCustomerReminderMsg}
+        onOpenStatementModal={onOpenStatementModal}
+        preferredWhatsAppApp={
+          settings.autoSchedule?.whatsappChannel === 'whatsapp_business'
+            ? 'whatsapp_business'
+            : 'whatsapp'
+        }
+      />
     </div>
   );
 }
