@@ -131,6 +131,7 @@ function buildMainActivityJava(packageName, isDebtCollector) {
   return `package ${packageName};
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.DownloadManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -141,6 +142,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.BitmapFactory;
@@ -153,7 +155,10 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.ContactsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
+import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
@@ -192,6 +197,7 @@ public class MainActivity extends BridgeActivity {
     private ValueCallback<Uri[]> mFilePathCallback;
     private ActivityResultLauncher<Intent> mFileChooserLauncher;
     private ActivityResultLauncher<Intent> mVoiceLauncher;
+    private SpeechRecognizer mSpeechRecognizer;
 
     public class NativeSmsBridge {
         @JavascriptInterface
@@ -533,10 +539,43 @@ public class MainActivity extends BridgeActivity {
         runOnUiThread(() -> wv.evaluateJavascript(js, null));
     }
 
+    private void emitNativeVoicePartial(String partialText) {
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        final WebView wv = this.bridge.getWebView();
+        final String safePartial = JSONObject.quote(partialText != null ? partialText : "");
+        final String js = "try{if(window.__amhOnNativeVoicePartial){window.__amhOnNativeVoicePartial("
+            + safePartial + ");}}catch(_e){}";
+        runOnUiThread(() -> wv.evaluateJavascript(js, null));
+    }
+
+    private void cleanupSpeechRecognizer() {
+        if (mSpeechRecognizer != null) {
+            try {
+                mSpeechRecognizer.stopListening();
+            } catch (Exception ignored) {
+                // ignore stop error
+            }
+            try {
+                mSpeechRecognizer.cancel();
+            } catch (Exception ignored) {
+                // ignore cancel error
+            }
+            try {
+                mSpeechRecognizer.destroy();
+            } catch (Exception ignored) {
+                // ignore destroy error
+            }
+            mSpeechRecognizer = null;
+        }
+    }
+
     public class NativeVoiceBridge {
         @JavascriptInterface
         public boolean isAvailable() {
             try {
+                if (hasOnDeviceEngine() || SpeechRecognizer.isRecognitionAvailable(MainActivity.this)) {
+                    return true;
+                }
                 Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                 return intent.resolveActivity(getPackageManager()) != null;
             } catch (Exception ignored) {
@@ -545,10 +584,196 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public boolean hasOnDeviceEngine() {
+            try {
+                return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && SpeechRecognizer.isOnDeviceRecognitionAvailable(MainActivity.this);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean hasMicPermission() {
+            return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean requestMicPermission() {
+            if (hasMicPermission()) return true;
+            runOnUiThread(() -> {
+                try {
+                    ActivityCompat.requestPermissions(
+                        MainActivity.this,
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        AMH_PERMISSION_REQ_CODE
+                    );
+                } catch (Exception ignored) {
+                    // ignore permission request error
+                }
+            });
+            return false;
+        }
+
+        @JavascriptInterface
+        public boolean openOfflineVoiceSettings() {
+            try {
+                Intent intent = new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                return true;
+            } catch (Exception ignored) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fallback);
+                    return true;
+                } catch (Exception ignored2) {
+                    return false;
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void stopListening() {
+            runOnUiThread(() -> {
+                cleanupSpeechRecognizer();
+                emitNativeVoiceResult("", "cancelled", new JSONArray());
+            });
+        }
+
+        @JavascriptInterface
+        public boolean startOfflineListening(String lang) {
+            final String targetLang = (lang != null && !lang.trim().isEmpty()) ? lang.trim() : "ar-YE";
+            if (!hasMicPermission()) {
+                requestMicPermission();
+                emitNativeVoiceResult("", "permission_needed", new JSONArray());
+                return false;
+            }
+            runOnUiThread(() -> {
+                try {
+                    cleanupSpeechRecognizer();
+                    SpeechRecognizer sr = null;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                            && SpeechRecognizer.isOnDeviceRecognitionAvailable(MainActivity.this)) {
+                        sr = SpeechRecognizer.createOnDeviceSpeechRecognizer(MainActivity.this);
+                    } else if (SpeechRecognizer.isRecognitionAvailable(MainActivity.this)) {
+                        sr = SpeechRecognizer.createSpeechRecognizer(MainActivity.this);
+                    }
+                    if (sr == null) {
+                        // Fall back to RecognizerIntent dialog with EXTRA_PREFER_OFFLINE = true
+                        startListening(targetLang, true);
+                        return;
+                    }
+                    mSpeechRecognizer = sr;
+                    sr.setRecognitionListener(new RecognitionListener() {
+                        @Override
+                        public void onReadyForSpeech(Bundle params) {
+                            emitNativeVoicePartial("");
+                        }
+
+                        @Override
+                        public void onBeginningOfSpeech() {}
+
+                        @Override
+                        public void onRmsChanged(float rmsdB) {}
+
+                        @Override
+                        public void onBufferReceived(byte[] buffer) {}
+
+                        @Override
+                        public void onEndOfSpeech() {}
+
+                        @Override
+                        public void onError(int error) {
+                            cleanupSpeechRecognizer();
+                            String code = "error";
+                            if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                                code = "empty";
+                            } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                code = "permission_needed";
+                            } else if (error == SpeechRecognizer.ERROR_NETWORK
+                                    || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                                    || error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                                    || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
+                                code = "offline_pack_missing";
+                            } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                                code = "busy";
+                            }
+                            emitNativeVoiceResult("", code, new JSONArray());
+                        }
+
+                        @Override
+                        public void onResults(Bundle results) {
+                            cleanupSpeechRecognizer();
+                            ArrayList<String> matches = results != null
+                                ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                : null;
+                            if (matches == null || matches.isEmpty()) {
+                                emitNativeVoiceResult("", "empty", new JSONArray());
+                                return;
+                            }
+                            JSONArray alts = new JSONArray();
+                            for (String m : matches) {
+                                if (m != null && !m.trim().isEmpty()) {
+                                    alts.put(m.trim());
+                                }
+                            }
+                            String best = alts.length() > 0 ? alts.optString(0, "") : "";
+                            if (best.isEmpty()) {
+                                emitNativeVoiceResult("", "empty", new JSONArray());
+                            } else {
+                                emitNativeVoiceResult(best, "", alts);
+                            }
+                        }
+
+                        @Override
+                        public void onPartialResults(Bundle partialResults) {
+                            ArrayList<String> partials = partialResults != null
+                                ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                : null;
+                            if (partials != null && !partials.isEmpty()) {
+                                String first = partials.get(0);
+                                if (first != null && !first.trim().isEmpty()) {
+                                    emitNativeVoicePartial(first.trim());
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onEvent(int eventType, Bundle params) {}
+                    });
+
+                    Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLang);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLang);
+                    intent.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false);
+                    intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                    intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+                    intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                    sr.startListening(intent);
+                } catch (Exception ex) {
+                    cleanupSpeechRecognizer();
+                    startListening(targetLang, true);
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
         public boolean startListening(String lang) {
+            return startListening(lang, true);
+        }
+
+        @JavascriptInterface
+        public boolean startListening(String lang, boolean preferOffline) {
             final String targetLang = (lang != null && !lang.trim().isEmpty()) ? lang.trim() : "ar-YE";
             runOnUiThread(() -> {
                 try {
+                    cleanupSpeechRecognizer();
                     if (mVoiceLauncher == null) {
                         emitNativeVoiceResult("", "unavailable", new JSONArray());
                         return;
@@ -558,7 +783,8 @@ public class MainActivity extends BridgeActivity {
                     intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLang);
                     intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLang);
                     intent.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false);
-                    intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث بالأمر الصوتي الآن...");
+                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline);
+                    intent.putExtra(RecognizerIntent.EXTRA_PROMPT, preferOffline ? "تحدث بالأمر الصوتي (وضع بدون نت)..." : "تحدث بالأمر الصوتي الآن...");
                     intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
                     if (intent.resolveActivity(getPackageManager()) == null) {
                         emitNativeVoiceResult("", "unavailable", new JSONArray());
@@ -572,6 +798,93 @@ public class MainActivity extends BridgeActivity {
                 }
             });
             return true;
+        }
+    }
+
+    public class NativeSchedulerBridge {
+        @JavascriptInterface
+        public boolean scheduleMessage(
+                String id,
+                String channel,
+                String phone,
+                String recipientName,
+                String message,
+                long triggerAtMs,
+                String simSlot) {
+            try {
+                if (id == null || id.trim().isEmpty() || triggerAtMs <= 0L) return false;
+                String cleanId = id.trim();
+                String cleanChannel = (channel != null && !channel.trim().isEmpty()) ? channel.trim() : "sms";
+                String cleanPhone = phone != null ? phone.trim() : "";
+                String cleanName = recipientName != null ? recipientName.trim() : cleanPhone;
+                String cleanMsg = message != null ? message.trim() : "";
+                String cleanSim = (simSlot != null && !simSlot.trim().isEmpty()) ? simSlot.trim() : "default";
+
+                JSONObject job = new JSONObject();
+                job.put("id", cleanId);
+                job.put("channel", cleanChannel);
+                job.put("phone", cleanPhone);
+                job.put("recipientName", cleanName);
+                job.put("message", cleanMsg);
+                job.put("triggerAtMs", triggerAtMs);
+                job.put("simSlot", cleanSim);
+                job.put("status", "pending");
+                job.put("createdAtMs", System.currentTimeMillis());
+
+                ScheduledMessageReceiver.saveOrUpdateJob(MainActivity.this, job);
+                return ScheduledMessageReceiver.scheduleAlarm(MainActivity.this, cleanId, triggerAtMs);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean cancelMessage(String id) {
+            if (id == null || id.trim().isEmpty()) return false;
+            try {
+                ScheduledMessageReceiver.cancelAlarm(MainActivity.this, id.trim());
+                ScheduledMessageReceiver.removeJob(MainActivity.this, id.trim());
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getScheduledMessagesJson() {
+            return ScheduledMessageReceiver.loadAllJobs(MainActivity.this).toString();
+        }
+
+        @JavascriptInterface
+        public void clearCompletedMessages() {
+            ScheduledMessageReceiver.clearNonPendingJobs(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean canScheduleExact() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+            try {
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                return am == null || am.canScheduleExactAlarms();
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openExactAlarmSettings() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+            return false;
         }
     }
 
@@ -1071,6 +1384,7 @@ public class MainActivity extends BridgeActivity {
             wv.addJavascriptInterface(fileBridge, "AMHNativeFiles");
             wv.addJavascriptInterface(new NativeContactsBridge(), "AMHNativeContacts");
             wv.addJavascriptInterface(new NativeVoiceBridge(), "AMHNativeVoice");
+            wv.addJavascriptInterface(new NativeSchedulerBridge(), "AMHNativeScheduler");
             wv.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
                 if (url == null) return;
                 String rawMime = (mimetype != null && !mimetype.trim().isEmpty()) ? mimetype : "application/octet-stream";
@@ -1256,6 +1570,388 @@ public class MainActivity extends BridgeActivity {
             runOnUiThread(() -> wv.evaluateJavascript("try{if(window.__amhOnNativePermissionsChanged){window.__amhOnNativePermissionsChanged();}}catch(_e){}", null));
         }
     }
+
+    @Override
+    public void onDestroy() {
+        cleanupSpeechRecognizer();
+        super.onDestroy();
+    }
+}
+`;
+}
+
+function buildScheduledMessageReceiverJava(packageName) {
+  return `package ${packageName};
+
+import android.Manifest;
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.telephony.SmsManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class ScheduledMessageReceiver extends BroadcastReceiver {
+    public static final String ACTION_FIRE_SCHEDULED_MSG = "com.amh.ACTION_FIRE_SCHEDULED_MSG";
+    public static final String EXTRA_JOB_ID = "amh_job_id";
+    private static final String PREFS_NAME = "amh_scheduled_msgs";
+    private static final String KEY_JOBS = "jobs_json";
+    private static final String CHANNEL_ID = "amh_scheduled_messages";
+    private static final String CHANNEL_NAME = "الرسائل المجدولة";
+
+    public static synchronized JSONArray loadAllJobs(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = sp.getString(KEY_JOBS, "[]");
+            return new JSONArray(raw != null ? raw : "[]");
+        } catch (Exception ignored) {
+            return new JSONArray();
+        }
+    }
+
+    private static synchronized void saveAllJobs(Context ctx, JSONArray arr) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(KEY_JOBS, arr.toString()).apply();
+        } catch (Exception ignored) {
+            // ignore pref write error
+        }
+    }
+
+    public static synchronized void saveOrUpdateJob(Context ctx, JSONObject newJob) {
+        String id = newJob.optString("id", "");
+        if (id.isEmpty()) return;
+        JSONArray existing = loadAllJobs(ctx);
+        JSONArray next = new JSONArray();
+        boolean replaced = false;
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject item = existing.optJSONObject(i);
+            if (item == null) continue;
+            if (id.equals(item.optString("id", ""))) {
+                next.put(newJob);
+                replaced = true;
+            } else {
+                next.put(item);
+            }
+        }
+        if (!replaced) next.put(newJob);
+        saveAllJobs(ctx, next);
+    }
+
+    public static synchronized void removeJob(Context ctx, String id) {
+        if (id == null || id.isEmpty()) return;
+        JSONArray existing = loadAllJobs(ctx);
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject item = existing.optJSONObject(i);
+            if (item != null && !id.equals(item.optString("id", ""))) {
+                next.put(item);
+            }
+        }
+        saveAllJobs(ctx, next);
+    }
+
+    public static synchronized void clearNonPendingJobs(Context ctx) {
+        JSONArray existing = loadAllJobs(ctx);
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject item = existing.optJSONObject(i);
+            if (item != null && "pending".equals(item.optString("status", ""))) {
+                next.put(item);
+            }
+        }
+        saveAllJobs(ctx, next);
+    }
+
+    public static synchronized JSONObject findJob(Context ctx, String id) {
+        JSONArray existing = loadAllJobs(ctx);
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject item = existing.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id", ""))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private static int requestCodeForId(String id) {
+        int h = id != null ? id.hashCode() : 1001;
+        return Math.abs(h == Integer.MIN_VALUE ? 1001 : h);
+    }
+
+    private static PendingIntent buildAlarmPendingIntent(Context ctx, String id) {
+        Intent intent = new Intent(ctx, ScheduledMessageReceiver.class);
+        intent.setAction(ACTION_FIRE_SCHEDULED_MSG);
+        intent.putExtra(EXTRA_JOB_ID, id);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(ctx, requestCodeForId(id), intent, flags);
+    }
+
+    public static boolean scheduleAlarm(Context ctx, String id, long triggerAtMs) {
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return false;
+            PendingIntent pi = buildAlarmPendingIntent(ctx, id);
+            long target = Math.max(System.currentTimeMillis() + 1000L, triggerAtMs);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target, pi);
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target, pi);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target, pi);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                am.setExact(AlarmManager.RTC_WAKEUP, target, pi);
+            } else {
+                am.set(AlarmManager.RTC_WAKEUP, target, pi);
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void cancelAlarm(Context ctx, String id) {
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            am.cancel(buildAlarmPendingIntent(ctx, id));
+        } catch (Exception ignored) {
+            // ignore cancel failure
+        }
+    }
+
+    private void ensureChannel(Context ctx) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                CHANNEL_NAME,
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("تنبيهات وتأكيدات الرسائل المجدولة SMS وواتساب");
+            channel.enableLights(true);
+            channel.enableVibration(true);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            if (soundUri != null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+                channel.setSound(soundUri, attrs);
+            }
+            nm.createNotificationChannel(channel);
+        }
+    }
+
+    private void postNotification(Context ctx, int notifId, String title, String body, PendingIntent contentIntent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            ensureChannel(ctx);
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            int smallIcon = ctx.getResources().getIdentifier("ic_stat_amh", "drawable", ctx.getPackageName());
+            if (smallIcon == 0) {
+                smallIcon = android.R.drawable.ic_dialog_info;
+            }
+            NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_ID)
+                .setSmallIcon(smallIcon)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setDefaults(NotificationCompat.DEFAULT_ALL);
+            if (contentIntent != null) {
+                b.setContentIntent(contentIntent);
+            }
+            nm.notify(notifId, b.build());
+        } catch (Exception ignored) {
+            // ignore notification error
+        }
+    }
+
+    private SmsManager resolveSmsManager(Context ctx, String simSlot) {
+        SmsManager defaultMgr = SmsManager.getDefault();
+        if (simSlot == null || "default".equalsIgnoreCase(simSlot.trim())) return defaultMgr;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return defaultMgr;
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return defaultMgr;
+        }
+        try {
+            SubscriptionManager sm = (SubscriptionManager) ctx.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+            if (sm == null) return defaultMgr;
+            List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+            if (list == null || list.isEmpty()) return defaultMgr;
+            int wantedIndex = "sim2".equalsIgnoreCase(simSlot.trim()) ? 1 : 0;
+            if (wantedIndex < list.size()) {
+                int subId = list.get(wantedIndex).getSubscriptionId();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    return ctx.getSystemService(SmsManager.class).createForSubscriptionId(subId);
+                }
+                return SmsManager.getSmsManagerForSubscriptionId(subId);
+            }
+        } catch (Exception ignored) {
+            // fallback
+        }
+        return defaultMgr;
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String action = intent.getAction();
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+            JSONArray jobs = loadAllJobs(context);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < jobs.length(); i++) {
+                JSONObject job = jobs.optJSONObject(i);
+                if (job == null || !"pending".equals(job.optString("status", ""))) continue;
+                String id = job.optString("id", "");
+                long triggerAt = job.optLong("triggerAtMs", 0L);
+                if (!id.isEmpty() && triggerAt > 0L) {
+                    scheduleAlarm(context, id, Math.max(now + 5000L, triggerAt));
+                }
+            }
+            return;
+        }
+        if (!ACTION_FIRE_SCHEDULED_MSG.equals(action)) return;
+        String jobId = intent.getStringExtra(EXTRA_JOB_ID);
+        if (jobId == null || jobId.isEmpty()) return;
+        JSONObject job = findJob(context, jobId);
+        if (job == null || !"pending".equals(job.optString("status", ""))) return;
+
+        String channel = job.optString("channel", "sms");
+        String phone = job.optString("phone", "").trim();
+        String recipientName = job.optString("recipientName", phone);
+        String message = job.optString("message", "").trim();
+        String simSlot = job.optString("simSlot", "default");
+        int notifId = 9000 + (requestCodeForId(jobId) % 50000);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+
+        if ("whatsapp".equals(channel) || "whatsapp_business".equals(channel)) {
+            String digits = phone.replaceAll("[^0-9]", "");
+            StringBuilder waUriStr = new StringBuilder("whatsapp://send");
+            boolean hasParam = false;
+            if (!digits.isEmpty()) {
+                waUriStr.append("?phone=").append(digits);
+                hasParam = true;
+            }
+            if (!message.isEmpty()) {
+                waUriStr.append(hasParam ? "&" : "?").append("text=").append(Uri.encode(message));
+            }
+            Intent waIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(waUriStr.toString()));
+            waIntent.setPackage("whatsapp_business".equals(channel) ? "com.whatsapp.w4b" : "com.whatsapp");
+            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PendingIntent pi = PendingIntent.getActivity(context, notifId, waIntent, piFlags);
+            postNotification(
+                context,
+                notifId,
+                "حان موعد رسالة واتساب — " + recipientName,
+                message.isEmpty() ? "اضغط لفتح محادثة واتساب مباشرة" : message,
+                pi
+            );
+            try {
+                job.put("status", "notified");
+                job.put("completedAtMs", System.currentTimeMillis());
+                saveOrUpdateJob(context, job);
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+
+        // SMS channel: send automatically in background when SEND_SMS is granted
+        boolean canSend = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS)
+            == PackageManager.PERMISSION_GRANTED;
+        if (canSend && !phone.isEmpty() && !message.isEmpty()) {
+            try {
+                SmsManager mgr = resolveSmsManager(context, simSlot);
+                ArrayList<String> parts = mgr.divideMessage(message);
+                if (parts != null && parts.size() > 1) {
+                    mgr.sendMultipartTextMessage(phone, null, parts, null, null);
+                } else {
+                    mgr.sendTextMessage(phone, null, message, null, null);
+                }
+                job.put("status", "sent");
+                job.put("completedAtMs", System.currentTimeMillis());
+                saveOrUpdateJob(context, job);
+                Intent openApp = new Intent(context, MainActivity.class);
+                openApp.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                PendingIntent pi = PendingIntent.getActivity(context, notifId, openApp, piFlags);
+                postNotification(
+                    context,
+                    notifId,
+                    "تم إرسال SMS مجدولة إلى " + recipientName,
+                    message,
+                    pi
+                );
+                return;
+            } catch (Exception ex) {
+                try {
+                    job.put("status", "failed");
+                    job.put("error", ex.getMessage() != null ? ex.getMessage() : "sms_failed");
+                    job.put("completedAtMs", System.currentTimeMillis());
+                    saveOrUpdateJob(context, job);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // Fallback: open prefilled SMS via notification tap
+        String digits = phone.replaceAll("[^0-9]", "");
+        String target = (!digits.isEmpty() && phone.startsWith("+")) ? ("+" + digits) : digits;
+        Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(target)));
+        if (!message.isEmpty()) smsIntent.putExtra("sms_body", message);
+        smsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pi = PendingIntent.getActivity(context, notifId, smsIntent, piFlags);
+        postNotification(
+            context,
+            notifId,
+            "موعد رسالة SMS — " + recipientName,
+            message.isEmpty() ? "اضغط لفتح وإرسال الرسالة" : ("اضغط للإرسال: " + message),
+            pi
+        );
+        try {
+            if (!"failed".equals(job.optString("status", ""))) {
+                job.put("status", "notified");
+                job.put("completedAtMs", System.currentTimeMillis());
+                saveOrUpdateJob(context, job);
+            }
+        } catch (Exception ignored) {
+        }
+    }
 }
 `;
 }
@@ -1345,6 +2041,19 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
             </intent-filter>`;
       xml = xml.replace('</activity>', `${authIntentFilter}\n        </activity>`);
     }
+    if (!xml.includes('ScheduledMessageReceiver')) {
+      const receiverXml = `
+        <receiver
+            android:name=".ScheduledMessageReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.amh.ACTION_FIRE_SCHEDULED_MSG" />
+            </intent-filter>
+        </receiver>`;
+      xml = xml.replace('</application>', `${receiverXml}\n    </application>`);
+    }
     fs.writeFileSync(manifestPath, xml, 'utf8');
   }
 
@@ -1357,9 +2066,15 @@ function patchAndroidProject(workDir, spec, version, versionCode) {
   }
 
   const pkgRelPath = spec.appId.split('.');
-  const mainActivityPath = path.join(workDir, 'android', 'app', 'src', 'main', 'java', ...pkgRelPath, 'MainActivity.java');
+  const pkgDirPath = path.join(workDir, 'android', 'app', 'src', 'main', 'java', ...pkgRelPath);
+  const mainActivityPath = path.join(pkgDirPath, 'MainActivity.java');
   if (fs.existsSync(mainActivityPath)) {
     fs.writeFileSync(mainActivityPath, buildMainActivityJava(spec.appId, spec.isDebtCollector), 'utf8');
+    fs.writeFileSync(
+      path.join(pkgDirPath, 'ScheduledMessageReceiver.java'),
+      buildScheduledMessageReceiverJava(spec.appId),
+      'utf8'
+    );
   }
 
   if (fs.existsSync(ICON_PATH)) {

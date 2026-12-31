@@ -19,7 +19,47 @@ export interface NativeContactsBridgeApi {
 
 export interface NativeVoiceBridgeApi {
   isAvailable?: () => boolean;
-  startListening?: (lang?: string) => boolean;
+  hasOnDeviceEngine?: () => boolean;
+  hasMicPermission?: () => boolean;
+  requestMicPermission?: () => boolean;
+  openOfflineVoiceSettings?: () => boolean;
+  stopListening?: () => void;
+  startOfflineListening?: (lang?: string) => boolean;
+  startListening?: (lang?: string, preferOffline?: boolean) => boolean;
+}
+
+export interface NativeSchedulerBridgeApi {
+  scheduleMessage?: (
+    id: string,
+    channel: string,
+    phone: string,
+    recipientName: string,
+    message: string,
+    triggerAtMs: number,
+    simSlot: string
+  ) => boolean;
+  cancelMessage?: (id: string) => boolean;
+  getScheduledMessagesJson?: () => string;
+  clearCompletedMessages?: () => void;
+  canScheduleExact?: () => boolean;
+  openExactAlarmSettings?: () => boolean;
+}
+
+export type ScheduledMessageChannel = 'sms' | 'whatsapp' | 'whatsapp_business';
+export type ScheduledMessageStatus = 'pending' | 'sent' | 'notified' | 'failed';
+
+export interface ScheduledMobileMessage {
+  id: string;
+  channel: ScheduledMessageChannel;
+  phone: string;
+  recipientName: string;
+  message: string;
+  triggerAtMs: number;
+  simSlot?: string;
+  status: ScheduledMessageStatus;
+  createdAtMs: number;
+  completedAtMs?: number;
+  error?: string;
 }
 
 export interface NativeSmsBridgeExtras {
@@ -71,6 +111,8 @@ export interface ParsedMobileVoiceCommand {
   messageText: string;
   wantsReminderTemplate: boolean;
   summaryKind?: VoiceSummaryKind;
+  scheduledAtMs?: number;
+  scheduleLabel?: string;
 }
 
 const VCF_CACHE_KEY = 'amh_imported_vcf_contacts_v2';
@@ -88,6 +130,11 @@ export function getNativeContactsBridge(): NativeContactsBridgeApi | undefined {
 export function getNativeVoiceBridge(): NativeVoiceBridgeApi | undefined {
   if (typeof window === 'undefined') return undefined;
   return (window as Window & { AMHNativeVoice?: NativeVoiceBridgeApi }).AMHNativeVoice;
+}
+
+export function getNativeSchedulerBridge(): NativeSchedulerBridgeApi | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as Window & { AMHNativeScheduler?: NativeSchedulerBridgeApi }).AMHNativeScheduler;
 }
 
 function getNativeSmsBridge(): NativeSmsBridgeExtras | undefined {
@@ -511,6 +558,165 @@ function extractRecipientAndMessage(afterCommand: string): {
 /**
  * Parses Arabic natural-language voice commands into instant offline phone/ERP actions.
  */
+function formatDurationArabic(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `بعد ${totalSec} ثانية`;
+  const totalMin = Math.round(totalSec / 60);
+  if (totalMin === 1) return 'بعد دقيقة';
+  if (totalMin === 2) return 'بعد دقيقتين';
+  if (totalMin < 60) return `بعد ${totalMin} دقيقة`;
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  const hLabel = hours === 1 ? 'ساعة' : hours === 2 ? 'ساعتين' : `${hours} ساعات`;
+  if (remMin === 0) return `بعد ${hLabel}`;
+  return `بعد ${hLabel} و${remMin} دقيقة`;
+}
+
+/**
+ * Extracts natural Arabic scheduling expressions (e.g. "بعد ساعة", "بعد نص ساعة", "بعد 15 دقيقة",
+ * "بكرة الساعة 9 الصبح") and returns the cleaned remaining command text.
+ */
+function extractScheduleTime(text: string): {
+  cleanedText: string;
+  scheduledAtMs?: number;
+  scheduleLabel?: string;
+} {
+  const now = Date.now();
+  let working = text.trim();
+
+  const applyMatch = (match: RegExpMatchArray, msOffset: number, customLabel?: string) => {
+    const cleaned = working
+      .replace(match[0], ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const targetMs = now + msOffset;
+    return {
+      cleanedText: cleaned,
+      scheduledAtMs: targetMs,
+      scheduleLabel: customLabel || formatDurationArabic(msOffset),
+    };
+  };
+
+  // Compound hours + half/quarter ("بعد ساعه ونص", "بعد ساعتين ونص", "بعد 2 ساعه وربع")
+  const compoundHours = working.match(
+    /(?:^|\s)بعد\s+(ساعتين|ساعه|(\d{1,2})\s*ساعات?)\s+و\s*(نصف|نص|ربع|ثلث|(\d{1,2})\s*(?:دقيقه|دقايق|دقائق)?)(?=\s|$)/i
+  );
+  if (compoundHours) {
+    const baseToken = compoundHours[1];
+    const baseHours = baseToken === 'ساعتين' ? 2 : compoundHours[2] ? parseInt(compoundHours[2], 10) : 1;
+    const extraToken = compoundHours[3];
+    let extraMin = 0;
+    if (extraToken === 'نصف' || extraToken === 'نص') extraMin = 30;
+    else if (extraToken === 'ربع') extraMin = 15;
+    else if (extraToken === 'ثلث') extraMin = 20;
+    else if (compoundHours[4]) extraMin = parseInt(compoundHours[4], 10);
+    const offsetMs = (baseHours * 60 + extraMin) * 60_000;
+    return applyMatch(compoundHours, offsetMs);
+  }
+
+  // Fractional hours ("بعد نص ساعه", "بعد نصف ساعه", "بعد ربع ساعه", "بعد ثلث ساعه")
+  const fracHour = working.match(/(?:^|\s)بعد\s+(نصف|نص|ربع|ثلث)\s*ساعه(?=\s|$)/i);
+  if (fracHour) {
+    const mins = fracHour[1] === 'ربع' ? 15 : fracHour[1] === 'ثلث' ? 20 : 30;
+    return applyMatch(fracHour, mins * 60_000, `بعد ${mins} دقيقة`);
+  }
+
+  // Whole hours ("بعد ساعه", "بعد ساعتين", "بعد 3 ساعات", "بعد 1 ساعه")
+  const wholeHours = working.match(/(?:^|\s)بعد\s+(ساعتين|ساعه|(\d{1,2})\s*(?:ساعات|ساعه))(?=\s|$)/i);
+  if (wholeHours) {
+    const h =
+      wholeHours[1] === 'ساعتين'
+        ? 2
+        : wholeHours[2]
+        ? Math.min(72, Math.max(1, parseInt(wholeHours[2], 10)))
+        : 1;
+    return applyMatch(wholeHours, h * 3_600_000);
+  }
+
+  // Minutes ("بعد دقيقه", "بعد دقيقتين", "بعد 10 دقائق", "بعد 45 دقيقه")
+  const minsMatch = working.match(
+    /(?:^|\s)بعد\s+(دقيقتين|دقيقه|(\d{1,3})\s*(?:دقايق|دقائق|دقيقه))(?=\s|$)/i
+  );
+  if (minsMatch) {
+    const m =
+      minsMatch[1] === 'دقيقتين'
+        ? 2
+        : minsMatch[2]
+        ? Math.min(1440, Math.max(1, parseInt(minsMatch[2], 10)))
+        : 1;
+    return applyMatch(minsMatch, m * 60_000);
+  }
+
+  // Seconds ("بعد 30 ثانيه", "بعد 10 ثواني")
+  const secsMatch = working.match(/(?:^|\s)بعد\s+(ثانيتين|ثانيه|(\d{1,3})\s*(?:ثواني|ثانيه))(?=\s|$)/i);
+  if (secsMatch) {
+    const s =
+      secsMatch[1] === 'ثانيتين'
+        ? 2
+        : secsMatch[2]
+        ? Math.min(3600, Math.max(5, parseInt(secsMatch[2], 10)))
+        : 10;
+    return applyMatch(secsMatch, s * 1000);
+  }
+
+  // Tomorrow / Next day ("بكره الساعه 9 الصبح", "غدا الساعه 5 مساء", "بكره", "بعد يوم")
+  const hasTomorrow = /(?:^|\s)(بكره|بكرا|غدا|بعد\s+يوم|بعد\s+يومين)(?=\s|$)/i.exec(working);
+  const clockMatch = working.match(
+    /(?:^|\s)(?:الساعه|ساعه)\s+(\d{1,2})(?:\s*[:و]\s*(نصف|نص|ربع|(\d{1,2})))?(?:\s+(الصبح|صباحا|الصباح|الظهر|ظهرا|العصر|عصرا|المغرب|مغرب|مساء|المساء|الليل|ليلا))?(?=\s|$)/i
+  );
+
+  if (hasTomorrow || clockMatch) {
+    const target = new Date(now);
+    let daysAdd = 0;
+    if (hasTomorrow) {
+      daysAdd = hasTomorrow[1].includes('يومين') ? 2 : 1;
+      target.setDate(target.getDate() + daysAdd);
+    }
+
+    if (clockMatch) {
+      let hr = parseInt(clockMatch[1], 10);
+      let mn = 0;
+      const mnTok = clockMatch[2];
+      if (mnTok === 'نصف' || mnTok === 'نص') mn = 30;
+      else if (mnTok === 'ربع') mn = 15;
+      else if (clockMatch[3]) mn = Math.min(59, parseInt(clockMatch[3], 10));
+
+      const period = clockMatch[4] || '';
+      if (/العصر|عصرا|المغرب|مغرب|مساء|المساء|الليل|ليلا/i.test(period) && hr < 12) {
+        hr += 12;
+      } else if (/الظهر|ظهرا/i.test(period) && hr < 11) {
+        hr += 12;
+      } else if (/الصبح|صباحا|الصباح/i.test(period) && hr === 12) {
+        hr = 0;
+      }
+      hr = Math.min(23, Math.max(0, hr));
+      target.setHours(hr, mn, 0, 0);
+      if (!hasTomorrow && target.getTime() <= now + 30_000) {
+        target.setDate(target.getDate() + 1);
+      }
+    } else {
+      target.setHours(9, 0, 0, 0);
+    }
+
+    let cleaned = working;
+    if (hasTomorrow) cleaned = cleaned.replace(hasTomorrow[0], ' ');
+    if (clockMatch) cleaned = cleaned.replace(clockMatch[0], ' ');
+    cleaned = cleaned.replace(/\s+/g, ' ').trim();
+
+    return {
+      cleanedText: cleaned,
+      scheduledAtMs: target.getTime(),
+      scheduleLabel: formatScheduleDateTime(target.getTime()),
+    };
+  }
+
+  return { cleanedText: working };
+}
+
+/**
+ * Parses Arabic natural-language voice commands into instant offline phone/ERP actions
+ * or scheduled future SMS/WhatsApp deliveries.
+ */
 export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceCommand {
   const cleaned = toAsciiDigitsAndCleanPhone(rawText).replace(/\s+/g, ' ').trim();
   const normalized = normalizeArabicForMatch(cleaned);
@@ -526,9 +732,19 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
   }
 
   // Strip polite opening phrases
-  const core = normalized
-    .replace(/^(?:يا\s+محاسب|المحاسب\s+الذكي|من\s+فضلك|لو\s+سمحت|ابي|اريد|اشتي|ممكن|تقدر|قم\s+ب|اعمل)\s+/g, '')
+  const baseCore = normalized
+    .replace(/^(?:يا\s+محاسب|المحاسب\s+الذكي|من\s+فضلك|لو\s+سمحت|ابي|اريد\s+ان|اريد|اشتي|ممكن|تقدر|قم\s+ب|اعمل|جدول|جدوله|ذكرني\s+ان)\s+/g, '')
     .trim();
+
+  // Extract schedule time expression early so it never pollutes recipient name or message body
+  const scheduleInfo = extractScheduleTime(baseCore);
+  const core = scheduleInfo.cleanedText || baseCore;
+  const scheduleMeta = scheduleInfo.scheduledAtMs
+    ? {
+        scheduledAtMs: scheduleInfo.scheduledAtMs,
+        scheduleLabel: scheduleInfo.scheduleLabel,
+      }
+    : {};
 
   // Check if user mentioned a phone number directly anywhere in the command
   const inlineDigitsMatch = cleaned.replace(/[\s\-()]/g, '').match(/\+?\d{7,15}/);
@@ -538,10 +754,10 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
   const hasWhatsAppKeyword = /(?:^|\s)(?:واتساب|الواتساب|واتس\s*اب|الواتس\s*اب|واتس|الواتس|whatsapp|wa)(?=\s|$)/i.test(core);
   if (hasWhatsAppKeyword) {
     let rest = core
-      .replace(/^(?:سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز|افتح|راسل|كلم|تواصل|دردش)\s+/g, '')
+      .replace(/^(?:ترسل|سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز|افتح|راسل|كلم|تواصل|دردش)\s+/g, '')
       .replace(/^(?:محادثه|شات|رساله|تذكير|مسج)\s+/g, '')
       .replace(/\s*(?:عبر|في|على|من|ب|بال)?\s*(?:الواتس\s*اب|واتس\s*اب|الواتساب|واتساب|الواتس|واتس|whatsapp|wa)\s*/gi, ' ')
-      .replace(/^(?:رساله|محادثه|شات|تذكير|مسج)\s+/g, '')
+      .replace(/\s*(?:رساله|محادثه|شات|تذكير|مسج)\s*(?:واتساب|واتس)?/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -556,6 +772,7 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
       spokenPhone,
       messageText,
       wantsReminderTemplate,
+      ...scheduleMeta,
     };
   }
 
@@ -575,12 +792,13 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
       spokenPhone,
       messageText: '',
       wantsReminderTemplate: false,
+      ...scheduleMeta,
     };
   }
 
-  // 3) SMS intent
+  // 3A) SMS intent — standard order ("ارسل رساله نصيه لاحمد شمهان ...")
   const smsMatch = core.match(
-    /^(?:(?:سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز|افتح)\s+(?:لي\s+)?(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|عاديه|sms))?|(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|عاديه))?)\s*(.*)$/i
+    /^(?:(?:ترسل|سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز|افتح)\s+(?:لي\s+)?(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|نصبه|عاديه|sms))?|(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|نصبه|عاديه))?)\s*(.*)$/i
   );
   if (smsMatch) {
     const rest = (smsMatch[1] || '').trim();
@@ -595,6 +813,30 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
       spokenPhone,
       messageText,
       wantsReminderTemplate,
+      ...scheduleMeta,
+    };
+  }
+
+  // 3B) SMS intent — recipient-first order ("ترسل لاحمد شمهان رساله نصيه بعد ساعه ...")
+  const smsRecipientFirst = core.match(
+    /^(?:ترسل|سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز)\s+(.+?)\s+(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|نصبه|عاديه|sms))?(?:\s+(.*))?$/i
+  );
+  if (smsRecipientFirst) {
+    const recipientPart = (smsRecipientFirst[1] || '').trim();
+    const afterMsgPart = (smsRecipientFirst[2] || '').trim();
+    const combined = afterMsgPart ? `${recipientPart} ${afterMsgPart}` : recipientPart;
+    const { recipientRaw, messageText, wantsReminderTemplate } = extractRecipientAndMessage(combined);
+    const { primary, alt } = stripLeadingPreposition(recipientRaw);
+    return {
+      rawText: cleaned,
+      normalizedText: normalized,
+      intent: 'sms',
+      recipientQuery: primary,
+      altRecipientQuery: alt,
+      spokenPhone,
+      messageText,
+      wantsReminderTemplate,
+      ...scheduleMeta,
     };
   }
 
@@ -792,4 +1034,182 @@ export function executePhoneWhatsApp(
     return true;
   }
   return openWhatsAppDirectChat(phone, countryCode, preferredApp);
+}
+
+const SCHEDULED_MESSAGES_STORAGE_KEY = 'amh_mobile_scheduled_messages_v1';
+
+function readBrowserScheduledMessages(): ScheduledMobileMessage[] {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(SCHEDULED_MESSAGES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBrowserScheduledMessages(items: ScheduledMobileMessage[]): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(SCHEDULED_MESSAGES_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadScheduledMessages(): ScheduledMobileMessage[] {
+  const bridge = getNativeSchedulerBridge();
+  let list: ScheduledMobileMessage[] = [];
+  if (bridge && typeof bridge.getScheduledMessagesJson === 'function') {
+    try {
+      const parsed = JSON.parse(bridge.getScheduledMessagesJson() || '[]');
+      if (Array.isArray(parsed)) {
+        list = parsed as ScheduledMobileMessage[];
+      }
+    } catch {
+      list = readBrowserScheduledMessages();
+    }
+  } else {
+    list = readBrowserScheduledMessages();
+  }
+  return [...list].sort((a, b) => {
+    if (a.status === 'pending' && b.status !== 'pending') return -1;
+    if (a.status !== 'pending' && b.status === 'pending') return 1;
+    if (a.status === 'pending') return a.triggerAtMs - b.triggerAtMs;
+    return (b.completedAtMs || b.triggerAtMs) - (a.completedAtMs || a.triggerAtMs);
+  });
+}
+
+export function scheduleMobileMessage(input: {
+  channel: ScheduledMessageChannel;
+  phone: string;
+  recipientName: string;
+  message: string;
+  triggerAtMs: number;
+  countryCode?: string;
+  simSlot?: string;
+}): ScheduledMobileMessage | null {
+  const cleanPhoneRaw = toAsciiDigitsAndCleanPhone(input.phone).trim();
+  const normalized = normalizeWhatsAppPhone(cleanPhoneRaw, input.countryCode || DEFAULT_COUNTRY_CODE);
+  const digits = cleanPhoneRaw.replace(/\D/g, '');
+  const targetPhone = normalized ? `+${normalized}` : digits;
+  if (!targetPhone) return null;
+
+  const job: ScheduledMobileMessage = {
+    id: `sch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    channel: input.channel,
+    phone: targetPhone,
+    recipientName: (input.recipientName || targetPhone).trim(),
+    message: (input.message || '').trim(),
+    triggerAtMs: Math.max(Date.now() + 5000, input.triggerAtMs),
+    simSlot: input.simSlot || 'default',
+    status: 'pending',
+    createdAtMs: Date.now(),
+  };
+
+  const bridge = getNativeSchedulerBridge();
+  if (bridge && typeof bridge.scheduleMessage === 'function') {
+    try {
+      const ok = bridge.scheduleMessage(
+        job.id,
+        job.channel,
+        job.phone,
+        job.recipientName,
+        job.message,
+        job.triggerAtMs,
+        job.simSlot || 'default'
+      );
+      if (ok) return job;
+    } catch {
+      // Fall through to localStorage fallback
+    }
+  }
+
+  const existing = readBrowserScheduledMessages();
+  writeBrowserScheduledMessages([...existing, job]);
+  return job;
+}
+
+export function cancelScheduledMobileMessage(id: string): void {
+  const bridge = getNativeSchedulerBridge();
+  if (bridge && typeof bridge.cancelMessage === 'function') {
+    try {
+      bridge.cancelMessage(id);
+    } catch {
+      // ignore bridge error
+    }
+  }
+  const existing = readBrowserScheduledMessages();
+  writeBrowserScheduledMessages(existing.filter((item) => item.id !== id));
+}
+
+export function clearCompletedScheduledMessages(): void {
+  const bridge = getNativeSchedulerBridge();
+  if (bridge && typeof bridge.clearCompletedMessages === 'function') {
+    try {
+      bridge.clearCompletedMessages();
+    } catch {
+      // ignore bridge error
+    }
+  }
+  const existing = readBrowserScheduledMessages();
+  writeBrowserScheduledMessages(existing.filter((item) => item.status === 'pending'));
+}
+
+export function markBrowserScheduledMessageStatus(
+  id: string,
+  status: ScheduledMessageStatus
+): void {
+  const existing = readBrowserScheduledMessages();
+  writeBrowserScheduledMessages(
+    existing.map((item) =>
+      item.id === id ? { ...item, status, completedAtMs: Date.now() } : item
+    )
+  );
+}
+
+export function formatScheduleDateTime(triggerAtMs: number): string {
+  try {
+    const d = new Date(triggerAtMs);
+    const now = new Date();
+    const isToday =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const tomorrow = new Date(now);
+    tomorrow.setDate(now.getDate() + 1);
+    const isTomorrow =
+      d.getFullYear() === tomorrow.getFullYear() &&
+      d.getMonth() === tomorrow.getMonth() &&
+      d.getDate() === tomorrow.getDate();
+
+    const timeStr = d.toLocaleTimeString('ar-YE', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+    if (isToday) return `اليوم ${timeStr}`;
+    if (isTomorrow) return `غداً ${timeStr}`;
+    const dateStr = d.toLocaleDateString('ar-YE', {
+      month: 'numeric',
+      day: 'numeric',
+    });
+    return `${dateStr} — ${timeStr}`;
+  } catch {
+    return new Date(triggerAtMs).toLocaleString();
+  }
+}
+
+export function formatScheduleTimeRemaining(triggerAtMs: number): string {
+  const diff = triggerAtMs - Date.now();
+  if (diff <= 0) return 'حان الموعد';
+  const totalSec = Math.floor(diff / 1000);
+  if (totalSec < 60) return `باقي ${totalSec} ثانية`;
+  const totalMin = Math.ceil(totalSec / 60);
+  if (totalMin < 60) return `باقي ${totalMin} د`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `باقي ${h} س و${m} د` : `باقي ${h} س`;
 }
