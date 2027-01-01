@@ -17,7 +17,7 @@
 
 namespace amh {
 
-static constexpr const char* kAmhCppVersion = "2.51.4";
+static constexpr const char* kAmhCppVersion = "2.51.5";
 #ifndef AMH_DEFAULT_CLOUD_ORIGIN
 #define AMH_DEFAULT_CLOUD_ORIGIN "https://amh-studio.ai.studio"
 #endif

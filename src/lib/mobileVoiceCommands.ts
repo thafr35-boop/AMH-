@@ -96,9 +96,12 @@ export type VoiceCommandIntent =
 
 export type VoiceSummaryKind =
   | 'debts'
+  | 'suppliers'
   | 'cashboxes'
   | 'top_debtors'
   | 'today_sales'
+  | 'today_expenses'
+  | 'latest_activity'
   | 'overview';
 
 export interface ParsedMobileVoiceCommand {
@@ -296,6 +299,45 @@ export async function pickContactsViaBrowserApi(): Promise<PhoneContactEntry[]> 
   }
 }
 
+function arabicPhoneticSkeleton(word: string): string {
+  return word
+    .replace(/[سشص]/g, 'S')
+    .replace(/[حخه]/g, 'H')
+    .replace(/[تطد]/g, 'T')
+    .replace(/[ذزظض]/g, 'Z')
+    .replace(/[قغك]/g, 'K');
+}
+
+function isEditDistanceAtMostOne(a: string, b: string): boolean {
+  if (a === b) return true;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.min(la, lb) >= 4 && arabicPhoneticSkeleton(a) === arabicPhoneticSkeleton(b)) {
+    return true;
+  }
+  if (Math.abs(la - lb) > 1 || Math.min(la, lb) < 4) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i += 1;
+      j += 1;
+    } else {
+      edits += 1;
+      if (edits > 1) return false;
+      if (la > lb) i += 1;
+      else if (lb > la) j += 1;
+      else {
+        i += 1;
+        j += 1;
+      }
+    }
+  }
+  if (i < la || j < lb) edits += 1;
+  return edits <= 1;
+}
+
 function scoreNameMatch(candidateName: string, query: string): number {
   const cNorm = normalizeArabicForMatch(candidateName);
   const qNorm = normalizeArabicForMatch(query);
@@ -311,6 +353,7 @@ function scoreNameMatch(candidateName: string, query: string): number {
 
   let exactTokens = 0;
   let partialTokens = 0;
+  let fuzzyTokens = 0;
   let prefixBoost = 0;
 
   for (let qi = 0; qi < qTokens.length; qi++) {
@@ -327,21 +370,23 @@ function scoreNameMatch(candidateName: string, query: string): number {
       )
     ) {
       partialTokens += 1;
+    } else if (cTokens.some((ct) => isEditDistanceAtMostOne(ct, qt))) {
+      fuzzyTokens += 1;
     }
   }
 
   if (exactTokens === qTokens.length) {
     return 780 + prefixBoost - Math.min(40, Math.abs(cTokens.length - qTokens.length) * 6);
   }
-  const matched = exactTokens + partialTokens;
+  const matched = exactTokens + partialTokens + fuzzyTokens;
   if (matched === qTokens.length) {
-    return 660 + exactTokens * 30 + prefixBoost;
+    return 640 + exactTokens * 35 + partialTokens * 20 + prefixBoost;
   }
   if (qTokens.length >= 2 && matched >= Math.ceil(qTokens.length * 0.6)) {
-    return 440 + exactTokens * 65 + partialTokens * 25 + prefixBoost;
+    return 430 + exactTokens * 65 + partialTokens * 25 + fuzzyTokens * 15 + prefixBoost;
   }
-  if (qTokens.length === 1 && partialTokens === 1) {
-    return 380;
+  if (qTokens.length === 1 && (partialTokens === 1 || fuzzyTokens === 1)) {
+    return partialTokens === 1 ? 390 : 380;
   }
   return 0;
 }
@@ -388,7 +433,7 @@ export function matchPartiesAndContacts(
   };
 
   for (const party of parties) {
-    if (!party) continue;
+    if (!party || (party as { isDeleted?: boolean }).isDeleted === true) continue;
     const score = bestScore(party.name, party.phone || '');
     if (score >= 380) {
       const normPhone = normalizeWhatsAppPhone(party.phone || '', countryCode);
@@ -512,7 +557,7 @@ function extractRecipientAndMessage(afterCommand: string): {
 
   // Explicit message delimiters commonly spoken in Arabic
   const msgDelimiters = [
-    /\s+(?:وقول\s*له|وقوله|وقله|وقول\s*لها|وقولها|قول\s*له|قوله|قله|قل\s*له|واكتب\s*له|اكتب\s*له|واخبره|اخبره|وبلغه|بلغه|تقول|بنص|محتواها|مضمونها|نصها|الرساله|الرسالة)\s+/i,
+    /\s+(?:وقول\s*له|وقوله|وقله|وقول\s*لها|وقولها|قول\s*له|قوله|قله|قل\s*له|واكتب\s*له|اكتب\s*له|واخبره|اخبره|وبلغه|بلغه|تقول|بنص|محتواها|مضمونها|نصها)\s+/i,
     /\s*[:：]\s*/,
   ];
   for (const rx of msgDelimiters) {
@@ -576,13 +621,42 @@ function formatDurationArabic(ms: number): string {
  * Extracts natural Arabic scheduling expressions (e.g. "بعد ساعة", "بعد نص ساعة", "بعد 15 دقيقة",
  * "بكرة الساعة 9 الصبح") and returns the cleaned remaining command text.
  */
+function normalizeArabicDurationWords(input: string): string {
+  const numMap: Array<[RegExp, string]> = [
+    [/(?:^|(?<=\s))خمس[ه]?\s+و\s*اربعين(?=\s|$)/g, '45'],
+    [/(?:^|(?<=\s))خمس[ه]?\s+و\s*عشرين(?=\s|$)/g, '25'],
+    [/(?:^|(?<=\s))خمس[ه]?\s+و\s*ثلاثين(?=\s|$)/g, '35'],
+    [/(?:^|(?<=\s))(?:خمسطعش|خمس[ه]?\s*عشر)(?=\s|$)/g, '15'],
+    [/(?:^|(?<=\s))اربعين(?=\s|$)/g, '40'],
+    [/(?:^|(?<=\s))ثلاثين(?=\s|$)/g, '30'],
+    [/(?:^|(?<=\s))عشرين(?=\s|$)/g, '20'],
+    [/(?:^|(?<=\s))عشر[ه]?(?=\s|$)/g, '10'],
+    [/(?:^|(?<=\s))تسع[ه]?(?=\s|$)/g, '9'],
+    [/(?:^|(?<=\s))ثمان(?:يه)?(?=\s|$)/g, '8'],
+    [/(?:^|(?<=\s))سبع[ه]?(?=\s|$)/g, '7'],
+    [/(?:^|(?<=\s))ست[ه]?(?=\s|$)/g, '6'],
+    [/(?:^|(?<=\s))خمس[ه]?(?=\s|$)/g, '5'],
+    [/(?:^|(?<=\s))اربع[ه]?(?=\s|$)/g, '4'],
+    [/(?:^|(?<=\s))ثلاث[ه]?(?=\s|$)/g, '3'],
+  ];
+  return input
+    .replace(/(?:^|\s)اليوم\s+(?=(?:الساعه|ساعه)\s)/g, ' ')
+    .replace(/((?:بعد|الساعه|ساعه)\s+)([^\n,،:]{1,28})/g, (_m, prefix: string, rest: string) => {
+      let out = rest;
+      for (const [rx, val] of numMap) {
+        out = out.replace(rx, val);
+      }
+      return `${prefix}${out}`;
+    });
+}
+
 function extractScheduleTime(text: string): {
   cleanedText: string;
   scheduledAtMs?: number;
   scheduleLabel?: string;
 } {
   const now = Date.now();
-  let working = text.trim();
+  let working = normalizeArabicDurationWords(text.trim());
 
   const applyMatch = (match: RegExpMatchArray, msOffset: number, customLabel?: string) => {
     const cleaned = working
@@ -746,8 +820,14 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
       }
     : {};
 
-  // Check if user mentioned a phone number directly anywhere in the command
-  const inlineDigitsMatch = cleaned.replace(/[\s\-()]/g, '').match(/\+?\d{7,15}/);
+  // Check if user mentioned a phone number directly (avoid mistaking amounts or invoice numbers for phone numbers!)
+  const amountOrDocPrefix = /(?:مبلغ|ريال|دولار|فاتور[ةه]|سند|رصيد|حوال[ةه])\s*\+?\d[\d\s\-()]{5,}/i;
+  const compactForPhone = amountOrDocPrefix.test(cleaned)
+    ? ''
+    : cleaned.replace(/[\s\-()]/g, '');
+  const inlineDigitsMatch = compactForPhone
+    ? compactForPhone.match(/(?:\+|00)(?:967|966|[1-9]\d{1,2})?\d{7,12}|(?:967|966)\d{8,10}|05\d{8}|(?:70|71|73|77|78)\d{7}|0\d{7,10}/)
+    : null;
   const spokenPhone = inlineDigitsMatch ? inlineDigitsMatch[0] : undefined;
 
   // 1) WHATSAPP intent (checked before generic SMS so "سوي رساله واتساب" maps to WhatsApp!)
@@ -819,7 +899,7 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
 
   // 3B) SMS intent — recipient-first order ("ترسل لاحمد شمهان رساله نصيه بعد ساعه ...")
   const smsRecipientFirst = core.match(
-    /^(?:ترسل|سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز)\s+(.+?)\s+(?:رساله|مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|نصبه|عاديه|sms))?(?:\s+(.*))?$/i
+    /^(?:ترسل|سوي|اعمل|ارسل|ارسال|ابعث|ابعت|اكتب|جهز)\s+(.+?)\s+(?:(?:ال)?رساله|(?:ال)?مسج|sms|اس\s*ام\s*اس)(?:\s+(?:نصيه|نصبه|عاديه|sms))?(?:\s+(.*))?$/i
   );
   if (smsRecipientFirst) {
     const recipientPart = (smsRecipientFirst[1] || '').trim();
@@ -841,7 +921,40 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
   }
 
   // 4) READ-ONLY SUMMARY intents (offline ERP totals)
-  if (/(?:اجمالي|مجموع|كل|كم)\s*(?:ال)?ديون|الديون\s*المستحقه|كم\s*لنا\s*في\s*السوق/i.test(core)) {
+  if (/(?:اجمالي|مجموع|كل|كم)\s*(?:ال)?(?:ديون\s*)?موردين|(?:ديون|مستحقات|حسابات)\s*(?:ال)?موردين|كم\s*علينا/i.test(core)) {
+    return {
+      rawText: cleaned,
+      normalizedText: normalized,
+      intent: 'summary',
+      summaryKind: 'suppliers',
+      recipientQuery: '',
+      messageText: '',
+      wantsReminderTemplate: false,
+    };
+  }
+  if (/(?:مصروفات|مصاريف|صرف)\s*اليوم|كم\s*صرفنا|سندات\s*الصرف/i.test(core)) {
+    return {
+      rawText: cleaned,
+      normalizedText: normalized,
+      intent: 'summary',
+      summaryKind: 'today_expenses',
+      recipientQuery: '',
+      messageText: '',
+      wantsReminderTemplate: false,
+    };
+  }
+  if (/(?:اخر|أخر|احدث)\s*(?:حركه|حركات|فاتوره|سند|عمليه|عمليات)/i.test(core)) {
+    return {
+      rawText: cleaned,
+      normalizedText: normalized,
+      intent: 'summary',
+      summaryKind: 'latest_activity',
+      recipientQuery: '',
+      messageText: '',
+      wantsReminderTemplate: false,
+    };
+  }
+  if (/(?:اجمالي|مجموع|كل|كم)\s*(?:ال)?ديون|الديون\s*المستحقه|كم\s*لنا\s*في\s*السوق|كم\s*لنا/i.test(core)) {
     return {
       rawText: cleaned,
       normalizedText: normalized,
@@ -874,7 +987,7 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
       wantsReminderTemplate: false,
     };
   }
-  if (/(?:مبيعات\s*اليوم|بيع\s*اليوم|حركه\s*اليوم|فواتير\s*اليوم|تحصيل\s*اليوم)/i.test(core)) {
+  if (/(?:مبيعات\s*اليوم|بيع\s*اليوم|حركه\s*اليوم|فواتير\s*اليوم|تحصيل\s*اليوم|قبض\s*اليوم|سندات\s*اليوم)/i.test(core)) {
     return {
       rawText: cleaned,
       normalizedText: normalized,
@@ -899,7 +1012,7 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
 
   // 5) BALANCE / STATEMENT lookup
   const balanceMatch = core.match(
-    /^(?:كم\s+(?:رصيد|دين|مديونيه|عليه|علي|له|عند|حساب)|كشف\s*حساب|كشف|رصيد|مديونيه|حساب|ابحث\s*عن|دور\s*على|معلومات)\s*(.*)$/i
+    /^(?:كم\s+(?:باقي\s+على|باقي\s+علي|باقي\s+ل|رصيد|دين|مديونيه|عليه|علي|له|عند|حساب)|(?:وش|ايش|ما\s*هو)\s+(?:رصيد|حساب|دين)|(?:اعرض|افتح|ورني|هات|اعطني)\s+(?:كشف\s*حساب|كشف|حساب|رصيد)|كشف\s*حساب|كشف|رصيد|مديونيه|حساب|ابحث\s*عن|دور\s*على|معلومات)\s*(.*)$/i
   );
   if (balanceMatch) {
     const rest = (balanceMatch[1] || '').trim();

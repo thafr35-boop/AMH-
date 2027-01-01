@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowRight,
   BellRing,
   BookOpen,
   BookUser,
   CalendarClock,
+  Check,
   CheckCircle2,
   Clock,
   Loader2,
   MessageCircle,
   MessageSquare,
   Mic,
-  MicOff,
   PhoneCall,
+  Plus,
   RefreshCw,
   Send,
   Settings2,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -56,6 +59,9 @@ import {
   CurrencyBalanceSummary,
   MultiCurrencyStatementResult,
 } from '../lib/multiCurrencyStatement';
+import { auth } from '../lib/firebase';
+import { AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN } from '../lib/appPackager';
+import { getSavedCustomCloudOrigin, isPreviewAuthGateOrigin } from '../lib/customCloudOrigin';
 import {
   CurrencyCode,
   formatMoney,
@@ -102,6 +108,13 @@ interface SpeechRecognitionResultEventLike {
   results: ArrayLike<ArrayLike<{ transcript: string }>>;
 }
 
+interface SummaryRow {
+  title: string;
+  subtitle?: string;
+  values: Array<{ label: string; amount: string; tone?: 'debit' | 'credit' | 'neutral' }>;
+  party?: Party;
+}
+
 interface AssistantFeedback {
   id: string;
   command: ParsedMobileVoiceCommand;
@@ -112,29 +125,26 @@ interface AssistantFeedback {
   draftMessage: string;
   autoExecuted?: boolean;
   scheduledJobId?: string;
-  summaryRows?: Array<{
-    title: string;
-    subtitle?: string;
-    values: Array<{ label: string; amount: string; tone?: 'debit' | 'credit' | 'neutral' }>;
-    party?: Party;
-  }>;
+  summaryRows?: SummaryRow[];
 }
 
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  isVoice?: boolean;
+  feedback?: AssistantFeedback;
+  tone?: 'success' | 'info' | 'warning' | 'error';
+}
+
+const CHAT_HISTORY_KEY = 'amh_mobile_smart_chat_v2';
 const CURRENCY_ORDER: CurrencyCode[] = ['YER', 'SAR', 'USD'];
 const CURRENCY_LABELS: Record<CurrencyCode, string> = {
   YER: 'ريال يمني',
   SAR: 'ريال سعودي',
   USD: 'دولار',
 };
-
-const QUICK_EXAMPLES = [
-  'أرسل لأحمد شمهان رسالة نصية بعد نص ساعة',
-  'أرسل لأحمد شمهان رسالة نصية بعد ساعة',
-  'اتصل لأحمد شمهان',
-  'واتساب لأحمد شمهان',
-  'إجمالي الديون',
-  'الصناديق',
-];
 
 const SCHEDULE_PRESETS = [
   { key: '15m', label: '+15 د', ms: 15 * 60_000 },
@@ -143,6 +153,14 @@ const SCHEDULE_PRESETS = [
   { key: '2h', label: '+2 س', ms: 2 * 60 * 60_000 },
 ];
 
+function nowTimeLabel(): string {
+  try {
+    return new Date().toLocaleTimeString('ar-YE', { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
 function getBrowserSpeechRecognitionCtor(): (new () => BrowserSpeechRecognition) | null {
   if (typeof window === 'undefined') return null;
   const w = window as Window & {
@@ -150,6 +168,19 @@ function getBrowserSpeechRecognitionCtor(): (new () => BrowserSpeechRecognition)
     webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
   };
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('تعذر قراءة التسجيل الصوتي.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 function getPreferredMessageForMatch(
@@ -198,6 +229,68 @@ function toDatetimeLocalValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function loadSavedChatMessages(): ChatMessage[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CHAT_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((m): m is ChatMessage => Boolean(m && typeof m === 'object' && 'id' in m && 'role' in m && 'text' in m))
+      .slice(-30)
+      .map((m) => ({
+        id: String(m.id),
+        role: m.role === 'user' ? 'user' : 'assistant',
+        text: String(m.text || ''),
+        timestamp: String(m.timestamp || ''),
+        isVoice: Boolean(m.isVoice),
+        tone: m.tone,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function persistChatMessages(list: ChatMessage[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const compact = list.slice(-30).map((m) => ({
+      id: m.id,
+      role: m.role,
+      text: m.text,
+      timestamp: m.timestamp,
+      isVoice: m.isVoice,
+      tone: m.tone,
+    }));
+    window.localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function resolveSmartApiUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const host = (window.location.hostname || '').toLowerCase();
+  const isLocalNative =
+    window.location.protocol === 'capacitor:' ||
+    host === 'localhost' ||
+    host === '127.0.0.1';
+  if (!isLocalNative) return '/api/smart-accountant';
+  const saved = getSavedCustomCloudOrigin();
+  if (saved && !isPreviewAuthGateOrigin(saved)) {
+    return `${saved.replace(/\/+$/, '')}/api/smart-accountant`;
+  }
+  const winOrigin = (window as unknown as { __AMH_CLOUD_ORIGIN__?: unknown }).__AMH_CLOUD_ORIGIN__;
+  if (typeof winOrigin === 'string' && /^https:\/\//i.test(winOrigin.trim()) && !isPreviewAuthGateOrigin(winOrigin)) {
+    return `${winOrigin.trim().replace(/\/+$/, '')}/api/smart-accountant`;
+  }
+  if (!isPreviewAuthGateOrigin(AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN)) {
+    return `${AUTHORIZED_CLOUD_AUTH_BRIDGE_ORIGIN.replace(/\/+$/, '')}/api/smart-accountant`;
+  }
+  return null;
+}
+
 export function MobileSmartAccountantModal({
   open,
   onClose,
@@ -211,20 +304,27 @@ export function MobileSmartAccountantModal({
   onOpenStatementModal,
   preferredWhatsAppApp = 'whatsapp',
 }: MobileSmartAccountantModalProps) {
-  const [activeTab, setActiveTab] = useState<'assistant' | 'scheduled'>('assistant');
+  const [activeTab, setActiveTab] = useState<'chat' | 'scheduled'>('chat');
+  const [messages, setMessages] = useState<ChatMessage[]>(() => loadSavedChatMessages());
   const [inputText, setInputText] = useState('');
   const [partialText, setPartialText] = useState('');
   const [listening, setListening] = useState(false);
-  const [offlineVoiceMode, setOfflineVoiceMode] = useState(true);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [processing, setProcessing] = useState(false);
+  const [processingLabel, setProcessingLabel] = useState('جارٍ التحليل...');
+  const [offlineVoiceMode, setOfflineVoiceMode] = useState(false);
+  const [showOptionsStrip, setShowOptionsStrip] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voicePackMissing, setVoicePackMissing] = useState(false);
   const [autoExecute, setAutoExecute] = useState(true);
   const [phoneContacts, setPhoneContacts] = useState<PhoneContactEntry[]>([]);
   const [contactsPermissionGranted, setContactsPermissionGranted] = useState(false);
   const [contactsBridgePresent, setContactsBridgePresent] = useState(false);
-  const [feedback, setFeedback] = useState<AssistantFeedback | null>(null);
-  const [draftMessage, setDraftMessage] = useState('');
+  const [draftMessages, setDraftMessages] = useState<Record<string, string>>({});
   const [browserPickBusy, setBrowserPickBusy] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
 
   // Scheduling state
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledMobileMessage[]>([]);
@@ -237,8 +337,77 @@ export function MobileSmartAccountantModal({
   const [, setTick] = useState(0);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const executeCommandRef = useRef<(raw: string) => void>(() => {});
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const cancelRecordingRef = useRef(false);
+  const partialRef = useRef('');
+  const recordTimerRef = useRef<number | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const executeCommandRef = useRef<
+    (raw: string, opts?: { isVoice?: boolean; aiReplyFallback?: string; skipUserEcho?: boolean }) => void
+  >(() => {});
+
+  const activeParties = useMemo(
+    () => parties.filter((p) => p && (p as { isDeleted?: boolean }).isDeleted !== true),
+    [parties]
+  );
+
+  const activeInvoices = useMemo(
+    () => invoices.filter((inv) => inv && (inv as { isDeleted?: boolean }).isDeleted !== true),
+    [invoices]
+  );
+
+  const activeVouchers = useMemo(
+    () => vouchers.filter((v) => v && (v as { isDeleted?: boolean }).isDeleted !== true),
+    [vouchers]
+  );
+
+  const sampleCustomerName = useMemo(() => {
+    const withBalance = activeParties.find((p) => {
+      const s = partyMultiCurrencyMap.get(p.id);
+      return p.partyType !== 'supplier' && (s?.currencySummaries || []).some((x) => Math.abs(x.closingBalance) > 0.01);
+    });
+    return (withBalance || activeParties[0])?.name || 'أحمد محمد';
+  }, [activeParties, partyMultiCurrencyMap]);
+
+  const quickExamples = useMemo(
+    () => [
+      { label: 'إجمالي الديون', cmd: 'إجمالي الديون' },
+      { label: 'أرصدة الصناديق', cmd: 'الصناديق' },
+      { label: 'مبيعات اليوم', cmd: 'مبيعات اليوم' },
+      { label: 'مصروفات اليوم', cmd: 'مصروفات اليوم' },
+      { label: 'آخر الحركات', cmd: 'آخر حركة' },
+      { label: `كشف ${sampleCustomerName.split(' ')[0]}`, cmd: `كم حساب ${sampleCustomerName}` },
+    ],
+    [sampleCustomerName]
+  );
+
+  const appendMessage = useCallback((msg: ChatMessage) => {
+    setMessages((prev) => {
+      const next = [...prev, msg].slice(-40);
+      persistChatMessages(next);
+      return next;
+    });
+  }, []);
+
+  const stopAllAudioTracks = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      mediaStreamRef.current = null;
+    }
+  }, []);
 
   const refreshContacts = useCallback((force = false) => {
     const bridge = getNativeContactsBridge();
@@ -265,6 +434,18 @@ export function MobileSmartAccountantModal({
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
     refreshContacts(false);
     refreshScheduledJobs();
@@ -281,7 +462,17 @@ export function MobileSmartAccountantModal({
     setVoiceError(null);
     setVoicePackMissing(false);
     setPartialText('');
+    partialRef.current = '';
   }, [open, refreshContacts, refreshScheduledJobs]);
+
+  // Keep scroll pinned to newest chat message smoothly
+  useEffect(() => {
+    if (!open || activeTab !== 'chat') return;
+    const id = window.setTimeout(() => {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }, 60);
+    return () => window.clearTimeout(id);
+  }, [open, activeTab, messages.length, processing, listening]);
 
   // Keep countdown labels fresh and execute due browser-only scheduled jobs
   useEffect(() => {
@@ -342,28 +533,45 @@ export function MobileSmartAccountantModal({
     };
   }, [open, refreshContacts, refreshScheduledJobs]);
 
+  const stopBrowserRecognition = useCallback(() => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+  }, []);
+
+  // Cleanup all mic/audio resources on close or unmount
   useEffect(() => {
     if (!open) {
-      if (recognitionRef.current) {
+      cancelRecordingRef.current = true;
+      stopBrowserRecognition();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
-          recognitionRef.current.abort();
+          mediaRecorderRef.current.stop();
         } catch {
-          // ignore abort failure
+          // ignore
         }
-        recognitionRef.current = null;
       }
+      mediaRecorderRef.current = null;
+      stopAllAudioTracks();
       const nv = getNativeVoiceBridge();
       if (listening && nv && typeof nv.stopListening === 'function') {
         try {
           nv.stopListening();
         } catch {
-          // ignore stop error
+          // ignore
         }
       }
       setListening(false);
+      setRecordingSec(0);
       setPartialText('');
+      partialRef.current = '';
     }
-  }, [open, listening]);
+  }, [open, listening, stopAllAudioTracks, stopBrowserRecognition]);
 
   const pendingScheduledCount = useMemo(
     () => scheduledJobs.filter((j) => j.status === 'pending').length,
@@ -373,37 +581,65 @@ export function MobileSmartAccountantModal({
   const totalsByCurrency = useMemo(() => {
     const debts: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
     const credits: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
+    const suppliersOwed: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
     const debtors: Array<{
       party: Party;
       summaries: CurrencyBalanceSummary[];
       rankScore: number;
     }> = [];
+    const supplierRows: Array<{
+      party: Party;
+      summaries: CurrencyBalanceSummary[];
+      rankScore: number;
+    }> = [];
 
-    for (const party of parties) {
-      if (!party) continue;
+    for (const party of activeParties) {
       const stmt = partyMultiCurrencyMap.get(party.id);
       if (!stmt) continue;
       const nonZero = stmt.currencySummaries.filter((s) => Math.abs(s.closingBalance) > 0.009);
       if (nonZero.length === 0) continue;
-      let rankScore = 0;
+      let debitScore = 0;
+      let creditScore = 0;
       for (const s of nonZero) {
+        const scoreWeight = s.currency === 'USD' ? 500 : s.currency === 'SAR' ? 140 : 1;
         if (s.closingBalance > 0) {
           debts[s.currency] += s.closingBalance;
-          if (s.currency === 'USD') rankScore += s.closingBalance * 500;
-          else if (s.currency === 'SAR') rankScore += s.closingBalance * 140;
-          else rankScore += s.closingBalance;
+          debitScore += s.closingBalance * scoreWeight;
         } else {
-          credits[s.currency] += Math.abs(s.closingBalance);
+          const absVal = Math.abs(s.closingBalance);
+          credits[s.currency] += absVal;
+          if (party.partyType === 'supplier') {
+            suppliersOwed[s.currency] += absVal;
+          }
+          creditScore += absVal * scoreWeight;
         }
       }
-      if (rankScore > 0) {
-        debtors.push({ party, summaries: nonZero.filter((s) => s.closingBalance > 0), rankScore });
+      if (debitScore > 0) {
+        debtors.push({
+          party,
+          summaries: nonZero.filter((s) => s.closingBalance > 0),
+          rankScore: debitScore,
+        });
+      }
+      if (party.partyType === 'supplier' && creditScore > 0) {
+        supplierRows.push({
+          party,
+          summaries: nonZero.filter((s) => s.closingBalance < 0),
+          rankScore: creditScore,
+        });
       }
     }
 
     debtors.sort((a, b) => b.rankScore - a.rankScore);
-    return { debts, credits, topDebtors: debtors.slice(0, 6) };
-  }, [parties, partyMultiCurrencyMap]);
+    supplierRows.sort((a, b) => b.rankScore - a.rankScore);
+    return {
+      debts,
+      credits,
+      suppliersOwed,
+      topDebtors: debtors.slice(0, 6),
+      topSuppliers: supplierRows.slice(0, 6),
+    };
+  }, [activeParties, partyMultiCurrencyMap]);
 
   const executeSummary = useCallback(
     (command: ParsedMobileVoiceCommand): AssistantFeedback => {
@@ -424,10 +660,10 @@ export function MobileSmartAccountantModal({
           })
         );
         return {
-          id: String(Date.now()),
+          id: `fb_${Date.now()}`,
           command,
-          statusTitle: 'إجمالي الديون المستحقة (معزولة بكل عملة)',
-          statusSubtitle: `${totalsByCurrency.topDebtors.length > 0 ? 'تحديث فوري من بيانات الهاتف بدون نت' : 'لا توجد ديون حالية'}`,
+          statusTitle: 'إجمالي الديون المستحقة (معزولة لكل عملة)',
+          statusSubtitle: `${totalsByCurrency.topDebtors.length > 0 ? 'تحديث مباشر من بيانات الهاتف بدون نت' : 'لا توجد ديون حالية'}`,
           tone: 'info',
           matches: [],
           draftMessage: '',
@@ -440,9 +676,39 @@ export function MobileSmartAccountantModal({
         };
       }
 
+      if (kind === 'suppliers') {
+        const values = CURRENCY_ORDER.map((cur) => ({
+          label: `مستحق للموردين (${CURRENCY_LABELS[cur]})`,
+          amount: formatMoney(totalsByCurrency.suppliersOwed[cur], cur),
+          tone: 'debit' as const,
+        }));
+        return {
+          id: `fb_${Date.now()}`,
+          command,
+          statusTitle: 'مستحقات الموردين (كم علينا)',
+          statusSubtitle: `${totalsByCurrency.topSuppliers.length} مورد برصيد دائن`,
+          tone: 'info',
+          matches: [],
+          draftMessage: '',
+          summaryRows: [
+            { title: 'إجمالي المستحقات للموردين', values },
+            ...totalsByCurrency.topSuppliers.map((s) => ({
+              title: s.party.name,
+              subtitle: s.party.phone || 'بدون رقم',
+              party: s.party,
+              values: s.summaries.map((x) => ({
+                label: CURRENCY_LABELS[x.currency],
+                amount: formatMoney(Math.abs(x.closingBalance), x.currency),
+                tone: 'debit' as const,
+              })),
+            })),
+          ],
+        };
+      }
+
       if (kind === 'cashboxes') {
         return {
-          id: String(Date.now()),
+          id: `fb_${Date.now()}`,
           command,
           statusTitle: `أرصدة الصناديق والمحافظ (${cashboxCards.length})`,
           statusSubtitle: 'مطابقة مباشرة لخانة الحسابات',
@@ -466,10 +732,10 @@ export function MobileSmartAccountantModal({
 
       if (kind === 'top_debtors') {
         return {
-          id: String(Date.now()),
+          id: `fb_${Date.now()}`,
           command,
           statusTitle: 'أكثر العملاء مديونية',
-          statusSubtitle: 'اضغط على أي عميل للاتصال أو واتساب أو فتح الكشف',
+          statusSubtitle: 'اضغط للاتصال أو واتساب أو فتح الكشف',
           tone: 'info',
           matches: [],
           draftMessage: '',
@@ -486,24 +752,120 @@ export function MobileSmartAccountantModal({
         };
       }
 
+      if (kind === 'today_expenses') {
+        const payByCur: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
+        let payCount = 0;
+        const rows: SummaryRow[] = [];
+        for (const v of activeVouchers) {
+          if (v.status !== 'posted' || v.voucherType !== 'payment') continue;
+          if (String(v.date || '').slice(0, 10) !== today) continue;
+          payCount += 1;
+          const amt = Number(v.nativeAmount ?? v.totalAmount ?? 0) || 0;
+          const cur = (v.currency || 'YER') as CurrencyCode;
+          payByCur[cur] = (payByCur[cur] || 0) + amt;
+          if (rows.length < 6) {
+            rows.push({
+              title: v.partyName || v.description || `سند صرف ${v.voucherNo || ''}`,
+              subtitle: v.voucherNo || v.date,
+              values: [{ label: CURRENCY_LABELS[cur] || cur, amount: formatMoney(amt, cur), tone: 'debit' }],
+            });
+          }
+        }
+        const totalVals = CURRENCY_ORDER.filter((c) => payByCur[c] > 0.009).map((c) => ({
+          label: CURRENCY_LABELS[c],
+          amount: formatMoney(payByCur[c], c),
+          tone: 'debit' as const,
+        }));
+        return {
+          id: `fb_${Date.now()}`,
+          command,
+          statusTitle: `سندات الصرف ومصروفات اليوم (${today})`,
+          statusSubtitle: `${payCount} سند صرف مرحّل`,
+          tone: 'info',
+          matches: [],
+          draftMessage: '',
+          summaryRows: [
+            {
+              title: 'إجمالي المصروفات والمدفوعات اليوم',
+              values:
+                totalVals.length > 0
+                  ? totalVals
+                  : [{ label: 'الحالة', amount: 'لا توجد مصروفات مسجلة اليوم', tone: 'neutral' }],
+            },
+            ...rows,
+          ],
+        };
+      }
+
+      if (kind === 'latest_activity') {
+        const recentInv = activeInvoices
+          .filter((i) => i.status === 'posted')
+          .slice(0, 3)
+          .map((i): SummaryRow => ({
+            title: `فاتورة ${i.invoiceNo || ''} — ${i.partyName || 'نقدي'}`,
+            subtitle: i.date,
+            values: [
+              {
+                label: i.invoiceType === 'sale' ? 'بيع' : i.invoiceType === 'purchase' ? 'شراء' : 'مرتجع',
+                amount: formatMoney(i.total || 0, (i.currency || 'YER') as CurrencyCode),
+                tone: 'neutral',
+              },
+            ],
+          }));
+        const recentVch = activeVouchers
+          .filter((v) => v.status === 'posted')
+          .slice(0, 3)
+          .map((v): SummaryRow => {
+            const cur = (v.currency || 'YER') as CurrencyCode;
+            return {
+              title: `سند ${v.voucherNo || ''} — ${v.partyName || v.description || ''}`,
+              subtitle: v.date,
+              values: [
+                {
+                  label: v.voucherType === 'receipt' ? 'قبض' : v.voucherType === 'payment' ? 'صرف' : 'قيد',
+                  amount: formatMoney(v.nativeAmount ?? v.totalAmount ?? 0, cur),
+                  tone: v.voucherType === 'receipt' ? 'credit' : 'debit',
+                },
+              ],
+            };
+          });
+        return {
+          id: `fb_${Date.now()}`,
+          command,
+          statusTitle: 'أحدث الحركات المرحّلة (بدون المحذوفات)',
+          statusSubtitle: 'آخر 3 فواتير و3 سندات',
+          tone: 'info',
+          matches: [],
+          draftMessage: '',
+          summaryRows: [...recentInv, ...recentVch],
+        };
+      }
+
       if (kind === 'today_sales') {
         const salesByCur: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
         const receiptsByCur: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
+        const paymentsByCur: Record<CurrencyCode, number> = { YER: 0, SAR: 0, USD: 0 };
         let saleCount = 0;
         let receiptCount = 0;
+        let paymentCount = 0;
 
-        for (const inv of invoices) {
-          if (inv.isDeleted || inv.status !== 'posted' || inv.invoiceType !== 'sale') continue;
+        for (const inv of activeInvoices) {
+          if (inv.status !== 'posted' || inv.invoiceType !== 'sale') continue;
           if (String(inv.date || '').slice(0, 10) !== today) continue;
           saleCount += 1;
           salesByCur[inv.currency] = (salesByCur[inv.currency] || 0) + (inv.total || 0);
         }
-        for (const v of vouchers) {
-          if (v.isDeleted || v.status !== 'posted' || v.voucherType !== 'receipt') continue;
+        for (const v of activeVouchers) {
+          if (v.status !== 'posted') continue;
           if (String(v.date || '').slice(0, 10) !== today) continue;
-          receiptCount += 1;
-          receiptsByCur[v.currency] =
-            (receiptsByCur[v.currency] || 0) + (v.nativeAmount ?? v.totalAmount ?? 0);
+          const amt = Number(v.nativeAmount ?? v.totalAmount ?? 0) || 0;
+          if (v.voucherType === 'receipt') {
+            receiptCount += 1;
+            receiptsByCur[v.currency] = (receiptsByCur[v.currency] || 0) + amt;
+          } else if (v.voucherType === 'payment') {
+            paymentCount += 1;
+            paymentsByCur[v.currency] = (paymentsByCur[v.currency] || 0) + amt;
+          }
         }
 
         const saleVals = CURRENCY_ORDER.filter((c) => salesByCur[c] > 0.009).map((c) => ({
@@ -516,12 +878,17 @@ export function MobileSmartAccountantModal({
           amount: formatMoney(receiptsByCur[c], c),
           tone: 'credit' as const,
         }));
+        const payVals = CURRENCY_ORDER.filter((c) => paymentsByCur[c] > 0.009).map((c) => ({
+          label: CURRENCY_LABELS[c],
+          amount: formatMoney(paymentsByCur[c], c),
+          tone: 'debit' as const,
+        }));
 
         return {
-          id: String(Date.now()),
+          id: `fb_${Date.now()}`,
           command,
           statusTitle: `ملخص اليوم (${today})`,
-          statusSubtitle: `${saleCount} فاتورة بيع · ${receiptCount} سند قبض`,
+          statusSubtitle: `${saleCount} بيع · ${receiptCount} قبض · ${paymentCount} صرف`,
           tone: 'info',
           matches: [],
           draftMessage: '',
@@ -540,15 +907,22 @@ export function MobileSmartAccountantModal({
                   ? recVals
                   : [{ label: 'الحالة', amount: 'لا توجد سندات قبض اليوم', tone: 'neutral' }],
             },
+            {
+              title: 'سندات الصرف اليوم',
+              values:
+                payVals.length > 0
+                  ? payVals
+                  : [{ label: 'الحالة', amount: 'لا توجد سندات صرف اليوم', tone: 'neutral' }],
+            },
           ],
         };
       }
 
       return {
-        id: String(Date.now()),
+        id: `fb_${Date.now()}`,
         command,
         statusTitle: 'نظرة عامة سريعة على النظام',
-        statusSubtitle: `${parties.length} حساب · ${phoneContacts.length} جهة اتصال متاحة`,
+        statusSubtitle: `${activeParties.length} حساب نشط · ${phoneContacts.length} جهة اتصال متاحة`,
         tone: 'info',
         matches: [],
         draftMessage: '',
@@ -569,14 +943,14 @@ export function MobileSmartAccountantModal({
               values: active.map((s) => ({
                 label: CURRENCY_LABELS[s.currency],
                 amount: formatMoney(s.closingBalance, s.currency),
-                tone: 'credit' as const,
+                tone: (s.closingBalance >= 0 ? 'credit' : 'debit') as 'credit' | 'debit',
               })),
             };
           }),
         ],
       };
     },
-    [cashboxCards, invoices, parties, phoneContacts.length, totalsByCurrency, vouchers]
+    [activeInvoices, activeParties.length, activeVouchers, cashboxCards, phoneContacts.length, totalsByCurrency]
   );
 
   const runDirectAction = useCallback(
@@ -587,28 +961,20 @@ export function MobileSmartAccountantModal({
       message: string
     ): boolean => {
       if (!phone.trim()) {
-        setFeedback((prev) =>
-          prev
-            ? {
-                ...prev,
-                tone: 'warning',
-                statusTitle: `لا يوجد رقم هاتف مسجل لـ ${recipientName}`,
-                statusSubtitle: 'أضف رقم الهاتف أو اختر جهة اتصال من الهاتف.',
-              }
-            : prev
-        );
+        appendMessage({
+          id: `sys_${Date.now()}`,
+          role: 'assistant',
+          tone: 'warning',
+          timestamp: nowTimeLabel(),
+          text: `لا يوجد رقم هاتف مسجل لـ «${recipientName}». أضف الرقم أو اختر جهة اتصال من الهاتف.`,
+        });
         return false;
       }
-
-      if (action === 'call') {
-        return executePhoneCall(phone, countryCode);
-      }
-      if (action === 'sms') {
-        return executePhoneSms(phone, message, countryCode);
-      }
+      if (action === 'call') return executePhoneCall(phone, countryCode);
+      if (action === 'sms') return executePhoneSms(phone, message, countryCode);
       return executePhoneWhatsApp(phone, message, countryCode, preferredWhatsAppApp);
     },
-    [countryCode, preferredWhatsAppApp]
+    [appendMessage, countryCode, preferredWhatsAppApp]
   );
 
   const handleScheduleForMatch = useCallback(
@@ -616,32 +982,28 @@ export function MobileSmartAccountantModal({
       match: UnifiedVoiceContactMatch,
       channel: ScheduledMessageChannel,
       msgOverride?: string,
-      triggerAtOverride?: number
+      triggerAtOverride?: number,
+      silentAppend = false
     ): ScheduledMobileMessage | null => {
       if (!match.phone.trim()) {
-        setFeedback((prev) =>
-          prev
-            ? {
-                ...prev,
-                tone: 'warning',
-                statusTitle: `لا يوجد رقم هاتف لـ ${match.name}`,
-              }
-            : prev
-        );
+        appendMessage({
+          id: `sys_${Date.now()}`,
+          role: 'assistant',
+          tone: 'warning',
+          timestamp: nowTimeLabel(),
+          text: `لا يوجد رقم هاتف مسجل لـ «${match.name}».`,
+        });
         return null;
       }
-      const message = (msgOverride !== undefined ? msgOverride : draftMessage).trim();
+      const message = (msgOverride ?? '').trim();
       if (channel === 'sms' && !message) {
-        setFeedback((prev) =>
-          prev
-            ? {
-                ...prev,
-                tone: 'warning',
-                statusTitle: 'اكتب نص الرسالة النصية قبل الجدولة',
-                statusSubtitle: 'يمكنك كتابته في المربع أدناه أو الضغط على تعبئة تذكير الحساب.',
-              }
-            : prev
-        );
+        appendMessage({
+          id: `sys_${Date.now()}`,
+          role: 'assistant',
+          tone: 'warning',
+          timestamp: nowTimeLabel(),
+          text: 'اكتب نص الرسالة النصية أولاً أو اضغط «تعبئة تذكير الحساب» قبل الجدولة.',
+        });
         return null;
       }
       const triggerAtMs =
@@ -660,56 +1022,180 @@ export function MobileSmartAccountantModal({
         countryCode,
         simSlot: 'default',
       });
-      if (job) {
+      if (job && !silentAppend) {
         refreshScheduledJobs();
         const chLabel = channel === 'sms' ? 'SMS' : 'واتساب';
-        setFeedback((prev) => ({
-          id: String(Date.now()),
-          command: prev?.command || {
-            rawText: '',
-            normalizedText: '',
-            intent: channel === 'sms' ? 'sms' : 'whatsapp',
-            recipientQuery: match.name,
-            messageText: message,
-            wantsReminderTemplate: false,
-          },
-          statusTitle: `تمت جدولة رسالة ${chLabel} لـ ${match.name}`,
-          statusSubtitle: `الموعد: ${formatScheduleDateTime(job.triggerAtMs)} (${formatScheduleTimeRemaining(job.triggerAtMs)})`,
+        appendMessage({
+          id: `sch_${Date.now()}`,
+          role: 'assistant',
           tone: 'success',
-          matches: prev?.matches?.length ? prev.matches : [match],
-          draftMessage: message,
-          scheduledJobId: job.id,
-        }));
+          timestamp: nowTimeLabel(),
+          text: `تمت جدولة رسالة ${chLabel} لـ ${match.name}`,
+          feedback: {
+            id: `fb_${Date.now()}`,
+            command: {
+              rawText: '',
+              normalizedText: '',
+              intent: channel === 'sms' ? 'sms' : 'whatsapp',
+              recipientQuery: match.name,
+              messageText: message,
+              wantsReminderTemplate: false,
+            },
+            statusTitle: `تمت جدولة رسالة ${chLabel} لـ ${match.name}`,
+            statusSubtitle: `الموعد: ${formatScheduleDateTime(job.triggerAtMs)} (${formatScheduleTimeRemaining(job.triggerAtMs)})`,
+            tone: 'success',
+            matches: [],
+            draftMessage: message,
+            scheduledJobId: job.id,
+          },
+        });
       }
       return job;
     },
-    [countryCode, draftMessage, refreshScheduledJobs, selectedScheduleMs]
+    [appendMessage, countryCode, refreshScheduledJobs, selectedScheduleMs]
+  );
+
+  const askCloudSmartAccountant = useCallback(
+    async (params: {
+      text?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      voiceHintText?: string;
+    }): Promise<{ reply?: string; transcribedText?: string; error?: string } | null> => {
+      const apiUrl = resolveSmartApiUrl();
+      if (!apiUrl || !isOnline) return null;
+
+      let idToken = '';
+      try {
+        idToken = (await auth.currentUser?.getIdToken()) || '';
+      } catch {
+        idToken = '';
+      }
+      if (!idToken) return null;
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? window.setTimeout(() => controller.abort(), 35_000) : null;
+      try {
+        const systemSnapshot = {
+          baseCurrency: 'YER',
+          parties: activeParties.slice(0, 60).map((p) => {
+            const stmt = partyMultiCurrencyMap.get(p.id);
+            const balances = (stmt?.currencySummaries || [])
+              .filter((s) => Math.abs(s.closingBalance) > 0.01)
+              .map((s) => `${s.currency}:${s.closingBalance.toFixed(2)}`)
+              .join(' | ');
+            return { name: p.name, type: p.partyType, phone: p.phone || '', balances };
+          }),
+          cashboxes: cashboxCards.map((cb) => ({
+            name: cb.name,
+            balances: cb.summaries
+              .filter((s) => Math.abs(s.closingBalance) > 0.01)
+              .map((s) => `${s.currency}:${s.closingBalance.toFixed(2)}`)
+              .join(' | '),
+          })),
+          recentInvoices: activeInvoices
+            .filter((i) => i.status === 'posted')
+            .slice(0, 10)
+            .map((i) => ({ no: i.invoiceNo, party: i.partyName, total: i.total, currency: i.currency, date: i.date })),
+          recentVouchers: activeVouchers
+            .filter((v) => v.status === 'posted')
+            .slice(0, 10)
+            .map((v) => ({
+              no: v.voucherNo,
+              type: v.voucherType,
+              party: v.partyName || '',
+              amount: v.nativeAmount ?? v.totalAmount,
+              currency: v.currency || 'YER',
+              date: v.date,
+            })),
+        };
+
+        const historyTail = messages
+          .slice(-6)
+          .map((m) => ({ role: m.role === 'user' ? 'user' : 'model', text: m.text }));
+        if (params.text) {
+          historyTail.push({ role: 'user', text: params.text });
+        }
+
+        const res = await fetch(apiUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          ...(controller ? { signal: controller.signal } : {}),
+          body: JSON.stringify({
+            messages: historyTail,
+            systemSnapshot,
+            todayDate: realTodayISO(),
+            analysisMode: 'fast',
+            ...(params.audioBase64
+              ? {
+                  audioBase64: params.audioBase64,
+                  audioMimeType: params.audioMimeType || 'audio/webm',
+                  voiceHintText: params.voiceHintText || '',
+                }
+              : {}),
+          }),
+        });
+        const raw = await res.text();
+        if (!raw || /^\s*<!doctype|^\s*<html/i.test(raw)) return null;
+        const json = JSON.parse(raw) as { reply?: string; transcribedText?: string; error?: string };
+        if (!res.ok) return { error: json.error || `HTTP ${res.status}` };
+        return json;
+      } catch {
+        return null;
+      } finally {
+        if (timer !== null) window.clearTimeout(timer);
+      }
+    },
+    [activeInvoices, activeParties, activeVouchers, cashboxCards, isOnline, messages, partyMultiCurrencyMap]
   );
 
   const executeCommand = useCallback(
-    (raw: string) => {
+    (
+      raw: string,
+      opts?: { isVoice?: boolean; aiReplyFallback?: string; skipUserEcho?: boolean }
+    ) => {
       const text = raw.trim();
       if (!text) return;
 
-      const parsed = parseMobileVoiceCommand(text);
-      setActiveTab('assistant');
+      setActiveTab('chat');
+      setInputText('');
+      if (!opts?.skipUserEcho) {
+        appendMessage({
+          id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          role: 'user',
+          text,
+          isVoice: Boolean(opts?.isVoice),
+          timestamp: nowTimeLabel(),
+        });
+      }
 
+      const parsed = parseMobileVoiceCommand(text);
+
+      // Summary commands (offline, instant, 100% accurate from live mobile ledger!)
       if (parsed.intent === 'summary') {
-        setFeedback(executeSummary(parsed));
-        setDraftMessage('');
+        const fb = executeSummary(parsed);
+        appendMessage({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
+          text: fb.statusTitle,
+          tone: fb.tone,
+          timestamp: nowTimeLabel(),
+          feedback: fb,
+        });
         return;
       }
 
-      // Apply detected spoken schedule time to preset picker
       if (parsed.scheduledAtMs) {
         setSelectedScheduleMs(parsed.scheduledAtMs);
         setSchedulePresetKey('custom');
       }
 
-      // Direct spoken phone number (works even if not in ERP or Contacts!)
+      // Direct spoken phone number
       if (parsed.spokenPhone && !parsed.recipientQuery.replace(/[\d+\s\-()]/g, '').trim()) {
         const directMsg = parsed.messageText.trim();
-        setDraftMessage(directMsg);
         const directMatch: UnifiedVoiceContactMatch = {
           id: `direct:${parsed.spokenPhone}`,
           name: parsed.spokenPhone,
@@ -719,6 +1205,8 @@ export function MobileSmartAccountantModal({
           sourceLabel: 'رقم مباشر',
           score: 1000,
         };
+        const fbId = `fb_${Date.now()}`;
+        setDraftMessages((prev) => ({ ...prev, [fbId]: directMsg }));
 
         if (parsed.scheduledAtMs && (parsed.intent === 'sms' || parsed.intent === 'whatsapp')) {
           const ch: ScheduledMessageChannel =
@@ -727,14 +1215,21 @@ export function MobileSmartAccountantModal({
             handleScheduleForMatch(directMatch, ch, directMsg, parsed.scheduledAtMs);
             return;
           }
-          setFeedback({
-            id: String(Date.now()),
-            command: parsed,
-            statusTitle: `جدولة رسالة للرقم ${parsed.spokenPhone}`,
-            statusSubtitle: `الموعد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)} — اكتب نص الرسالة واضغط جدولة.`,
+          appendMessage({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            text: `جاهز لجدولة رسالة للرقم ${parsed.spokenPhone}`,
             tone: 'info',
-            matches: [directMatch],
-            draftMessage: directMsg,
+            timestamp: nowTimeLabel(),
+            feedback: {
+              id: fbId,
+              command: parsed,
+              statusTitle: `جدولة رسالة للرقم ${parsed.spokenPhone}`,
+              statusSubtitle: `الموعد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)}`,
+              tone: 'info',
+              matches: [directMatch],
+              draftMessage: directMsg,
+            },
           });
           return;
         }
@@ -744,68 +1239,122 @@ export function MobileSmartAccountantModal({
           (parsed.intent === 'call' || parsed.intent === 'sms' || parsed.intent === 'whatsapp')
         ) {
           const ok = runDirectAction(parsed.intent, parsed.spokenPhone, parsed.spokenPhone, directMsg);
-          setFeedback({
-            id: String(Date.now()),
-            command: parsed,
-            statusTitle:
+          appendMessage({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            tone: ok ? 'success' : 'warning',
+            timestamp: nowTimeLabel(),
+            text:
               parsed.intent === 'call'
                 ? `جارٍ الاتصال بـ ${parsed.spokenPhone}`
                 : parsed.intent === 'whatsapp'
                 ? `تم فتح واتساب للرقم ${parsed.spokenPhone}`
                 : `تم فتح رسالة SMS للرقم ${parsed.spokenPhone}`,
-            tone: ok ? 'success' : 'warning',
-            matches: [directMatch],
-            draftMessage: directMsg,
-            autoExecuted: ok,
+            feedback: {
+              id: fbId,
+              command: parsed,
+              statusTitle:
+                parsed.intent === 'call'
+                  ? `جارٍ الاتصال بـ ${parsed.spokenPhone}`
+                  : parsed.intent === 'whatsapp'
+                  ? `تم فتح واتساب للرقم ${parsed.spokenPhone}`
+                  : `تم فتح رسالة SMS للرقم ${parsed.spokenPhone}`,
+              tone: ok ? 'success' : 'warning',
+              matches: [directMatch],
+              draftMessage: directMsg,
+              autoExecuted: ok,
+            },
           });
           return;
         }
 
-        setFeedback({
-          id: String(Date.now()),
-          command: parsed,
-          statusTitle: `رقم جاهز: ${parsed.spokenPhone}`,
+        appendMessage({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
+          text: `رقم جاهز: ${parsed.spokenPhone}`,
           tone: 'info',
-          matches: [directMatch],
-          draftMessage: directMsg,
+          timestamp: nowTimeLabel(),
+          feedback: {
+            id: fbId,
+            command: parsed,
+            statusTitle: `رقم جاهز: ${parsed.spokenPhone}`,
+            tone: 'info',
+            matches: [directMatch],
+            draftMessage: directMsg,
+          },
         });
         return;
       }
 
-      // Refresh contact list quickly if needed
       const currentContacts = phoneContacts.length > 0 ? phoneContacts : loadPhoneContacts(false);
       if (currentContacts.length !== phoneContacts.length) {
         setPhoneContacts(currentContacts);
       }
 
-      const matches = matchPartiesAndContacts(
-        parsed.recipientQuery,
-        parties,
-        currentContacts,
-        countryCode,
-        parsed.altRecipientQuery
-      );
+      const matches =
+        parsed.recipientQuery
+          ? matchPartiesAndContacts(
+              parsed.recipientQuery,
+              activeParties,
+              currentContacts,
+              countryCode,
+              parsed.altRecipientQuery
+            )
+          : [];
 
-      // No match found
+      // If AI already answered a general accounting question and no contact matched, show AI answer cleanly!
       if (matches.length === 0) {
+        if (opts?.aiReplyFallback) {
+          appendMessage({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            tone: 'info',
+            timestamp: nowTimeLabel(),
+            text: opts.aiReplyFallback,
+          });
+          return;
+        }
+        // If online and this looks like an open accounting question, ask cloud AI automatically!
+        if (isOnline && resolveSmartApiUrl() && auth.currentUser && parsed.intent === 'unknown') {
+          setProcessing(true);
+          setProcessingLabel('جارٍ سؤال المحاسب الذكي...');
+          void askCloudSmartAccountant({ text }).then((aiRes) => {
+            setProcessing(false);
+            if (aiRes?.reply) {
+              appendMessage({
+                id: `ast_${Date.now()}`,
+                role: 'assistant',
+                tone: 'info',
+                timestamp: nowTimeLabel(),
+                text: aiRes.reply,
+              });
+            } else {
+              appendMessage({
+                id: `ast_${Date.now()}`,
+                role: 'assistant',
+                tone: 'warning',
+                timestamp: nowTimeLabel(),
+                text:
+                  aiRes?.error ||
+                  `لم أجد «${parsed.recipientQuery || text}» في الحسابات أو جهات الاتصال. جرّب: «إجمالي الديون» أو «اتصل لـ ...» أو «كم حساب ...».`,
+              });
+            }
+          });
+          return;
+        }
+
         const missingContactsHint =
           contactsBridgePresent && !contactsPermissionGranted
-            ? 'امنح إذن جهات الاتصال بالأعلى للبحث في أسماء الهاتف أيضاً.'
-            : 'تأكد من نطق الاسم أو ابحث بجزء من الاسم أو الرقم.';
-        setDraftMessage(parsed.messageText.trim());
-        setFeedback({
-          id: String(Date.now()),
-          command: parsed,
-          statusTitle: parsed.recipientQuery
-            ? `لم أجد «${parsed.recipientQuery}» في النظام أو جهات الاتصال`
-            : 'لم أفهم الأمر بدقة',
-          statusSubtitle:
-            parsed.intent === 'unknown'
-              ? 'جرّب: «أرسل لأحمد شمهان رسالة نصية بعد نص ساعة» أو «اتصل لأحمد شمهان».'
-              : missingContactsHint,
+            ? 'امنح إذن جهات الاتصال للبحث في أسماء الهاتف أيضاً.'
+            : 'جرّب: «إجمالي الديون» · «الصناديق» · «مصروفات اليوم» · «اتصل لـ ...»';
+        appendMessage({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
           tone: 'warning',
-          matches: [],
-          draftMessage: parsed.messageText.trim(),
+          timestamp: nowTimeLabel(),
+          text: parsed.recipientQuery
+            ? `لم أجد «${parsed.recipientQuery}» في النظام أو جهات الاتصال. ${missingContactsHint}`
+            : `لم أفهم الأمر بدقة. ${missingContactsHint}`,
         });
         return;
       }
@@ -817,11 +1366,12 @@ export function MobileSmartAccountantModal({
         partyMultiCurrencyMap,
         buildCustomerReminderMsg
       );
-      setDraftMessage(computedMsg);
+      const fbId = `fb_${Date.now()}`;
+      setDraftMessages((prev) => ({ ...prev, [fbId]: computedMsg }));
 
       const unambiguous = isClearSingleAutoMatch(matches);
 
-      // Scheduled message voice command (e.g. "أرسل لأحمد شمهان رسالة نصية بعد نص ساعة")
+      // Scheduled message voice command
       if (parsed.scheduledAtMs && (parsed.intent === 'sms' || parsed.intent === 'whatsapp')) {
         const ch: ScheduledMessageChannel =
           parsed.intent === 'sms' ? 'sms' : preferredWhatsAppApp;
@@ -832,30 +1382,43 @@ export function MobileSmartAccountantModal({
             partyMultiCurrencyMap,
             buildCustomerReminderMsg
           );
-          setDraftMessage(msgForTarget);
           if (msgForTarget.trim() || ch !== 'sms') {
             handleScheduleForMatch(unambiguous, ch, msgForTarget, parsed.scheduledAtMs);
             return;
           }
-          setFeedback({
-            id: String(Date.now()),
-            command: parsed,
-            statusTitle: `جدولة رسالة ${ch === 'sms' ? 'SMS' : 'واتساب'} لـ ${unambiguous.name}`,
-            statusSubtitle: `الموعد المحدد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)} — اكتب نص الرسالة ثم اضغط زر الجدولة.`,
+          appendMessage({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
             tone: 'info',
-            matches,
-            draftMessage: '',
+            timestamp: nowTimeLabel(),
+            text: `جدولة رسالة ${ch === 'sms' ? 'SMS' : 'واتساب'} لـ ${unambiguous.name} — اكتب نص الرسالة واضغط زر الجدولة.`,
+            feedback: {
+              id: fbId,
+              command: parsed,
+              statusTitle: `جدولة رسالة ${ch === 'sms' ? 'SMS' : 'واتساب'} لـ ${unambiguous.name}`,
+              statusSubtitle: `الموعد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)}`,
+              tone: 'info',
+              matches,
+              draftMessage: '',
+            },
           });
           return;
         }
-        setFeedback({
-          id: String(Date.now()),
-          command: parsed,
-          statusTitle: `اختر جهة الاتصال لجدولة رسالة ${ch === 'sms' ? 'SMS' : 'واتساب'} (${matches.length})`,
-          statusSubtitle: `الموعد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)}`,
+        appendMessage({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
           tone: 'info',
-          matches,
-          draftMessage: computedMsg,
+          timestamp: nowTimeLabel(),
+          text: `اختر جهة الاتصال لجدولة رسالة ${ch === 'sms' ? 'SMS' : 'واتساب'} (${matches.length})`,
+          feedback: {
+            id: fbId,
+            command: parsed,
+            statusTitle: `اختر جهة الاتصال (${matches.length})`,
+            statusSubtitle: `الموعد: ${parsed.scheduleLabel || formatScheduleDateTime(parsed.scheduledAtMs)}`,
+            tone: 'info',
+            matches,
+            draftMessage: computedMsg,
+          },
         });
         return;
       }
@@ -872,28 +1435,29 @@ export function MobileSmartAccountantModal({
           partyMultiCurrencyMap,
           buildCustomerReminderMsg
         );
-        setDraftMessage(msgForTarget);
-        const ok = runDirectAction(
-          parsed.intent,
-          unambiguous.phone,
-          unambiguous.name,
-          msgForTarget
-        );
-        const channelLabel =
+        const ok = runDirectAction(parsed.intent, unambiguous.phone, unambiguous.name, msgForTarget);
+        const title =
           parsed.intent === 'call'
             ? `جارٍ الاتصال بـ ${unambiguous.name}`
             : parsed.intent === 'whatsapp'
             ? `تم فتح واتساب لـ ${unambiguous.name}`
             : `تم فتح رسالة SMS لـ ${unambiguous.name}`;
-        setFeedback({
-          id: String(Date.now()),
-          command: parsed,
-          statusTitle: channelLabel,
-          statusSubtitle: `${unambiguous.sourceLabel} · ${unambiguous.phone}`,
+        appendMessage({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
           tone: ok ? 'success' : 'warning',
-          matches,
-          draftMessage: msgForTarget,
-          autoExecuted: ok,
+          timestamp: nowTimeLabel(),
+          text: title,
+          feedback: {
+            id: fbId,
+            command: parsed,
+            statusTitle: title,
+            statusSubtitle: `${unambiguous.sourceLabel} · ${unambiguous.phone}`,
+            tone: ok ? 'success' : 'warning',
+            matches: [unambiguous],
+            draftMessage: msgForTarget,
+            autoExecuted: ok,
+          },
         });
         return;
       }
@@ -905,21 +1469,29 @@ export function MobileSmartAccountantModal({
           ? `اختر جهة اتصال لإرسال واتساب (${matches.length})`
           : parsed.intent === 'sms'
           ? `اختر جهة اتصال لإرسال رسالة SMS (${matches.length})`
-          : parsed.intent === 'balance'
-          ? `نتائج البحث والحساب (${matches.length})`
-          : `نتائج مطابقة لـ «${parsed.recipientQuery}» (${matches.length})`;
+          : `نتائج البحث والحساب (${matches.length})`;
 
-      setFeedback({
-        id: String(Date.now()),
-        command: parsed,
-        statusTitle: actionTitle,
-        statusSubtitle: 'يشمل عملاء النظام وجهات اتصال الهاتف',
+      appendMessage({
+        id: `ast_${Date.now()}`,
+        role: 'assistant',
         tone: 'info',
-        matches,
-        draftMessage: computedMsg,
+        timestamp: nowTimeLabel(),
+        text: actionTitle,
+        feedback: {
+          id: fbId,
+          command: parsed,
+          statusTitle: actionTitle,
+          statusSubtitle: 'يشمل عملاء النظام النشطين وجهات اتصال الهاتف',
+          tone: 'info',
+          matches,
+          draftMessage: computedMsg,
+        },
       });
     },
     [
+      activeParties,
+      appendMessage,
+      askCloudSmartAccountant,
       autoExecute,
       buildCustomerReminderMsg,
       contactsBridgePresent,
@@ -927,7 +1499,7 @@ export function MobileSmartAccountantModal({
       countryCode,
       executeSummary,
       handleScheduleForMatch,
-      parties,
+      isOnline,
       partyMultiCurrencyMap,
       phoneContacts,
       preferredWhatsAppApp,
@@ -939,7 +1511,174 @@ export function MobileSmartAccountantModal({
     executeCommandRef.current = executeCommand;
   }, [executeCommand]);
 
-  // Register Android Native Voice final & partial callbacks while modal is open
+  // Continuous browser SpeechRecognition helper (used as live preview AND offline fallback)
+  const startBrowserSpeech = useCallback((opts?: { lang?: string; previewOnly?: boolean }) => {
+    const SpeechCtor = getBrowserSpeechRecognitionCtor();
+    if (!SpeechCtor) return false;
+    try {
+      const rec = new SpeechCtor();
+      rec.lang = opts?.lang || 'ar-YE';
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 3;
+
+      rec.onresult = (event) => {
+        const parts: string[] = [];
+        for (let i = 0; i < (event.results?.length || 0); i++) {
+          const item = event.results[i];
+          if (item && item[0]?.transcript) {
+            parts.push(item[0].transcript);
+          }
+        }
+        const combined = parts.join(' ').trim();
+        if (combined) {
+          partialRef.current = combined;
+          setPartialText(combined);
+        }
+      };
+      rec.onerror = (ev) => {
+        if (opts?.previewOnly) return;
+        if (ev?.error === 'language-not-supported' && (opts?.lang || 'ar-YE') === 'ar-YE') {
+          stopBrowserRecognition();
+          startBrowserSpeech({ lang: 'ar-SA', previewOnly: false });
+          return;
+        }
+        if (ev?.error === 'no-speech') {
+          setVoiceError('لم يُسمع صوت واضح، تحدث بالقرب من الميكروفون ثم اضغط إرسال.');
+        } else if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
+          setVoiceError('يرجى السماح بصلاحية الميكروفون من إعدادات الهاتف.');
+        } else if (ev?.error && ev.error !== 'aborted') {
+          setVoiceError('تعذر تشغيل التعرف الصوتي الآن. يمكنك الكتابة مباشرة.');
+        }
+      };
+      rec.onend = () => {
+        // Do not auto-submit on silence pause; wait for explicit Send button!
+      };
+      rec.start();
+      recognitionRef.current = rec;
+      return true;
+    } catch {
+      return false;
+    }
+  }, [stopBrowserRecognition]);
+
+  const startRecordingTimer = useCallback(() => {
+    setRecordingSec(0);
+    if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+    recordTimerRef.current = window.setInterval(() => {
+      setRecordingSec((s) => s + 1);
+    }, 1000);
+  }, []);
+
+  const startHighAccuracyMediaRecorder = useCallback(async (): Promise<boolean> => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      cancelRecordingRef.current = false;
+      partialRef.current = '';
+      setPartialText('');
+
+      const preferredMime =
+        typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+          ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
+              MediaRecorder.isTypeSupported(m)
+            ) || ''
+          : '';
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const activeMime = (recorder.mimeType || preferredMime || 'audio/webm').split(';')[0];
+        stopAllAudioTracks();
+        stopBrowserRecognition();
+        setListening(false);
+        setRecordingSec(0);
+        const hint = partialRef.current.trim();
+        partialRef.current = '';
+        setPartialText('');
+
+        if (cancelRecordingRef.current) {
+          audioChunksRef.current = [];
+          return;
+        }
+        const blob = new Blob(audioChunksRef.current, { type: activeMime });
+        audioChunksRef.current = [];
+
+        if (blob.size < 250) {
+          if (hint) {
+            executeCommandRef.current(hint, { isVoice: true });
+          } else {
+            setVoiceError('التسجيل قصير جداً — اضغط الميكروفون وتحدث بوضوح ثم اضغط إرسال.');
+          }
+          return;
+        }
+
+        // Send recorded audio to Gemini transcription for highest Arabic/Yemeni accuracy when online!
+        const apiUrl = resolveSmartApiUrl();
+        if (isOnline && apiUrl && auth.currentUser) {
+          setProcessing(true);
+          setProcessingLabel('جارٍ تفريغ الصوت بدقة عالية...');
+          try {
+            const base64Audio = await blobToBase64(blob);
+            const aiRes = await askCloudSmartAccountant({
+              audioBase64: base64Audio,
+              audioMimeType: activeMime,
+              voiceHintText: hint,
+            });
+            setProcessing(false);
+            const finalTranscript = (aiRes?.transcribedText || hint).trim();
+            if (finalTranscript) {
+              executeCommandRef.current(finalTranscript, {
+                isVoice: true,
+                aiReplyFallback: aiRes?.reply,
+              });
+              return;
+            }
+            if (aiRes?.error) {
+              setVoiceError(aiRes.error);
+              return;
+            }
+          } catch {
+            setProcessing(false);
+          }
+        }
+
+        if (hint) {
+          executeCommandRef.current(hint, { isVoice: true });
+        } else {
+          setVoiceError('لم أتمكن من تفريغ الصوت بدون نت — فعّل «صوت بدون نت» أو اكتب الأمر مباشرة.');
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setListening(true);
+      startRecordingTimer();
+      // Run SpeechRecognition in parallel strictly for live streaming preview!
+      startBrowserSpeech({ lang: 'ar-YE', previewOnly: true });
+      return true;
+    } catch {
+      stopAllAudioTracks();
+      return false;
+    }
+  }, [askCloudSmartAccountant, isOnline, startBrowserSpeech, startRecordingTimer, stopAllAudioTracks, stopBrowserRecognition]);
+
+  // Android Native Voice callbacks (with automatic fallback to online AI recorder if pack missing!)
   useEffect(() => {
     if (!open || typeof window === 'undefined') return;
     const w = window as Window & {
@@ -951,92 +1690,140 @@ export function MobileSmartAccountantModal({
 
     w.__amhOnNativeVoicePartial = (partial: string) => {
       const clean = String(partial || '').trim();
+      partialRef.current = clean;
       setPartialText(clean);
-      if (clean) setInputText(clean);
     };
 
     w.__amhOnNativeVoiceResult = (bestText: string, errCode: string) => {
       setListening(false);
+      setRecordingSec(0);
       setPartialText('');
+      partialRef.current = '';
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
       if (errCode === 'cancelled') return;
       if (errCode === 'permission_needed') {
         setVoiceError('يرجى السماح بصلاحية الميكروفون ثم المحاولة مرة أخرى.');
-        setVoicePackMissing(false);
         return;
       }
-      if (errCode === 'offline_pack_missing') {
-        setVoicePackMissing(true);
-        setVoiceError('حزمة اللغة العربية بدون نت غير محملة بعد. اضغط «إعداد الصوت» لتحميلها مرة واحدة أو اكتب الأمر مباشرة.');
-        return;
-      }
-      if (errCode === 'unavailable') {
-        setVoicePackMissing(false);
-        setVoiceError('التعرف الصوتي غير متوفر على هذا الهاتف. يمكنك الكتابة مباشرة.');
+      if (errCode === 'offline_pack_missing' || errCode === 'unavailable') {
+        if (errCode === 'offline_pack_missing') setVoicePackMissing(true);
+        if (isOnline) {
+          void startHighAccuracyMediaRecorder();
+          return;
+        }
+        setVoiceError(
+          errCode === 'offline_pack_missing'
+            ? 'حزمة العربية بدون نت غير محملة — اضغط «إعداد الصوت» أو اتصل بالنت لاستخدام الصوت الذكي.'
+            : 'التعرف الصوتي غير متوفر على هذا الهاتف.'
+        );
         return;
       }
       if (errCode === 'busy') {
-        setVoiceError('الميكروفون مشغول لحظة، حاول الضغط مرة أخرى.');
+        setVoiceError('الميكروفون مشغول لحظة، حاول مرة أخرى.');
         return;
       }
       if (errCode === 'empty' || errCode === 'error' || !bestText?.trim()) {
-        setVoicePackMissing(false);
-        setVoiceError('لم يُلتقط صوت واضح، حاول التحدث مرة أخرى.');
+        setVoiceError('لم يُلتقط صوت واضح، اضغط الميكروفون وتحدث بالقرب من الهاتف.');
         return;
       }
       setVoiceError(null);
       setVoicePackMissing(false);
-      const transcript = bestText.trim();
-      setInputText(transcript);
-      executeCommandRef.current(transcript);
+      executeCommandRef.current(bestText.trim(), { isVoice: true });
     };
 
     return () => {
       w.__amhOnNativeVoiceResult = prevResult;
       w.__amhOnNativeVoicePartial = prevPartial;
     };
-  }, [open]);
+  }, [open, isOnline, startHighAccuracyMediaRecorder]);
 
-  const stopListening = useCallback(() => {
+  const stopVoiceAndSend = useCallback(() => {
+    cancelRecordingRef.current = false;
+    stopBrowserRecognition();
+    const nv = getNativeVoiceBridge();
+    if (nv && typeof nv.stopListening === 'function' && !mediaRecorderRef.current) {
+      try {
+        nv.stopListening();
+      } catch {
+        // ignore
+      }
+      setListening(false);
+      return;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+      mediaRecorderRef.current = null;
+      return;
+    }
+    // Pure SpeechRecognition mode
+    stopAllAudioTracks();
+    setListening(false);
+    setRecordingSec(0);
+    const transcript = partialRef.current.trim();
+    partialRef.current = '';
+    setPartialText('');
+    if (transcript) {
+      executeCommandRef.current(transcript, { isVoice: true });
+    }
+  }, [stopAllAudioTracks, stopBrowserRecognition]);
+
+  const cancelVoiceRecording = useCallback(() => {
+    cancelRecordingRef.current = true;
+    stopBrowserRecognition();
     const nv = getNativeVoiceBridge();
     if (nv && typeof nv.stopListening === 'function') {
       try {
         nv.stopListening();
       } catch {
-        // ignore stop error
+        // ignore
       }
     }
-    if (recognitionRef.current) {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
-        recognitionRef.current.stop();
+        mediaRecorderRef.current.stop();
       } catch {
-        // ignore stop error
+        // ignore
       }
-      recognitionRef.current = null;
     }
-    setListening(false);
+    mediaRecorderRef.current = null;
+    stopAllAudioTracks();
+    audioChunksRef.current = [];
+    partialRef.current = '';
     setPartialText('');
-  }, []);
+    setListening(false);
+    setRecordingSec(0);
+  }, [stopAllAudioTracks, stopBrowserRecognition]);
 
-  const startListening = useCallback(() => {
+  const startVoiceRecording = useCallback(async () => {
     setVoiceError(null);
     setVoicePackMissing(false);
+    partialRef.current = '';
     setPartialText('');
 
     if (listening) {
-      stopListening();
+      stopVoiceAndSend();
       return;
     }
 
-    // 1. Prefer Android Native SpeechRecognizer with on-device offline Arabic mode!
+    // Tier 1: High-accuracy AI voice (MediaRecorder + Gemini transcription) when online & not forced offline
+    const canUseCloudVoice = Boolean(isOnline && resolveSmartApiUrl() && auth.currentUser);
+    if (!offlineVoiceMode && canUseCloudVoice) {
+      const ok = await startHighAccuracyMediaRecorder();
+      if (ok) return;
+    }
+
+    // Tier 2: Android Native on-device Arabic voice (works 100% offline!)
     const nativeVoice = getNativeVoiceBridge();
     if (nativeVoice) {
       if (offlineVoiceMode && typeof nativeVoice.startOfflineListening === 'function') {
         try {
           setListening(true);
-          const started = nativeVoice.startOfflineListening('ar-YE');
-          if (started) return;
+          startRecordingTimer();
+          if (nativeVoice.startOfflineListening('ar-YE')) return;
           setListening(false);
-          return;
         } catch {
           setListening(false);
         }
@@ -1046,81 +1833,49 @@ export function MobileSmartAccountantModal({
           const avail = typeof nativeVoice.isAvailable === 'function' ? nativeVoice.isAvailable() : true;
           if (avail) {
             setListening(true);
-            const started = nativeVoice.startListening('ar-YE', offlineVoiceMode);
-            if (started) return;
+            startRecordingTimer();
+            if (nativeVoice.startListening('ar-YE', offlineVoiceMode)) return;
+            setListening(false);
           }
         } catch {
-          // Fall through to Web Speech API
+          setListening(false);
         }
       }
     }
 
-    // 2. Mobile browser fallback (Web Speech API)
-    const SpeechCtor = getBrowserSpeechRecognitionCtor();
-    if (!SpeechCtor) {
-      setVoiceError('المتصفح لا يدعم الصوت مباشرة. اكتب الأمر بالأسفل أو استخدم تطبيق Android.');
-      inputRef.current?.focus();
+    // Tier 3: Continuous browser SpeechRecognition fallback (no mid-sentence cutoff!)
+    if (startBrowserSpeech({ lang: 'ar-YE', previewOnly: false })) {
+      setListening(true);
+      startRecordingTimer();
       return;
     }
 
-    try {
-      const rec = new SpeechCtor();
-      rec.lang = 'ar-YE';
-      rec.continuous = false;
-      rec.interimResults = true;
-      rec.maxAlternatives = 3;
-
-      let latestFinal = '';
-      rec.onresult = (event) => {
-        let transcript = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const item = event.results[i];
-          if (item && item[0]?.transcript) {
-            transcript += item[0].transcript + ' ';
-          }
-        }
-        const clean = transcript.trim();
-        if (clean) {
-          latestFinal = clean;
-          setPartialText(clean);
-          setInputText(clean);
-        }
-      };
-      rec.onerror = (ev) => {
-        setListening(false);
-        setPartialText('');
-        recognitionRef.current = null;
-        if (ev?.error === 'no-speech') {
-          setVoiceError('لم يُسمع صوت، اضغط الميكروفون وتحدث بوضوح.');
-        } else if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
-          setVoiceError('يرجى السماح بصلاحية الميكروفون في إعدادات الهاتف.');
-        } else if (ev?.error === 'network') {
-          setVoiceError('في المتصفح يلزم اتصال نت. استخدم تطبيق Android للعمل بدون نت.');
-        } else if (ev?.error && ev.error !== 'aborted') {
-          setVoiceError('تعذر تشغيل التعرف الصوتي الآن. يمكنك كتابة الأمر مباشرة.');
-        }
-      };
-      rec.onend = () => {
-        setListening(false);
-        setPartialText('');
-        recognitionRef.current = null;
-        if (latestFinal.trim()) {
-          executeCommandRef.current(latestFinal.trim());
-        }
-      };
-
-      recognitionRef.current = rec;
-      setListening(true);
-      rec.start();
-    } catch {
-      setListening(false);
-      setVoiceError('تعذر بدء الميكروفون. اكتب الأمر مباشرة بالأسفل.');
+    // Last fallback: try MediaRecorder even if user was in offline mode
+    if (canUseCloudVoice && (await startHighAccuracyMediaRecorder())) {
+      return;
     }
-  }, [listening, offlineVoiceMode, stopListening]);
+
+    setVoiceError('الميكروفون أو التعرف الصوتي غير متاح الآن. اكتب رسالتك مباشرة بالأسفل.');
+    textareaRef.current?.focus();
+  }, [
+    isOnline,
+    listening,
+    offlineVoiceMode,
+    startBrowserSpeech,
+    startHighAccuracyMediaRecorder,
+    startRecordingTimer,
+    stopVoiceAndSend,
+  ]);
+
+  const resetChat = () => {
+    setMessages([]);
+    setDraftMessages({});
+    setVoiceError(null);
+    persistChatMessages([]);
+  };
 
   const handleRequestContacts = () => {
-    const requested = requestNativeContactsPermission();
-    if (requested) {
+    if (requestNativeContactsPermission()) {
       invalidatePhoneContactsCache();
       refreshContacts(true);
     }
@@ -1162,862 +1917,871 @@ export function MobileSmartAccountantModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[130] h-[100dvh] w-full bg-[#0B0D11] text-slate-100 flex flex-col overflow-hidden"
       dir="rtl"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="المحاسب الذكي"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="المحاسب الذكي الصوتي"
-        className="w-full sm:max-w-lg max-h-[92vh] bg-[#0B0D11] text-slate-100 rounded-t-3xl sm:rounded-3xl border border-[#D9B23B]/35 shadow-2xl flex flex-col overflow-hidden"
-      >
-        {/* Header */}
-        <div className="px-4 py-3 bg-[#12161E] border-b border-[#D9B23B]/20 space-y-2.5 shrink-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#9E7B1C] text-[#0B0D11] flex items-center justify-center shadow-lg shrink-0">
-                <Sparkles className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="font-black text-[15px] text-[#F3D26B] leading-tight truncate">
-                  المحاسب الذكي الصوتي
-                </h2>
-                <p className="text-[11px] text-slate-400 truncate">
-                  بدون نت · جدولة الرسائل · اتصال وواتساب وSMS
-                </p>
-              </div>
-            </div>
-
+      {/* Full-Screen Chat Header */}
+      <header className="shrink-0 bg-[#12161E] border-b border-[#D9B23B]/20 px-3 pt-[max(10px,env(safe-area-inset-top))] pb-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={onClose}
-              aria-label="إغلاق المحاسب الذكي"
-              className="w-10 h-10 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0 touch-manipulation"
+              aria-label="العودة للحسابات"
+              className="w-10 h-10 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0 touch-manipulation"
             >
-              <X className="w-5 h-5" />
+              <ArrowRight className="w-5 h-5" />
             </button>
+            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#9E7B1C] text-[#0B0D11] flex items-center justify-center shrink-0 shadow">
+              <Sparkles className="w-4.5 h-4.5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-black text-[15px] text-[#F3D26B] leading-tight truncate">
+                المحاسب الذكي
+              </h2>
+              <p className="text-[10.5px] text-slate-400 truncate flex items-center gap-1">
+                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                <span>{isOnline ? 'صوت ذكي عالي الدقة + بيانات حية' : 'وضع الأوفلاين (بيانات الهاتف)'}</span>
+              </p>
+            </div>
           </div>
 
-          {/* 2-Tab Switcher */}
-          <div className="grid grid-cols-2 gap-1.5 bg-[#0B0D11] p-1 rounded-xl border border-slate-800">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => setActiveTab('assistant')}
-              className={`min-h-[38px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
-                activeTab === 'assistant'
-                  ? 'bg-[#D9B23B] text-[#0B0D11]'
-                  : 'text-slate-300 hover:bg-slate-800/60'
+              onClick={() => setShowOptionsStrip((v) => !v)}
+              aria-label="إعدادات الصوت والاتصال"
+              className={`w-9 h-9 rounded-full border flex items-center justify-center touch-manipulation ${
+                showOptionsStrip
+                  ? 'bg-[#D9B23B]/20 border-[#D9B23B]/50 text-[#F3D26B]'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-300'
               }`}
             >
-              <Mic className="w-3.5 h-3.5" />
-              <span>الأوامر الصوتية</span>
+              <SlidersHorizontal className="w-4 h-4" />
             </button>
+            {messages.length > 0 && activeTab === 'chat' && (
+              <button
+                type="button"
+                onClick={resetChat}
+                aria-label="محادثة جديدة"
+                className="min-h-[36px] px-2.5 rounded-full bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 touch-manipulation"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>جديد</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Tab Switcher */}
+        <div className="grid grid-cols-2 gap-1.5 bg-[#0B0D11] p-1 rounded-xl border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setActiveTab('chat')}
+            className={`min-h-[34px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
+              activeTab === 'chat'
+                ? 'bg-[#D9B23B] text-[#0B0D11]'
+                : 'text-slate-300 hover:bg-slate-800/60'
+            }`}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>المحادثة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              refreshScheduledJobs();
+              setActiveTab('scheduled');
+            }}
+            className={`min-h-[34px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
+              activeTab === 'scheduled'
+                ? 'bg-[#D9B23B] text-[#0B0D11]'
+                : 'text-slate-300 hover:bg-slate-800/60'
+            }`}
+          >
+            <CalendarClock className="w-3.5 h-3.5" />
+            <span>المجدولة ({pendingScheduledCount})</span>
+          </button>
+        </div>
+
+        {/* Optional Collapsible Voice/Sync Strip */}
+        {showOptionsStrip && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setAutoExecute((v) => !v)}
+              className={`min-h-[32px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 touch-manipulation ${
+                autoExecute
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
+              }`}
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>تنفيذ مباشر: {autoExecute ? 'مفعّل' : 'متوقف'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOfflineVoiceMode((v) => !v)}
+              className={`min-h-[32px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 touch-manipulation ${
+                offlineVoiceMode
+                  ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
+              }`}
+              title={hasOnDeviceVoiceEngine ? 'محرك الصوت المحلي متاح' : 'يستخدم الصوت الذكي السحابي تلقائياً عند توفر الإنترنت'}
+            >
+              <WifiOff className="w-3.5 h-3.5" />
+              <span>صوت بدون نت: {offlineVoiceMode ? 'مفعّل' : 'تلقائي'}</span>
+            </button>
+            {canPickBrowserContacts && (
+              <button
+                type="button"
+                onClick={handlePickBrowserContacts}
+                disabled={browserPickBusy}
+                className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1 touch-manipulation"
+              >
+                {browserPickBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookUser className="w-3.5 h-3.5 text-[#D9B23B]" />}
+                <span>جهات</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
-                refreshScheduledJobs();
-                setActiveTab('scheduled');
+                invalidatePhoneContactsCache();
+                refreshContacts(true);
               }}
-              className={`min-h-[38px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
-                activeTab === 'scheduled'
-                  ? 'bg-[#D9B23B] text-[#0B0D11]'
-                  : 'text-slate-300 hover:bg-slate-800/60'
-              }`}
+              className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 inline-flex items-center gap-1 touch-manipulation"
             >
-              <CalendarClock className="w-3.5 h-3.5" />
-              <span>المجدولة ({pendingScheduledCount})</span>
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span className="font-mono-num">{phoneContacts.length}</span>
             </button>
           </div>
-        </div>
+        )}
+      </header>
 
-        {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5">
-          {activeTab === 'assistant' ? (
-            <>
-              {/* Contacts Permission Banner (Android APK) */}
-              {contactsBridgePresent && !contactsPermissionGranted && (
-                <div className="rounded-2xl bg-amber-500/12 border border-amber-400/35 p-3 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[12px] font-bold text-amber-200 flex items-center gap-1.5">
-                      <BookUser className="w-4 h-4 shrink-0" />
-                      <span>فعّل جهات الاتصال للوصول لأي شخص</span>
-                    </div>
-                    <p className="text-[11px] text-amber-100/75 mt-0.5 leading-snug">
-                      ليتمكن المحاسب الذكي من مراسلة أي شخص في هاتفك حتى لو لم يكن في النظام.
-                    </p>
+      {/* Main Content Area */}
+      {activeTab === 'chat' ? (
+        <>
+          <main className="flex-1 overflow-y-auto px-3.5 py-4 space-y-3.5">
+            {/* Permission Banners (only when needed) */}
+            {contactsBridgePresent && !contactsPermissionGranted && (
+              <div className="rounded-2xl bg-amber-500/12 border border-amber-400/35 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-bold text-amber-200 flex items-center gap-1.5">
+                    <BookUser className="w-4 h-4 shrink-0" />
+                    <span>فعّل جهات الاتصال للوصول لأي شخص</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleRequestContacts}
-                    className="min-h-[38px] px-3 rounded-xl bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11.5px] whitespace-nowrap shrink-0 touch-manipulation"
-                  >
-                    منح الإذن
-                  </button>
                 </div>
-              )}
-
-              {/* Exact Alarm Permission Hint (Android 12+) */}
-              {hasSchedulerBridge && !exactAlarmAllowed && (
-                <div className="rounded-2xl bg-sky-500/12 border border-sky-400/30 p-3 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[12px] font-bold text-sky-200 flex items-center gap-1.5">
-                      <BellRing className="w-4 h-4 shrink-0" />
-                      <span>تفعيل دقة موعد الجدولة</span>
-                    </div>
-                    <p className="text-[11px] text-sky-100/75 mt-0.5 leading-snug">
-                      اسمح بالمنبهات الدقيقة لتصل الرسالة المجدولة في الدقيقة المحددة تماماً.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleOpenExactAlarmSettings}
-                    className="min-h-[36px] px-2.5 rounded-xl bg-sky-400 text-[#0B0D11] font-extrabold text-[11px] whitespace-nowrap shrink-0 touch-manipulation"
-                  >
-                    تفعيل
-                  </button>
-                </div>
-              )}
-
-              {/* Voice Hero Area */}
-              <div className="rounded-2xl bg-gradient-to-b from-[#171C26] to-[#11151D] border border-[#D9B23B]/25 p-4 flex flex-col items-center text-center gap-3">
                 <button
                   type="button"
-                  onClick={startListening}
-                  aria-label={listening ? 'إيقاف الاستماع' : 'ابدأ الأمر الصوتي'}
-                  className={`relative w-20 h-20 rounded-full flex items-center justify-center transition-all touch-manipulation shadow-xl ${
-                    listening
-                      ? 'bg-emerald-500 text-white ring-8 ring-emerald-500/25 scale-105'
-                      : 'bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#A6811E] text-[#0B0D11] hover:scale-105 active:scale-95'
-                  }`}
+                  onClick={handleRequestContacts}
+                  className="min-h-[34px] px-3 rounded-xl bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11px] whitespace-nowrap shrink-0 touch-manipulation"
                 >
-                  {listening && (
-                    <span className="absolute inset-0 rounded-full border-2 border-emerald-300 animate-ping opacity-70" />
-                  )}
-                  {listening ? <MicOff className="w-8 h-8" /> : <Mic className="w-8 h-8" />}
+                  منح الإذن
                 </button>
+              </div>
+            )}
 
-                <div className="space-y-0.5">
-                  <div className="text-[13.5px] font-black text-white">
-                    {listening
-                      ? offlineVoiceMode
-                        ? 'جارٍ الاستماع بدون نت... تحدث الآن'
-                        : 'جارٍ الاستماع... تحدث الآن'
-                      : 'اضغط الميكروفون وتحدث بالأمر'}
+            {hasSchedulerBridge && !exactAlarmAllowed && (
+              <div className="rounded-2xl bg-sky-500/12 border border-sky-400/30 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0 text-[12px] font-bold text-sky-200 flex items-center gap-1.5">
+                  <BellRing className="w-4 h-4 shrink-0" />
+                  <span>فعّل المنبهات الدقيقة لوصول الرسائل المجدولة في وقتها</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenExactAlarmSettings}
+                  className="min-h-[34px] px-2.5 rounded-xl bg-sky-400 text-[#0B0D11] font-extrabold text-[11px] shrink-0 touch-manipulation"
+                >
+                  تفعيل
+                </button>
+              </div>
+            )}
+
+            {/* Empty Welcome Screen (Full-screen Chat style) */}
+            {messages.length === 0 ? (
+              <div className="pt-8 pb-4 space-y-6 max-w-md mx-auto">
+                <div className="text-center space-y-2">
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#9E7B1C] text-[#0B0D11] flex items-center justify-center mx-auto shadow-lg">
+                    <Sparkles className="w-7 h-7" />
                   </div>
-                  <p className="text-[11px] text-slate-400">
-                    {listening && partialText
-                      ? `«${partialText}»`
-                      : 'مثال: «أرسل لأحمد شمهان رسالة نصية بعد نص ساعة»'}
+                  <h3 className="text-xl font-black text-white">كيف أساعدك في حساباتك؟</h3>
+                  <p className="text-[12.5px] text-slate-400 leading-relaxed">
+                    اضغط الميكروفون بالأسفل وتحدث بحرية — سأفرّغ الصوت بدقة، وأجيب عن الأرصدة والديون، وأنفّذ الاتصال والواتساب والرسائل المجدولة.
                   </p>
                 </div>
 
-                {voiceError && (
-                  <div className="w-full rounded-xl bg-red-500/15 border border-red-400/35 px-3 py-2 text-[11.5px] text-red-200 font-semibold space-y-2">
-                    <div>{voiceError}</div>
-                    {voicePackMissing && (
-                      <button
-                        type="button"
-                        onClick={handleOpenOfflineVoiceSettings}
-                        className="min-h-[34px] px-3 rounded-lg bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11px] inline-flex items-center gap-1.5 touch-manipulation"
-                      >
-                        <Settings2 className="w-3.5 h-3.5" />
-                        <span>إعداد حزمة الصوت بدون نت</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Text Command Input */}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    executeCommand(inputText);
-                  }}
-                  className="w-full flex items-center gap-1.5"
-                >
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    value={inputText}
-                    onChange={(e) => setInputText(e.target.value)}
-                    placeholder="اكتب أمراً أو وقت جدولة (بعد ساعة، بعد نص ساعة...)"
-                    className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl bg-[#0B0D11] border border-slate-700 focus:border-[#D9B23B] focus:outline-none text-[12.5px] text-slate-100 placeholder:text-slate-500"
-                  />
-                  {inputText.trim() && (
+                <div className="grid grid-cols-2 gap-2">
+                  {quickExamples.map((ex) => (
                     <button
+                      key={ex.label}
                       type="button"
-                      onClick={() => {
-                        setInputText('');
-                        setFeedback(null);
-                      }}
-                      aria-label="مسح النص"
-                      className="w-10 h-11 rounded-xl bg-slate-800 text-slate-300 flex items-center justify-center shrink-0 touch-manipulation"
+                      onClick={() => executeCommand(ex.cmd)}
+                      className="min-h-[44px] px-3 py-2.5 rounded-2xl bg-[#151A24] hover:bg-[#1E2533] border border-slate-700/80 text-[12px] font-bold text-slate-100 text-right leading-snug touch-manipulation"
                     >
-                      <X className="w-4 h-4" />
+                      {ex.label}
                     </button>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={!inputText.trim()}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-[#D9B23B] disabled:opacity-40 text-[#0B0D11] font-black text-[12px] inline-flex items-center gap-1 shrink-0 touch-manipulation"
-                  >
-                    <Send className="w-4 h-4" />
-                    <span>تنفيذ</span>
-                  </button>
-                </form>
-
-                {/* Toggles Row: Offline Voice + Auto Execute + Contacts */}
-                <div className="w-full flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setOfflineVoiceMode((v) => !v)}
-                    className={`min-h-[34px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 transition-colors touch-manipulation ${
-                      offlineVoiceMode
-                        ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
-                        : 'bg-slate-800/80 border-slate-700 text-slate-400'
-                    }`}
-                    title={
-                      hasOnDeviceVoiceEngine
-                        ? 'محرك الصوت المحلي على الجهاز متاح'
-                        : 'يفضّل الوضع بدون نت عند توفر حزمة اللغة العربية'
-                    }
-                  >
-                    <WifiOff className="w-3.5 h-3.5" />
-                    <span>صوت بدون نت: {offlineVoiceMode ? 'مفعّل' : 'متوقف'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setAutoExecute((v) => !v)}
-                    className={`min-h-[34px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 transition-colors touch-manipulation ${
-                      autoExecute
-                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
-                        : 'bg-slate-800/80 border-slate-700 text-slate-400'
-                    }`}
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    <span>تنفيذ مباشر: {autoExecute ? 'مفعّل' : 'متوقف'}</span>
-                  </button>
-
-                  <div className="flex items-center gap-1 text-slate-400">
-                    {canPickBrowserContacts && (
-                      <button
-                        type="button"
-                        onClick={handlePickBrowserContacts}
-                        disabled={browserPickBusy}
-                        className="min-h-[34px] px-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1 touch-manipulation"
-                      >
-                        {browserPickBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <BookUser className="w-3.5 h-3.5 text-[#D9B23B]" />
-                        )}
-                        <span>جهات</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        invalidatePhoneContactsCache();
-                        refreshContacts(true);
-                      }}
-                      title="تحديث جهات الاتصال"
-                      className="min-h-[34px] px-2 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-300 inline-flex items-center gap-1 touch-manipulation"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span className="font-mono-num">{phoneContacts.length}</span>
-                    </button>
-                  </div>
+                  ))}
                 </div>
               </div>
+            ) : (
+              /* Conversation Messages Stream */
+              <div className="space-y-3.5 max-w-2xl mx-auto">
+                {messages.map((msg) => {
+                  const isUser = msg.role === 'user';
+                  const fb = msg.feedback;
+                  const activeDraft = fb ? (draftMessages[fb.id] ?? fb.draftMessage) : '';
 
-              {/* Quick Example Buttons */}
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_EXAMPLES.map((ex) => (
-                  <button
-                    key={ex}
-                    type="button"
-                    onClick={() => {
-                      setInputText(ex);
-                      executeCommand(ex);
-                    }}
-                    className="min-h-[34px] px-2.5 rounded-xl bg-[#161B24] hover:bg-[#1E2531] border border-slate-700/80 text-[11px] font-bold text-slate-200 touch-manipulation"
-                  >
-                    {ex}
-                  </button>
-                ))}
-              </div>
-
-              {/* Active Result / Feedback Panel */}
-              {feedback && (
-                <div className="space-y-3 rounded-2xl bg-[#141923] border border-[#D9B23B]/30 p-3.5">
-                  <div className="flex items-start gap-2.5">
+                  return (
                     <div
-                      className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
-                        feedback.tone === 'success'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : feedback.tone === 'warning'
-                          ? 'bg-amber-500/20 text-amber-300'
-                          : feedback.tone === 'error'
-                          ? 'bg-red-500/20 text-red-300'
-                          : 'bg-[#D9B23B]/20 text-[#F3D26B]'
-                      }`}
+                      key={msg.id}
+                      className={`flex ${isUser ? 'justify-start' : 'justify-end'}`}
                     >
-                      {feedback.tone === 'success' ? (
-                        <CheckCircle2 className="w-4 h-4" />
-                      ) : feedback.command.intent === 'summary' ? (
-                        feedback.command.summaryKind === 'cashboxes' ? (
-                          <Wallet className="w-4 h-4" />
-                        ) : (
-                          <TrendingUp className="w-4 h-4" />
-                        )
-                      ) : (
-                        <UserCheck className="w-4 h-4" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="font-black text-[13.5px] text-white leading-snug">
-                        {feedback.statusTitle}
-                      </div>
-                      {feedback.statusSubtitle && (
-                        <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                          {feedback.statusSubtitle}
-                        </p>
-                      )}
-                      {feedback.scheduledJobId && (
-                        <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              refreshScheduledJobs();
-                              setActiveTab('scheduled');
-                            }}
-                            className="min-h-[32px] px-2.5 rounded-lg bg-[#D9B23B]/20 border border-[#D9B23B]/45 text-[#F3D26B] font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
-                          >
-                            <CalendarClock className="w-3.5 h-3.5" />
-                            <span>عرض المجدولة</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              cancelScheduledMobileMessage(feedback.scheduledJobId!);
-                              refreshScheduledJobs();
-                              setFeedback((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      tone: 'info',
-                                      statusTitle: 'تم إلغاء الرسالة المجدولة',
-                                      statusSubtitle: undefined,
-                                      scheduledJobId: undefined,
-                                    }
-                                  : prev
-                              );
-                            }}
-                            className="min-h-[32px] px-2.5 rounded-lg bg-red-500/15 border border-red-400/35 text-red-200 font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>إلغاء الجدولة</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Message Composer + Quick Schedule Presets */}
-                  {feedback.matches.length > 0 && (
-                    <div className="space-y-2 border-t border-slate-800 pt-2.5">
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold">
-                        <span>نص الرسالة (للإرسال الفوري أو الجدولة):</span>
-                        {feedback.matches[0]?.party && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const p = feedback.matches[0].party;
-                              if (!p) return;
-                              try {
-                                setDraftMessage(buildCustomerReminderMsg(p, true));
-                              } catch {
-                                // ignore
-                              }
-                            }}
-                            className="text-[#F3D26B] hover:underline font-bold"
-                          >
-                            تعبئة تذكير الحساب
-                          </button>
-                        )}
-                      </div>
-                      <textarea
-                        value={draftMessage}
-                        onChange={(e) => setDraftMessage(e.target.value)}
-                        rows={2}
-                        placeholder="اكتب نص الرسالة..."
-                        className="w-full rounded-xl bg-[#0B0D11] border border-slate-700 focus:border-[#D9B23B] focus:outline-none p-2.5 text-[12px] text-slate-100 leading-relaxed resize-none"
-                      />
-
-                      {/* Schedule Time Selector */}
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                          <span className="inline-flex items-center gap-1 font-bold text-[#F3D26B]">
-                            <Clock className="w-3.5 h-3.5" />
-                            <span>موعد الجدولة:</span>
-                          </span>
-                          <span className="font-mono-num text-slate-200 font-bold">
-                            {formatScheduleDateTime(selectedScheduleMs)}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {SCHEDULE_PRESETS.map((preset) => (
-                            <button
-                              key={preset.key}
-                              type="button"
-                              onClick={() => {
-                                setSchedulePresetKey(preset.key);
-                                setCustomDateTimeOpen(false);
-                                setSelectedScheduleMs(Date.now() + preset.ms);
-                              }}
-                              className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold touch-manipulation ${
-                                schedulePresetKey === preset.key
-                                  ? 'bg-[#D9B23B] text-[#0B0D11] border-[#D9B23B]'
-                                  : 'bg-[#0B0D11] text-slate-300 border-slate-700'
+                      <div
+                        className={`max-w-[92%] space-y-2.5 ${
+                          isUser
+                            ? 'rounded-2xl rounded-tr-sm bg-[#1E2634] border border-[#D9B23B]/35 px-3.5 py-2.5 text-slate-100'
+                            : 'w-full rounded-2xl rounded-tl-sm bg-[#141923] border border-slate-800 px-3.5 py-3 text-slate-100'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          {!isUser && (
+                            <div
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                                msg.tone === 'success'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : msg.tone === 'warning'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : msg.tone === 'error'
+                                  ? 'bg-red-500/20 text-red-300'
+                                  : 'bg-[#D9B23B]/20 text-[#F3D26B]'
                               }`}
                             >
-                              {preset.label}
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSchedulePresetKey('custom');
-                              setCustomDateTimeOpen((v) => !v);
-                            }}
-                            className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold touch-manipulation ${
-                              schedulePresetKey === 'custom'
-                                ? 'bg-[#D9B23B] text-[#0B0D11] border-[#D9B23B]'
-                                : 'bg-[#0B0D11] text-slate-300 border-slate-700'
-                            }`}
-                          >
-                            وقت مخصص
-                          </button>
-                        </div>
-                        {customDateTimeOpen && (
-                          <input
-                            type="datetime-local"
-                            dir="ltr"
-                            value={toDatetimeLocalValue(selectedScheduleMs)}
-                            onChange={(e) => {
-                              const parsedMs = new Date(e.target.value).getTime();
-                              if (!Number.isNaN(parsedMs)) {
-                                setSelectedScheduleMs(parsedMs);
-                              }
-                            }}
-                            className="w-full min-h-[38px] px-3 rounded-xl bg-[#0B0D11] border border-[#D9B23B]/45 text-[12px] text-slate-100"
-                          />
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Matched Contacts (ERP + Phone Contacts) */}
-                  {feedback.matches.length > 0 && (
-                    <div className="space-y-2">
-                      {feedback.matches.map((m) => {
-                        const partySummaries = m.party
-                          ? (partyMultiCurrencyMap.get(m.party.id)?.currencySummaries || []).filter(
-                              (s) => Math.abs(s.closingBalance) > 0.009
-                            )
-                          : [];
-                        return (
-                          <div
-                            key={m.id}
-                            className="rounded-xl bg-[#0D1118] border border-slate-700/80 p-3 space-y-2"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="font-bold text-[13.5px] text-white leading-snug break-words">
-                                  {m.name}
-                                </div>
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 mt-0.5">
-                                  <span
-                                    className={
-                                      m.source === 'erp'
-                                        ? 'font-bold text-[#F3D26B]'
-                                        : 'font-bold text-sky-300'
-                                    }
-                                  >
-                                    {m.sourceLabel}
-                                  </span>
-                                  <span dir="ltr" className="font-mono-num">
-                                    {m.phone || 'بدون رقم'}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-
-                            {partySummaries.length > 0 && (
-                              <div className="flex flex-wrap gap-2 text-[11px] font-mono-num border-t border-slate-800 pt-1.5">
-                                {partySummaries.map((s) => (
-                                  <span
-                                    key={s.currency}
-                                    dir="ltr"
-                                    className={
-                                      s.closingBalance > 0
-                                        ? 'font-bold text-red-400'
-                                        : 'font-bold text-emerald-400'
-                                    }
-                                  >
-                                    {formatMoney(Math.abs(s.closingBalance), s.currency)}{' '}
-                                    {s.closingBalance > 0 ? '(عليه)' : '(له)'}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-
-                            {/* Instant Actions */}
-                            <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                              <button
-                                type="button"
-                                disabled={!m.phone}
-                                onClick={() => runDirectAction('call', m.phone, m.name, '')}
-                                className="min-h-[38px] rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-400/35 text-sky-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
-                              >
-                                <PhoneCall className="w-3.5 h-3.5" />
-                                <span>اتصال</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={!m.phone}
-                                onClick={() => {
-                                  const msg =
-                                    draftMessage.trim() ||
-                                    (m.party
-                                      ? getPreferredMessageForMatch(
-                                          m,
-                                          feedback.command,
-                                          partyMultiCurrencyMap,
-                                          buildCustomerReminderMsg
-                                        )
-                                      : '');
-                                  runDirectAction('whatsapp', m.phone, m.name, msg);
-                                }}
-                                className="min-h-[38px] rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-400/35 text-emerald-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5" />
-                                <span>واتساب</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={!m.phone}
-                                onClick={() => {
-                                  const msg =
-                                    draftMessage.trim() ||
-                                    (m.party
-                                      ? getPreferredMessageForMatch(
-                                          m,
-                                          feedback.command,
-                                          partyMultiCurrencyMap,
-                                          buildCustomerReminderMsg
-                                        )
-                                      : '');
-                                  runDirectAction('sms', m.phone, m.name, msg);
-                                }}
-                                className="min-h-[38px] rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
-                              >
-                                <MessageSquare className="w-3.5 h-3.5" />
-                                <span>SMS</span>
-                              </button>
-                            </div>
-
-                            {/* Schedule Actions */}
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <button
-                                type="button"
-                                disabled={!m.phone}
-                                onClick={() => {
-                                  const msg =
-                                    draftMessage.trim() ||
-                                    (m.party ? buildCustomerReminderMsg(m.party, true) : '');
-                                  handleScheduleForMatch(m, 'sms', msg);
-                                }}
-                                className="min-h-[36px] rounded-xl bg-[#D9B23B]/15 hover:bg-[#D9B23B]/25 border border-[#D9B23B]/45 text-[#F3D26B] font-bold text-[11px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
-                              >
-                                <CalendarClock className="w-3.5 h-3.5" />
-                                <span>جدولة SMS</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={!m.phone}
-                                onClick={() => {
-                                  const msg =
-                                    draftMessage.trim() ||
-                                    (m.party ? buildCustomerReminderMsg(m.party, true) : '');
-                                  handleScheduleForMatch(m, preferredWhatsAppApp, msg);
-                                }}
-                                className="min-h-[36px] rounded-xl bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 font-bold text-[11px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
-                              >
-                                <CalendarClock className="w-3.5 h-3.5" />
-                                <span>جدولة واتساب</span>
-                              </button>
-                            </div>
-
-                            {m.party && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onClose();
-                                  onOpenStatementModal(m.party!);
-                                }}
-                                className="w-full min-h-[34px] rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-slate-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1.5 touch-manipulation"
-                              >
-                                <BookOpen className="w-3.5 h-3.5 text-[#F3D26B]" />
-                                <span>عرض كشف الحساب</span>
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Read-only Accounting Summary Rows */}
-                  {feedback.summaryRows && feedback.summaryRows.length > 0 && (
-                    <div className="space-y-2">
-                      {feedback.summaryRows.map((row, idx) => (
-                        <div
-                          key={`${row.title}-${idx}`}
-                          className="rounded-xl bg-[#0D1118] border border-slate-700/80 p-3 space-y-1.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="font-bold text-[13px] text-white">{row.title}</div>
-                              {row.subtitle && (
-                                <div className="text-[10.5px] text-slate-400 font-mono-num" dir="ltr">
-                                  {row.subtitle}
-                                </div>
+                              {msg.tone === 'success' ? (
+                                <CheckCircle2 className="w-4 h-4" />
+                              ) : fb?.command.intent === 'summary' ? (
+                                fb.command.summaryKind === 'cashboxes' ? (
+                                  <Wallet className="w-4 h-4" />
+                                ) : (
+                                  <TrendingUp className="w-4 h-4" />
+                                )
+                              ) : fb?.matches?.length ? (
+                                <UserCheck className="w-4 h-4" />
+                              ) : (
+                                <Sparkles className="w-3.5 h-3.5" />
                               )}
                             </div>
-                            {row.party && (
-                              <div className="flex items-center gap-1 shrink-0">
-                                {row.party.phone && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      aria-label={`اتصال بـ ${row.party.name}`}
-                                      onClick={() =>
-                                        runDirectAction('call', row.party!.phone || '', row.party!.name, '')
-                                      }
-                                      className="w-8 h-8 rounded-lg bg-sky-600/20 border border-sky-400/30 text-sky-200 flex items-center justify-center touch-manipulation"
-                                    >
-                                      <PhoneCall className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label={`واتساب لـ ${row.party.name}`}
-                                      onClick={() =>
-                                        runDirectAction(
-                                          'whatsapp',
-                                          row.party!.phone || '',
-                                          row.party!.name,
-                                          buildCustomerReminderMsg(row.party!, true)
-                                        )
-                                      }
-                                      className="w-8 h-8 rounded-lg bg-emerald-600/20 border border-emerald-400/30 text-emerald-200 flex items-center justify-center touch-manipulation"
-                                    >
-                                      <MessageCircle className="w-3.5 h-3.5" />
-                                    </button>
-                                  </>
-                                )}
-                                <button
-                                  type="button"
-                                  aria-label={`كشف حساب ${row.party.name}`}
-                                  onClick={() => {
-                                    onClose();
-                                    onOpenStatementModal(row.party!);
-                                  }}
-                                  className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-[#F3D26B] flex items-center justify-center touch-manipulation"
-                                >
-                                  <BookOpen className="w-3.5 h-3.5" />
-                                </button>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words font-medium flex items-start gap-1.5">
+                              {isUser && msg.isVoice && (
+                                <Mic className="w-3.5 h-3.5 text-[#F3D26B] shrink-0 mt-1" />
+                              )}
+                              <span>{msg.text}</span>
+                            </div>
+                            {fb?.statusSubtitle && (
+                              <p className="text-[11px] text-slate-400 mt-0.5">{fb.statusSubtitle}</p>
+                            )}
+                            {msg.timestamp && (
+                              <div className="text-[10px] text-slate-500 mt-1 font-mono-num">
+                                {msg.timestamp}
                               </div>
                             )}
                           </div>
-                          <div className="space-y-1 border-t border-slate-800 pt-1.5">
-                            {row.values.map((v, vi) => (
-                              <div
-                                key={`${v.label}-${vi}`}
-                                className="flex items-center justify-between gap-2 text-[12px]"
-                              >
-                                <span className="text-slate-400">{v.label}</span>
-                                <span
-                                  dir="ltr"
-                                  className={`font-mono-num font-bold ${
-                                    v.tone === 'debit'
-                                      ? 'text-red-400'
-                                      : v.tone === 'credit'
-                                      ? 'text-emerald-400'
-                                      : 'text-slate-200'
+                        </div>
+
+                        {/* Scheduled Job Cancel Shortcut */}
+                        {fb?.scheduledJobId && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                refreshScheduledJobs();
+                                setActiveTab('scheduled');
+                              }}
+                              className="min-h-[34px] px-3 rounded-lg bg-[#D9B23B]/20 border border-[#D9B23B]/45 text-[#F3D26B] font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
+                            >
+                              <CalendarClock className="w-3.5 h-3.5" />
+                              <span>عرض المجدولة</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                cancelScheduledMobileMessage(fb.scheduledJobId!);
+                                refreshScheduledJobs();
+                                appendMessage({
+                                  id: `ast_${Date.now()}`,
+                                  role: 'assistant',
+                                  tone: 'info',
+                                  timestamp: nowTimeLabel(),
+                                  text: 'تم إلغاء الرسالة المجدولة.',
+                                });
+                              }}
+                              className="min-h-[34px] px-3 rounded-lg bg-red-500/15 border border-red-400/35 text-red-200 font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>إلغاء الجدولة</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Interactive Contacts Inside Chat Bubble */}
+                        {fb && fb.matches.length > 0 && (
+                          <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                            <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold">
+                              <span>نص الرسالة:</span>
+                              {fb.matches[0]?.party && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const p = fb.matches[0].party;
+                                    if (!p) return;
+                                    try {
+                                      setDraftMessages((prev) => ({
+                                        ...prev,
+                                        [fb.id]: buildCustomerReminderMsg(p, true),
+                                      }));
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }}
+                                  className="text-[#F3D26B] font-bold"
+                                >
+                                  تعبئة تذكير الحساب
+                                </button>
+                              )}
+                            </div>
+                            <textarea
+                              value={activeDraft}
+                              onChange={(e) =>
+                                setDraftMessages((prev) => ({ ...prev, [fb.id]: e.target.value }))
+                              }
+                              rows={2}
+                              placeholder="اكتب نص الرسالة..."
+                              className="w-full rounded-xl bg-[#0B0D11] border border-slate-700 focus:border-[#D9B23B] focus:outline-none p-2.5 text-[12px] text-slate-100 leading-relaxed resize-none"
+                            />
+
+                            {/* Schedule Preset Row */}
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                              <span className="inline-flex items-center gap-1 text-[#F3D26B] font-bold">
+                                <Clock className="w-3.5 h-3.5" />
+                                {formatScheduleDateTime(selectedScheduleMs)}
+                              </span>
+                              {SCHEDULE_PRESETS.map((preset) => (
+                                <button
+                                  key={preset.key}
+                                  type="button"
+                                  onClick={() => {
+                                    setSchedulePresetKey(preset.key);
+                                    setCustomDateTimeOpen(false);
+                                    setSelectedScheduleMs(Date.now() + preset.ms);
+                                  }}
+                                  className={`min-h-[30px] px-2 rounded-lg border font-bold touch-manipulation ${
+                                    schedulePresetKey === preset.key
+                                      ? 'bg-[#D9B23B] text-[#0B0D11] border-[#D9B23B]'
+                                      : 'bg-[#0B0D11] text-slate-300 border-slate-700'
                                   }`}
                                 >
-                                  {v.amount}
-                                </span>
+                                  {preset.label}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSchedulePresetKey('custom');
+                                  setCustomDateTimeOpen((v) => !v);
+                                }}
+                                className="min-h-[30px] px-2 rounded-lg border border-slate-700 text-slate-300 font-bold touch-manipulation"
+                              >
+                                مخصص
+                              </button>
+                            </div>
+                            {customDateTimeOpen && (
+                              <input
+                                type="datetime-local"
+                                dir="ltr"
+                                value={toDatetimeLocalValue(selectedScheduleMs)}
+                                onChange={(e) => {
+                                  const parsedMs = new Date(e.target.value).getTime();
+                                  if (!Number.isNaN(parsedMs)) setSelectedScheduleMs(parsedMs);
+                                }}
+                                className="w-full min-h-[38px] px-3 rounded-xl bg-[#0B0D11] border border-[#D9B23B]/45 text-[12px] text-slate-100"
+                              />
+                            )}
+
+                            {fb.matches.map((m) => {
+                              const partySummaries = m.party
+                                ? (partyMultiCurrencyMap.get(m.party.id)?.currencySummaries || []).filter(
+                                    (s) => Math.abs(s.closingBalance) > 0.009
+                                  )
+                                : [];
+                              return (
+                                <div
+                                  key={m.id}
+                                  className="rounded-xl bg-[#0D1118] border border-slate-700/80 p-3 space-y-2"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-[13.5px] text-white break-words">{m.name}</div>
+                                    <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-400">
+                                      <span className={m.source === 'erp' ? 'font-bold text-[#F3D26B]' : 'font-bold text-sky-300'}>
+                                        {m.sourceLabel}
+                                      </span>
+                                      <span dir="ltr" className="font-mono-num">{m.phone || 'بدون رقم'}</span>
+                                    </div>
+                                  </div>
+
+                                  {partySummaries.length > 0 && (
+                                    <div className="flex flex-wrap gap-2 text-[11.5px] font-mono-num border-t border-slate-800 pt-1.5">
+                                      {partySummaries.map((s) => (
+                                        <span
+                                          key={s.currency}
+                                          dir="ltr"
+                                          className={s.closingBalance > 0 ? 'font-bold text-red-400' : 'font-bold text-emerald-400'}
+                                        >
+                                          {formatMoney(Math.abs(s.closingBalance), s.currency)}{' '}
+                                          {s.closingBalance > 0 ? '(عليه)' : '(له)'}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  <div className="grid grid-cols-3 gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!m.phone}
+                                      onClick={() => runDirectAction('call', m.phone, m.name, '')}
+                                      className="min-h-[38px] rounded-xl bg-sky-600/20 border border-sky-400/35 text-sky-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
+                                    >
+                                      <PhoneCall className="w-3.5 h-3.5" />
+                                      <span>اتصال</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!m.phone}
+                                      onClick={() => {
+                                        const msg = activeDraft.trim() || (m.party ? buildCustomerReminderMsg(m.party, true) : '');
+                                        runDirectAction('whatsapp', m.phone, m.name, msg);
+                                      }}
+                                      className="min-h-[38px] rounded-xl bg-emerald-600/20 border border-emerald-400/35 text-emerald-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5" />
+                                      <span>واتساب</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!m.phone}
+                                      onClick={() => {
+                                        const msg = activeDraft.trim() || (m.party ? buildCustomerReminderMsg(m.party, true) : '');
+                                        runDirectAction('sms', m.phone, m.name, msg);
+                                      }}
+                                      className="min-h-[38px] rounded-xl bg-amber-500/20 border border-amber-400/35 text-amber-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
+                                    >
+                                      <MessageSquare className="w-3.5 h-3.5" />
+                                      <span>SMS</span>
+                                    </button>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!m.phone}
+                                      onClick={() => {
+                                        const msg = activeDraft.trim() || (m.party ? buildCustomerReminderMsg(m.party, true) : '');
+                                        handleScheduleForMatch(m, 'sms', msg);
+                                      }}
+                                      className="min-h-[36px] rounded-xl bg-[#D9B23B]/15 border border-[#D9B23B]/45 text-[#F3D26B] font-bold text-[11px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
+                                    >
+                                      <CalendarClock className="w-3.5 h-3.5" />
+                                      <span>جدولة SMS</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!m.phone}
+                                      onClick={() => {
+                                        const msg = activeDraft.trim() || (m.party ? buildCustomerReminderMsg(m.party, true) : '');
+                                        handleScheduleForMatch(m, preferredWhatsAppApp, msg);
+                                      }}
+                                      className="min-h-[36px] rounded-xl bg-emerald-500/12 border border-emerald-400/35 text-emerald-200 font-bold text-[11px] inline-flex items-center justify-center gap-1 disabled:opacity-40 touch-manipulation"
+                                    >
+                                      <CalendarClock className="w-3.5 h-3.5" />
+                                      <span>جدولة واتساب</span>
+                                    </button>
+                                  </div>
+
+                                  {m.party && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onClose();
+                                        onOpenStatementModal(m.party!);
+                                      }}
+                                      className="w-full min-h-[36px] rounded-xl bg-slate-800/80 border border-slate-700 text-slate-200 font-bold text-[11.5px] inline-flex items-center justify-center gap-1.5 touch-manipulation"
+                                    >
+                                      <BookOpen className="w-3.5 h-3.5 text-[#F3D26B]" />
+                                      <span>عرض كشف الحساب</span>
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Summary Rows Inside Chat Bubble */}
+                        {fb?.summaryRows && fb.summaryRows.length > 0 && (
+                          <div className="space-y-2 border-t border-slate-800 pt-2">
+                            {fb.summaryRows.map((row, idx) => (
+                              <div
+                                key={`${row.title}-${idx}`}
+                                className="rounded-xl bg-[#0D1118] border border-slate-700/70 p-2.5 space-y-1.5"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-[12.5px] text-white">{row.title}</div>
+                                    {row.subtitle && (
+                                      <div className="text-[10.5px] text-slate-400 font-mono-num" dir="ltr">
+                                        {row.subtitle}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {row.party && (
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {row.party.phone && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            aria-label={`اتصال بـ ${row.party.name}`}
+                                            onClick={() => runDirectAction('call', row.party!.phone || '', row.party!.name, '')}
+                                            className="w-8 h-8 rounded-lg bg-sky-600/20 border border-sky-400/30 text-sky-200 flex items-center justify-center touch-manipulation"
+                                          >
+                                            <PhoneCall className="w-3.5 h-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            aria-label={`واتساب لـ ${row.party.name}`}
+                                            onClick={() =>
+                                              runDirectAction(
+                                                'whatsapp',
+                                                row.party!.phone || '',
+                                                row.party!.name,
+                                                buildCustomerReminderMsg(row.party!, true)
+                                              )
+                                            }
+                                            className="w-8 h-8 rounded-lg bg-emerald-600/20 border border-emerald-400/30 text-emerald-200 flex items-center justify-center touch-manipulation"
+                                          >
+                                            <MessageCircle className="w-3.5 h-3.5" />
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        aria-label={`كشف حساب ${row.party.name}`}
+                                        onClick={() => {
+                                          onClose();
+                                          onOpenStatementModal(row.party!);
+                                        }}
+                                        className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-[#F3D26B] flex items-center justify-center touch-manipulation"
+                                      >
+                                        <BookOpen className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="space-y-1 border-t border-slate-800 pt-1">
+                                  {row.values.map((v, vi) => (
+                                    <div key={`${v.label}-${vi}`} className="flex items-center justify-between gap-2 text-[12px]">
+                                      <span className="text-slate-400">{v.label}</span>
+                                      <span
+                                        dir="ltr"
+                                        className={`font-mono-num font-bold ${
+                                          v.tone === 'debit'
+                                            ? 'text-red-400'
+                                            : v.tone === 'credit'
+                                            ? 'text-emerald-400'
+                                            : 'text-slate-200'
+                                        }`}
+                                      >
+                                        {v.amount}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
                               </div>
                             ))}
                           </div>
-                        </div>
-                      ))}
+                        )}
+                      </div>
                     </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Processing Indicator Bubble */}
+            {processing && (
+              <div className="flex justify-end max-w-2xl mx-auto">
+                <div className="rounded-2xl bg-[#141923] border border-[#D9B23B]/30 px-3.5 py-2.5 text-[12.5px] text-[#F3D26B] font-bold inline-flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{processingLabel}</span>
+                </div>
+              </div>
+            )}
+
+            <div ref={scrollEndRef} />
+          </main>
+
+          {/* Fixed Bottom Composer Bar (Chat Style) */}
+          <footer className="shrink-0 bg-[#12161E] border-t border-slate-800 px-3 pt-2.5 pb-[max(12px,env(safe-area-inset-bottom))] space-y-2">
+            {voiceError && (
+              <div className="rounded-xl bg-red-500/15 border border-red-400/35 px-3 py-2 text-[11.5px] text-red-200 font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span>{voiceError}</span>
+                <div className="flex items-center gap-1.5">
+                  {voicePackMissing && (
+                    <button
+                      type="button"
+                      onClick={handleOpenOfflineVoiceSettings}
+                      className="min-h-[30px] px-2.5 rounded-lg bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11px] inline-flex items-center gap-1 touch-manipulation"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                      <span>إعداد الصوت</span>
+                    </button>
                   )}
-                </div>
-              )}
-            </>
-          ) : (
-            /* Scheduled Messages Tab */
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-[13.5px] font-black text-white">
-                    الرسائل المجدولة ({pendingScheduledCount} قيد الانتظار)
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    {hasSchedulerBridge
-                      ? 'SMS تُرسل تلقائياً في الخلفية بدون فتح التطبيق، وواتساب يظهر بتنبيه مباشر.'
-                      : 'داخل المتصفح تعمل أثناء فتح التطبيق فقط. داخل APK تعمل حتى والشاشة مغلقة.'}
-                  </p>
-                </div>
-                {scheduledJobs.some((j) => j.status !== 'pending') && (
                   <button
                     type="button"
-                    onClick={() => {
-                      clearCompletedScheduledMessages();
-                      refreshScheduledJobs();
-                    }}
-                    className="min-h-[34px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold whitespace-nowrap shrink-0 touch-manipulation"
+                    onClick={() => setVoiceError(null)}
+                    aria-label="إغلاق التنبيه"
+                    className="p-1 text-red-300"
                   >
-                    مسح المكتملة
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {listening ? (
+              /* Live Voice Recording Strip */
+              <div className="rounded-2xl bg-rose-500/15 border border-rose-400/45 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+                <div className="min-w-0 flex items-center gap-2.5 flex-1">
+                  <span className="relative flex h-3.5 w-3.5 shrink-0">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-rose-500" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-black text-rose-100 flex items-center gap-2">
+                      <span>جارٍ الاستماع</span>
+                      <span className="font-mono-num text-rose-300">
+                        00:{String(recordingSec).padStart(2, '0')}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-rose-200/90 truncate">
+                      {partialText || 'تحدث الآن بوضوح...'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={cancelVoiceRecording}
+                    className="min-h-[38px] px-3 rounded-xl bg-slate-900 border border-rose-400/40 text-rose-200 font-bold text-[11.5px] touch-manipulation"
+                  >
+                    إلغاء
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopVoiceAndSend}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-500 text-white font-black text-[11.5px] inline-flex items-center gap-1 touch-manipulation"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>إرسال</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* Pill-Rounded Chat Composer */
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (inputText.trim() && !processing) {
+                    executeCommand(inputText);
+                  }
+                }}
+                className="flex items-end gap-2 max-w-2xl mx-auto"
+              >
+                <div className="flex-1 min-w-0 rounded-3xl bg-[#0B0D11] border border-slate-700 focus-within:border-[#D9B23B] px-3.5 py-2 flex items-end gap-2">
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        if (inputText.trim() && !processing) executeCommand(inputText);
+                      }
+                    }}
+                    disabled={processing}
+                    placeholder="اكتب أمراً أو تحدث بالصوت..."
+                    className="flex-1 min-w-0 bg-transparent text-[13.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none max-h-28 leading-relaxed py-1"
+                  />
+                </div>
+
+                {inputText.trim() ? (
+                  <button
+                    type="submit"
+                    disabled={processing}
+                    aria-label="إرسال الأمر"
+                    className="w-12 h-12 rounded-full bg-[#D9B23B] disabled:opacity-40 text-[#0B0D11] flex items-center justify-center shrink-0 shadow-lg touch-manipulation"
+                  >
+                    <Send className="w-5 h-5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={processing}
+                    onClick={() => void startVoiceRecording()}
+                    aria-label="تسجيل أمر صوتي"
+                    className="w-12 h-12 rounded-full bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#A6811E] disabled:opacity-40 text-[#0B0D11] flex items-center justify-center shrink-0 shadow-lg active:scale-95 transition-transform touch-manipulation"
+                  >
+                    <Mic className="w-5 h-5" />
                   </button>
                 )}
+              </form>
+            )}
+          </footer>
+        </>
+      ) : (
+        /* Scheduled Messages Tab */
+        <main className="flex-1 overflow-y-auto px-3.5 py-4 space-y-3 max-w-2xl mx-auto w-full">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[14px] font-black text-white">
+                الرسائل المجدولة ({pendingScheduledCount} قيد الانتظار)
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                {hasSchedulerBridge
+                  ? 'SMS تُرسل تلقائياً في الخلفية بدون فتح التطبيق، وواتساب يظهر بتنبيه مباشر.'
+                  : 'داخل المتصفح تعمل أثناء فتح التطبيق فقط. داخل APK تعمل حتى والشاشة مغلقة.'}
+              </p>
+            </div>
+            {scheduledJobs.some((j) => j.status !== 'pending') && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearCompletedScheduledMessages();
+                  refreshScheduledJobs();
+                }}
+                className="min-h-[34px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold whitespace-nowrap shrink-0 touch-manipulation"
+              >
+                مسح المكتملة
+              </button>
+            )}
+          </div>
+
+          {scheduledJobs.length === 0 ? (
+            <div className="rounded-2xl bg-[#141923] border border-slate-800 p-8 text-center space-y-2">
+              <CalendarClock className="w-10 h-10 text-[#D9B23B]/60 mx-auto" />
+              <div className="text-[13.5px] font-bold text-slate-200">
+                لا توجد رسائل مجدولة حالياً
               </div>
-
-              {scheduledJobs.length === 0 ? (
-                <div className="rounded-2xl bg-[#141923] border border-slate-800 p-6 text-center space-y-2">
-                  <CalendarClock className="w-9 h-9 text-[#D9B23B]/60 mx-auto" />
-                  <div className="text-[13px] font-bold text-slate-200">
-                    لا توجد رسائل مجدولة حالياً
-                  </div>
-                  <p className="text-[11.5px] text-slate-400 leading-relaxed">
-                    قل للمحاسب الذكي مثلاً: «أرسل لأحمد شمهان رسالة نصية بعد نص ساعة» أو اختر أي عميل من تبويب الأوامر الصوتية واضغط جدولة.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {scheduledJobs.map((job) => {
-                    const isPending = job.status === 'pending';
-                    const isWa = job.channel !== 'sms';
-                    return (
-                      <div
-                        key={job.id}
-                        className="rounded-2xl bg-[#141923] border border-slate-700/80 p-3 space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-bold text-[13.5px] text-white truncate">
-                              {job.recipientName}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-400">
-                              <span
-                                className={
-                                  isWa ? 'font-bold text-emerald-300' : 'font-bold text-[#F3D26B]'
-                                }
-                              >
-                                {isWa ? 'واتساب' : 'SMS'}
-                              </span>
-                              <span dir="ltr" className="font-mono-num">
-                                {job.phone}
-                              </span>
-                            </div>
-                          </div>
-
-                          <span
-                            className={`text-[10.5px] font-extrabold shrink-0 ${
-                              job.status === 'sent'
-                                ? 'text-emerald-400'
-                                : job.status === 'notified'
-                                ? 'text-sky-300'
-                                : job.status === 'failed'
-                                ? 'text-red-400'
-                                : 'text-[#F3D26B]'
-                            }`}
-                          >
-                            {job.status === 'sent'
-                              ? 'تم الإرسال ✓'
-                              : job.status === 'notified'
-                              ? 'تم التنبيه'
-                              : job.status === 'failed'
-                              ? 'تعذر الإرسال'
-                              : formatScheduleTimeRemaining(job.triggerAtMs)}
-                          </span>
+              <p className="text-[12px] text-slate-400 leading-relaxed">
+                قل للمحاسب الذكي مثلاً: «أرسل لـ {sampleCustomerName} رسالة نصية بعد نص ساعة».
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {scheduledJobs.map((job) => {
+                const isPending = job.status === 'pending';
+                const isWa = job.channel !== 'sms';
+                return (
+                  <div
+                    key={job.id}
+                    className="rounded-2xl bg-[#141923] border border-slate-700/80 p-3.5 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-[13.5px] text-white truncate">
+                          {job.recipientName}
                         </div>
-
-                        {job.message && (
-                          <div className="rounded-xl bg-[#0B0D11] border border-slate-800 px-2.5 py-2 text-[11.5px] text-slate-200 leading-relaxed whitespace-pre-wrap break-words">
-                            {job.message}
-                          </div>
-                        )}
-
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                          <span className="text-[10.5px] text-slate-400 font-mono-num">
-                            {formatScheduleDateTime(job.triggerAtMs)}
+                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-400">
+                          <span className={isWa ? 'font-bold text-emerald-300' : 'font-bold text-[#F3D26B]'}>
+                            {isWa ? 'واتساب' : 'SMS'}
                           </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isWa) {
-                                  executePhoneWhatsApp(
-                                    job.phone,
-                                    job.message,
-                                    countryCode,
-                                    job.channel === 'whatsapp_business'
-                                      ? 'whatsapp_business'
-                                      : 'whatsapp'
-                                  );
-                                } else {
-                                  executePhoneSms(job.phone, job.message, countryCode);
-                                }
-                              }}
-                              className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[11px] font-bold touch-manipulation"
-                            >
-                              إرسال الآن
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={isPending ? 'إلغاء الجدولة' : 'حذف'}
-                              onClick={() => {
-                                cancelScheduledMobileMessage(job.id);
-                                refreshScheduledJobs();
-                              }}
-                              className="min-h-[32px] px-2 rounded-lg bg-red-500/15 border border-red-400/35 text-red-200 inline-flex items-center gap-1 text-[11px] font-bold touch-manipulation"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>{isPending ? 'إلغاء' : 'حذف'}</span>
-                            </button>
-                          </div>
+                          <span dir="ltr" className="font-mono-num">{job.phone}</span>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                      <span
+                        className={`text-[10.5px] font-extrabold shrink-0 ${
+                          job.status === 'sent'
+                            ? 'text-emerald-400'
+                            : job.status === 'notified'
+                            ? 'text-sky-300'
+                            : job.status === 'failed'
+                            ? 'text-red-400'
+                            : 'text-[#F3D26B]'
+                        }`}
+                      >
+                        {job.status === 'sent'
+                          ? 'تم الإرسال ✓'
+                          : job.status === 'notified'
+                          ? 'تم التنبيه'
+                          : job.status === 'failed'
+                          ? 'تعذر الإرسال'
+                          : formatScheduleTimeRemaining(job.triggerAtMs)}
+                      </span>
+                    </div>
+
+                    {job.message && (
+                      <div className="rounded-xl bg-[#0B0D11] border border-slate-800 px-2.5 py-2 text-[11.5px] text-slate-200 leading-relaxed whitespace-pre-wrap break-words">
+                        {job.message}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[10.5px] text-slate-400 font-mono-num">
+                        {formatScheduleDateTime(job.triggerAtMs)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isWa) {
+                              executePhoneWhatsApp(
+                                job.phone,
+                                job.message,
+                                countryCode,
+                                job.channel === 'whatsapp_business' ? 'whatsapp_business' : 'whatsapp'
+                              );
+                            } else {
+                              executePhoneSms(job.phone, job.message, countryCode);
+                            }
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[11px] font-bold touch-manipulation"
+                        >
+                          إرسال الآن
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelScheduledMobileMessage(job.id);
+                            refreshScheduledJobs();
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg bg-red-500/15 border border-red-400/35 text-red-200 inline-flex items-center gap-1 text-[11px] font-bold touch-manipulation"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{isPending ? 'إلغاء' : 'حذف'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
-        </div>
-      </div>
+        </main>
+      )}
     </div>,
     document.body
   );
