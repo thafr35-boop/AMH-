@@ -778,6 +778,104 @@ async function generateContentWithRetry(
   throw lastError || new Error('تعذر الاتصال بخدمة المحاسب الذكي حالياً.');
 }
 
+const MOBILE_SMART_ACCOUNTANT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'mobile_call_contact',
+    description:
+      'إجراء مكالمة هاتفية مباشرة لعميل أو مورد أو جهة اتصال. إذا طلب المستخدم الاتصال بعدة أشخاص متتاليين (مثل: اتصل بـ أ ثم ب ثم ج)، استدعِ هذه الأداة مرة لكل شخص بالترتيب الدقيق.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        recipientName: { type: Type.STRING, description: 'اسم الشخص أو العميل المطلوب الاتصال به.' },
+        phone: { type: Type.STRING, description: 'رقم الهاتف المباشر إن ذكره المستخدم صراحة فقط.' },
+      },
+      required: ['recipientName'],
+    },
+  },
+  {
+    name: 'mobile_send_whatsapp',
+    description:
+      'إرسال رسالة واتساب مباشرة (أو مجدولة) لعميل أو مورد أو جهة اتصال. إذا طلب المستخدم إرسال واتساب لعدة أشخاص (مثل: أرسل واتساب إلى أ ثم ب)، استدعِ هذه الأداة مرة لكل شخص بالترتيب الدقيق.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        recipientName: { type: Type.STRING, description: 'اسم المستلم.' },
+        phone: { type: Type.STRING, description: 'رقم الهاتف المباشر إن ذكره المستخدم صراحة فقط.' },
+        message: { type: Type.STRING, description: 'نص الرسالة المخصص إن حدده المستخدم. اتركه فارغاً لتعبئة تذكير الحساب تلقائياً.' },
+        useDebtReminder: { type: Type.BOOLEAN, description: 'true إذا طلب تذكير بالحساب أو الدين أو لم يكتب نصاً مخصصاً لعميل.' },
+        scheduleDelayMinutes: { type: Type.NUMBER, description: 'تأخير الجدولة بالدقائق إن طلب المستخدم الإرسال لاحقاً (مثال: بعد ساعة = 60).' },
+      },
+      required: ['recipientName'],
+    },
+  },
+  {
+    name: 'mobile_send_sms',
+    description:
+      'إرسال رسالة نصية SMS مباشرة (أو مجدولة) لعميل أو جهة اتصال. عند تعدد المستلمين استدعِ الأداة مرة لكل مستلم بالترتيب.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        recipientName: { type: Type.STRING, description: 'اسم المستلم.' },
+        phone: { type: Type.STRING, description: 'رقم الهاتف المباشر إن ذكره المستخدم صراحة فقط.' },
+        message: { type: Type.STRING, description: 'نص الرسالة النصية إن حدده المستخدم.' },
+        useDebtReminder: { type: Type.BOOLEAN, description: 'true إذا طلب تذكير بالحساب أو الدين.' },
+        scheduleDelayMinutes: { type: Type.NUMBER, description: 'تأخير الجدولة بالدقائق إن طلب المستخدم الإرسال لاحقاً.' },
+      },
+      required: ['recipientName'],
+    },
+  },
+  {
+    name: 'mobile_lookup_balance',
+    description: 'الاستعلام عن رصيد أو كشف حساب عميل أو مورد محدد (بعزل العملات YER / SAR / USD).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        recipientName: { type: Type.STRING, description: 'اسم العميل أو المورد.' },
+      },
+      required: ['recipientName'],
+    },
+  },
+  {
+    name: 'mobile_get_summary',
+    description: 'عرض ملخص مالي فوري من بيانات الهاتف الحية (الديون، الموردين، الصناديق، كبار المدينين، مبيعات اليوم، مصروفات اليوم، آخر الحركات، نظرة عامة).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        kind: {
+          type: Type.STRING,
+          description: 'أحد القيم: debts | suppliers | cashboxes | top_debtors | today_sales | today_expenses | latest_activity | overview',
+        },
+      },
+      required: ['kind'],
+    },
+  },
+];
+
+function buildMobileSystemInstruction(
+  snapshot: Record<string, unknown>,
+  operatorName: string,
+  todayDate: string
+): string {
+  return `أنت "المحاسب الذكي" السريع داخل تطبيق الهاتف لنظام **AMH للمحاسبة**.
+مهمتك تنفيذ أوامر المستخدم مباشرة وبأقل كلام ممكن، مع فهم اللهجة اليمنية والعربية العامية والأسماء المركبة.
+
+معلومات الجلسة:
+- التاريخ اليوم: ${todayDate}
+- المستخدم: ${operatorName || 'المدير'}
+
+قواعد إلزامية:
+1. عند طلب أي إجراء هاتفي أو محاسبي (اتصال، واتساب، SMS، جدولة رسالة، كشف حساب، ملخص): **استدعِ الأداة المناسبة فوراً** بدون تردد وبدون أسئلة إضافية.
+2. **العمليات المتعددة والمتسلسلة**: إذا طلب المستخدم عدة عمليات في رسالة واحدة (مثل: "اتصل لعبدالسلام الخدري ثم عثمان العولي ثم محمد علي فضل" أو "أرسل رسالة واتساب إلى عثمان العولي ثم محمد علي فضل" أو أوامر مختلطة):
+   - استدعِ الأداة لكل عملية/شخص **بشكل منفصل وبالترتيب نفسه**.
+   - إذا ذكر "تذكير بالحساب" أو لم يذكر نصاً لرسالة واتساب، ضع \`useDebtReminder: true\`.
+3. طابق أسماء العملاء/الموردين مع أقرب اسم موجود في قائمة الحسابات الحية أدناه.
+4. **ممنوع** اختراع أرقام هواتف غير موجودة أو جمع عملات مختلفة معاً (YER / SAR / USD معزولة دائماً).
+5. اجعل ردك النصي مختصراً وهادئاً جداً (سطر أو سطرين) يوضح فقط ما تم تجهيزه أو الجواب المباشر.
+
+بيانات الهاتف الحية (JSON):
+${JSON.stringify(snapshot).slice(0, 28000)}`;
+}
+
 function buildSystemInstruction(
   snapshot: Record<string, unknown>,
   operatorName: string,
@@ -3399,6 +3497,7 @@ async function startServer() {
         canViewCostAndProfit?: boolean;
         todayDate?: string;
         analysisMode?: 'fast' | 'deep';
+        clientContext?: 'desktop' | 'mobile';
         audioBase64?: string;
         audioMimeType?: string;
         voiceHintText?: string;
@@ -3407,6 +3506,7 @@ async function startServer() {
         attachmentName?: string;
       };
 
+      const isMobileContext = body?.clientContext === 'mobile';
       const analysisMode: 'fast' | 'deep' = body?.analysisMode === 'deep' ? 'deep' : 'fast';
       const rawAudioBase64 =
         typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
@@ -3590,11 +3690,17 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
         };
       });
 
-      const systemInstruction = buildSystemInstruction(systemSnapshot, operatorName, todayDate, {
-        isManager: body.isManager ?? true,
-        canViewCostAndProfit: body.canViewCostAndProfit ?? true,
-        analysisMode,
-      });
+      const systemInstruction = isMobileContext
+        ? buildMobileSystemInstruction(systemSnapshot, operatorName, todayDate)
+        : buildSystemInstruction(systemSnapshot, operatorName, todayDate, {
+            isManager: body.isManager ?? true,
+            canViewCostAndProfit: body.canViewCostAndProfit ?? true,
+            analysisMode,
+          });
+
+      const activeTools = isMobileContext
+        ? MOBILE_SMART_ACCOUNTANT_TOOLS
+        : SMART_ACCOUNTANT_TOOLS;
 
       const targetThinkingLevel =
         analysisMode === 'deep'
@@ -3620,13 +3726,13 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
           contents,
           config: {
             systemInstruction,
-            tools: [{ functionDeclarations: SMART_ACCOUNTANT_TOOLS }],
+            tools: [{ functionDeclarations: activeTools }],
             ...(candidate.thinkingLevel
               ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
               : {}),
           },
         }),
-        'SmartAccountant'
+        isMobileContext ? 'MobileSmartAccountant' : 'SmartAccountant'
       );
 
       const rawCalls = response.functionCalls || [];
@@ -3638,10 +3744,17 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
 
       let replyText = (response.text || '').trim();
       if (!replyText && proposedActions.length > 0) {
-        replyText =
-          proposedActions.length === 1
-            ? 'تم تحليل طلبك وتجهيز العملية المطلوبة بدقة. يرجى مراجعة التفاصيل أدناه ثم الضغط على **«نعم — حفظ»** للاعتماد.'
-            : `تم تحليل طلبك وتجهيز **(${proposedActions.length}) عمليات** جاهزة للاعتماد. يمكنك مراجعتها وحفظها دفعة واحدة أو بشكل منفرد.`;
+        if (isMobileContext) {
+          replyText =
+            proposedActions.length === 1
+              ? 'جارٍ تنفيذ الطلب مباشرة.'
+              : `تم تجهيز ${proposedActions.length} عمليات متتالية — جارٍ تنفيذ الأولى الآن.`;
+        } else {
+          replyText =
+            proposedActions.length === 1
+              ? 'تم تحليل طلبك وتجهيز العملية المطلوبة بدقة. يرجى مراجعة التفاصيل أدناه ثم الضغط على **«نعم — حفظ»** للاعتماد.'
+              : `تم تحليل طلبك وتجهيز **(${proposedActions.length}) عمليات** جاهزة للاعتماد. يمكنك مراجعتها وحفظها دفعة واحدة أو بشكل منفرد.`;
+        }
       } else if (!replyText) {
         replyText = 'تم استلام طلبك. هل يمكنك توضيح التفاصيل الإضافية المطلوبة؟';
       }

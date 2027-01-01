@@ -524,7 +524,7 @@ export function matchPartiesAndContacts(
 
 function stripLeadingPreposition(raw: string): { primary: string; alt?: string } {
   let text = raw
-    .replace(/^(?:الى|إلى|على|علي|مع|عند|حق|العميل|المورد|الاخ|الأخ|الاستاذ|الأستاذ|الشيخ|السيد|الرقم)\s+/g, '')
+    .replace(/^(?:الى|إلى|الي|على|علي|مع|عند|حق|العميل|المورد|الاخ|الأخ|الاستاذ|الأستاذ|الشيخ|السيد|الرقم)\s+/g, '')
     .trim();
 
   // Remove repeated polite markers or filler words
@@ -1041,6 +1041,166 @@ export function parseMobileVoiceCommand(rawText: string): ParsedMobileVoiceComma
     messageText: '',
     wantsReminderTemplate: false,
   };
+}
+
+/**
+ * Splits multi-step Arabic voice/text commands into an ordered list of executable commands.
+ * Examples:
+ * - "اتصل لعبدالسلام الخدري ثم عثمان العولي ثم محمد علي فضل" -> 3 sequential `call` commands
+ * - "ارسل رساله واتساب الى عثمان العولي ثم محمد علي فضل" -> 2 sequential `whatsapp` commands
+ * - "اتصل بعثمان العولي ثم ارسل رساله واتساب الى محمد علي فضل" -> 1 `call` + 1 `whatsapp`
+ * Preserves compound Arabic names ("عبد الله", "أبو بكر") and relative times ("بعد نص ساعة").
+ */
+export function parseMobileVoiceCommandChain(rawText: string): ParsedMobileVoiceCommand[] {
+  const cleaned = toAsciiDigitsAndCleanPhone(rawText).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+
+  // Normalize explicit Arabic chaining separators to a unique sentinel token.
+  // Intentionally does NOT split on bare "بعد " (preserves "بعد نص ساعة") or bare "و" (preserves names).
+  const SENTINEL = ' |||AMH_STEP||| ';
+  const prepared = cleaned
+    .replace(/\r?\n+/g, SENTINEL)
+    .replace(/[;؛]+/g, SENTINEL)
+    .replace(
+      /(?:^|\s)(?:و\s*)?(?:ثم|وبعدين|بعدين|وبعدها|بعدها|وبعد\s+ذلك|بعد\s+ذلك|وبعده|بعده|كمان|و\s*أيضا|و\s*ايضا|وأيضاً|وايضاً)(?=\s|$)/gi,
+      SENTINEL
+    );
+
+  let rawSegments = prepared
+    .split('|||AMH_STEP|||')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // Also split on Arabic comma only when the text does not contain an explicit message marker before it
+  // or when the following clause starts with a known action verb.
+  if (rawSegments.length === 1 && /،/.test(rawSegments[0])) {
+    const commaParts = rawSegments[0].split('،').map((s) => s.trim()).filter(Boolean);
+    const hasActionVerb = (seg: string) =>
+      /^(?:اتصل|اتصال|دق|رن|كلم|مكالمه|ارسل|ارسال|ترسل|ابعث|ابعت|واتساب|واتس|رساله|كم|رصيد|كشف|اجمالي|مجموع|ملخص)/i.test(
+        normalizeArabicForMatch(seg)
+      );
+    const hasMsgMarkerBefore = /(?:قول\s*له|قوله|قله|اكتب\s*له|نصها|بنص|السلام\s+عليكم|مرحبا)/i.test(
+      normalizeArabicForMatch(commaParts[0])
+    );
+    if (!hasMsgMarkerBefore && commaParts.length > 1 && commaParts.slice(1).every((p) => hasActionVerb(p) || p.split(/\s+/).length <= 4)) {
+      rawSegments = commaParts;
+    }
+  }
+
+  if (rawSegments.length <= 1) {
+    return [parseMobileVoiceCommand(cleaned)];
+  }
+
+  // First pass: parse each segment independently
+  const parsedSteps: ParsedMobileVoiceCommand[] = [];
+  let prevActionIntent: 'call' | 'whatsapp' | 'sms' | 'balance' | null = null;
+  let sharedScheduleMs: number | undefined;
+  let sharedScheduleLabel: string | undefined;
+
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    const segNorm = normalizeArabicForMatch(seg);
+    // Detect plural message trailing clause attached to the last recipient:
+    // e.g. "محمد علي فضل وقول لهم تذكير بالحساب" or "محمد علي فضل وقلهم السلام عليكم"
+    const parsed = parseMobileVoiceCommand(seg);
+
+    if (parsed.scheduledAtMs && !sharedScheduleMs) {
+      sharedScheduleMs = parsed.scheduledAtMs;
+      sharedScheduleLabel = parsed.scheduleLabel;
+    }
+
+    if (
+      parsed.intent === 'call' ||
+      parsed.intent === 'whatsapp' ||
+      parsed.intent === 'sms' ||
+      parsed.intent === 'balance'
+    ) {
+      prevActionIntent = parsed.intent;
+      parsedSteps.push(parsed);
+      continue;
+    }
+
+    // Inherit intent from previous step when segment is a recipient name (with optional preposition/message)
+    // e.g. "اتصل لعبدالسلام الخدري [ثم عثمان العولي] [ثم محمد علي فضل]"
+    if (
+      parsed.intent === 'unknown' &&
+      prevActionIntent &&
+      segNorm.length >= 2 &&
+      parsed.recipientQuery.trim().length >= 2
+    ) {
+      let recipientText = seg
+        .replace(/^(?:الى|إلى|لـ|ل|ب|على|عن)\s+/i, '')
+        .trim();
+      let segMessage = '';
+      let segReminder = false;
+
+      if (prevActionIntent === 'whatsapp' || prevActionIntent === 'sms') {
+        const normRec = normalizeArabicForMatch(recipientText);
+        // Check plural delimiters first ("وقول لهم" / "وقلهم" / "وبلغهم") before generic reminder stripping
+        const pluralMatch = normRec.match(
+          /\s+(?:وقول\s*لهم|قول\s*لهم|وقلهم|قلهم|واكتب\s*لهم|اكتب\s*لهم|وبلغهم|بلغهم|تذكرهم|تذكيرهم)\s*(.*)$/i
+        );
+        if (pluralMatch && typeof pluralMatch.index === 'number') {
+          const tail = (pluralMatch[1] || '').trim();
+          recipientText = normRec.slice(0, pluralMatch.index).trim();
+          if (/(?:تذكير|بحساب|بدين|برصيد|الحساب|الرصيد|الدين)/i.test(tail)) {
+            segReminder = true;
+          } else if (tail) {
+            segMessage = tail;
+          }
+        } else {
+          const extracted = extractRecipientAndMessage(normRec);
+          if (extracted.messageText || extracted.wantsReminderTemplate) {
+            recipientText = extracted.recipientRaw;
+            segMessage = extracted.messageText;
+            segReminder = extracted.wantsReminderTemplate;
+          }
+        }
+      }
+
+      const { primary, alt } = stripLeadingPreposition(normalizeArabicForMatch(recipientText));
+      if (primary) {
+        parsedSteps.push({
+          rawText: seg,
+          normalizedText: segNorm,
+          intent: prevActionIntent,
+          recipientQuery: primary,
+          altRecipientQuery: alt,
+          spokenPhone: parsed.spokenPhone,
+          messageText: segMessage,
+          wantsReminderTemplate: segReminder,
+          ...(parsed.scheduledAtMs
+            ? { scheduledAtMs: parsed.scheduledAtMs, scheduleLabel: parsed.scheduleLabel }
+            : sharedScheduleMs
+            ? { scheduledAtMs: sharedScheduleMs, scheduleLabel: sharedScheduleLabel }
+            : {}),
+        });
+        continue;
+      }
+    }
+
+    parsedSteps.push(parsed);
+  }
+
+  // Second pass: propagate shared message/reminder/schedule backward across same-intent chained steps
+  // (e.g., "ارسل رساله واتساب الى عثمان العولي ثم محمد علي فضل وقول لهم تذكير بالحساب")
+  const messageSteps = parsedSteps.filter((s) => s.intent === 'whatsapp' || s.intent === 'sms');
+  if (messageSteps.length > 1) {
+    const sharedMsg = [...parsedSteps].reverse().find((s) => (s.intent === 'whatsapp' || s.intent === 'sms') && s.messageText.trim())?.messageText || '';
+    const sharedReminder = parsedSteps.some((s) => (s.intent === 'whatsapp' || s.intent === 'sms') && s.wantsReminderTemplate);
+    for (const step of parsedSteps) {
+      if (step.intent === 'whatsapp' || step.intent === 'sms') {
+        if (!step.messageText.trim() && sharedMsg) step.messageText = sharedMsg;
+        if (!step.wantsReminderTemplate && sharedReminder) step.wantsReminderTemplate = true;
+        if (!step.scheduledAtMs && sharedScheduleMs) {
+          step.scheduledAtMs = sharedScheduleMs;
+          step.scheduleLabel = sharedScheduleLabel;
+        }
+      }
+    }
+  }
+
+  return parsedSteps.length > 0 ? parsedSteps : [parseMobileVoiceCommand(cleaned)];
 }
 
 /**

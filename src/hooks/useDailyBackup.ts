@@ -176,6 +176,9 @@ function formatBackupErrorArabic(err: unknown, fallback: string): string {
   if (msg === 'FIRESTORE_UNAUTHENTICATED') {
     return 'جلسة حساب جوجل غير مفعّلة على هذا الجهاز — اضغط «ربط السحابة» ثم أعد المحاولة.';
   }
+  if (msg === 'FIRESTORE_EMAIL_NOT_VERIFIED') {
+    return 'بريد حساب جوجل غير موثّق للكتابة في خزنة Firestore — سجّل الدخول بحساب جوجل موثّق.';
+  }
   if (msg === 'FIRESTORE_BACKUP_LIMIT_EXCEEDED') {
     return 'حجم البيانات يتجاوز حد Firestore (60 قسم) — النسخة محفوظة محلياً بالكامل.';
   }
@@ -989,7 +992,7 @@ export function useDailyBackup(
           steps,
           'relay',
           'skipped',
-          'خادم المزامنة الإضافي غير منشور بعد — سيتم الاعتماد على خزنة حساب جوجل'
+          'رابط السحابة الإضافية غير مضبوط (رابط المعاينة محمي) — يتم الحفظ مباشرة في خزنة حساب جوجل'
         );
       } else {
         steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');
@@ -1198,7 +1201,7 @@ export function useDailyBackup(
             steps,
             'relay',
             'skipped',
-            'خادم المزامنة الإضافي غير منشور بعد — سيتم الاعتماد على خزنة حساب جوجل'
+            'رابط السحابة الإضافية غير مضبوط (رابط المعاينة محمي) — يتم الحفظ مباشرة في خزنة حساب جوجل'
           );
         } else {
           steps = updateStepList(steps, 'relay', 'error', relayUpload.error || 'تعذر الرفع عبر خادم المزامنة');

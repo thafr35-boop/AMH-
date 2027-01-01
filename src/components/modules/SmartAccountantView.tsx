@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { ImeSafeTextarea, isImeComposingKeyEvent } from '../ImeSafeControls';
 import {
   AlertCircle,
   ArrowUp,
@@ -2186,6 +2187,7 @@ export function SmartAccountantView({
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposingKeyEvent(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (!sending && (input.trim() || pendingAttachment)) {
@@ -3643,7 +3645,7 @@ export function SmartAccountantView({
             </div>
           )}
 
-          <textarea
+          <ImeSafeTextarea
             ref={textareaRef}
             data-enter-ignore="true"
             rows={2}

@@ -1,5 +1,6 @@
-import { memo, TouchEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, TouchEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ImeSafeInput } from '../ImeSafeControls';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -429,6 +430,7 @@ const MuhasibPartyRow = memo(function MuhasibPartyRow({
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           if (selectionMode) {
@@ -2838,12 +2840,17 @@ export function MuhasibSoftMobileView({
           <div className="sticky top-[56px] lg:top-[52px] z-20 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-1.5 shadow-sm flex items-center gap-1.5">
             <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
+              <ImeSafeInput
                 type="text"
+                dir="rtl"
+                enterKeyHint="search"
                 value={search}
                 onChange={(e) => {
-                  setSearch(e.target.value);
-                  setVisibleLimit(30);
+                  const next = e.target.value;
+                  startTransition(() => {
+                    setSearch(next);
+                    setVisibleLimit(30);
+                  });
                 }}
                 placeholder={
                   categoryTab === 'expenses'
@@ -2992,6 +2999,7 @@ export function MuhasibSoftMobileView({
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         setSelectedExpenseCode(exp.code);
@@ -3117,6 +3125,7 @@ export function MuhasibSoftMobileView({
                       role="button"
                       tabIndex={0}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           setCashboxLedgerCurrency(
@@ -3328,12 +3337,17 @@ export function MuhasibSoftMobileView({
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
+                <ImeSafeInput
                   type="text"
+                  dir="rtl"
+                  enterKeyHint="search"
                   value={moveSearch}
                   onChange={(e) => {
-                    setMoveSearch(e.target.value);
-                    setMoveVisibleLimit(40);
+                    const next = e.target.value;
+                    startTransition(() => {
+                      setMoveSearch(next);
+                      setMoveVisibleLimit(40);
+                    });
                   }}
                   placeholder="ابحث بالاسم، الرقم، الصنف، IMEI، أو نوع الحركة..."
                   className="w-full min-h-[44px] pr-9 pl-9 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#D9B23B]/60 focus:border-[#D9B23B]"
@@ -3454,6 +3468,7 @@ export function MuhasibSoftMobileView({
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         setInspectedMovementId(m.id);
@@ -5155,8 +5170,9 @@ export function MuhasibSoftMobileView({
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">اسم الحساب *</label>
-                <input
+                <ImeSafeInput
                   type="text"
+                  dir="rtl"
                   required
                   autoFocus
                   value={accFormName}
@@ -5206,8 +5222,9 @@ export function MuhasibSoftMobileView({
                     </div>
                     <div>
                       <label className="block font-bold text-slate-700 mb-1">التصنيف الفرعي</label>
-                      <input
+                      <ImeSafeInput
                         type="text"
+                        dir="rtl"
                         value={accFormCategory}
                         onChange={(e) => setAccFormCategory(e.target.value)}
                         placeholder="عام"
@@ -5258,8 +5275,9 @@ export function MuhasibSoftMobileView({
 
                   <div>
                     <label className="block font-bold text-slate-700 mb-1">ملاحظات</label>
-                    <input
+                    <ImeSafeInput
                       type="text"
+                      dir="rtl"
                       value={accFormNotes}
                       onChange={(e) => setAccFormNotes(e.target.value)}
                       placeholder="اختياري..."
@@ -5438,8 +5456,9 @@ export function MuhasibSoftMobileView({
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">البيان / التفاصيل</label>
-                <input
+                <ImeSafeInput
                   type="text"
+                  dir="rtl"
                   value={expenseNote}
                   onChange={(e) => setExpenseNote(e.target.value)}
                   placeholder="مثال: مقاضي البيت اليومية..."
@@ -5791,8 +5810,9 @@ export function MuhasibSoftMobileView({
                 </div>
                 <div className="flex items-center gap-1.5">
                   <div className="relative flex-1 min-w-0">
-                    <input
+                    <ImeSafeInput
                       type="text"
+                      dir="rtl"
                       value={entryPartyObj ? entryPartyObj.name : entryPartySearch}
                       onFocus={() => setMsEntryBoxOpen(true)}
                       onChange={(e) => {
@@ -5951,8 +5971,9 @@ export function MuhasibSoftMobileView({
                 <label className="block text-xs font-extrabold text-[#0E6BB3]">
                   5. الملاحظة / البيان
                 </label>
-                <input
+                <ImeSafeInput
                   type="text"
+                  dir="rtl"
                   value={entryNote}
                   onChange={(e) => setEntryNote(e.target.value)}
                   placeholder="اكتب الملاحظة أو البيان (اختياري)..."

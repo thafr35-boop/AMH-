@@ -14,10 +14,12 @@ import {
   MessageSquare,
   Mic,
   PhoneCall,
+  Play,
   Plus,
   RefreshCw,
   Send,
   Settings2,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -28,6 +30,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { ImeSafeTextarea, isImeComposingKeyEvent } from './ImeSafeControls';
 import {
   cancelScheduledMobileMessage,
   clearCompletedScheduledMessages,
@@ -46,6 +49,7 @@ import {
   markBrowserScheduledMessageStatus,
   matchPartiesAndContacts,
   parseMobileVoiceCommand,
+  parseMobileVoiceCommandChain,
   ParsedMobileVoiceCommand,
   PhoneContactEntry,
   pickContactsViaBrowserApi,
@@ -54,6 +58,7 @@ import {
   ScheduledMobileMessage,
   scheduleMobileMessage,
   UnifiedVoiceContactMatch,
+  VoiceSummaryKind,
 } from '../lib/mobileVoiceCommands';
 import {
   CurrencyBalanceSummary,
@@ -128,6 +133,113 @@ interface AssistantFeedback {
   summaryRows?: SummaryRow[];
 }
 
+interface ProposedMobileAction {
+  id: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+interface ActionQueueStep {
+  id: string;
+  command: ParsedMobileVoiceCommand;
+  matches: UnifiedVoiceContactMatch[];
+  selectedMatch?: UnifiedVoiceContactMatch;
+  draftMessage: string;
+  status: 'pending' | 'done' | 'skipped' | 'needs_choice' | 'not_found';
+  resultNote?: string;
+}
+
+interface ActionQueueState {
+  id: string;
+  steps: ActionQueueStep[];
+  createdAt: number;
+  returnPromptVisible?: boolean;
+}
+
+const VALID_SUMMARY_KINDS = new Set<VoiceSummaryKind>([
+  'debts',
+  'suppliers',
+  'cashboxes',
+  'top_debtors',
+  'today_sales',
+  'today_expenses',
+  'latest_activity',
+  'overview',
+]);
+
+function geminiActionsToCommands(
+  actions: ProposedMobileAction[],
+  rawFallbackText: string
+): ParsedMobileVoiceCommand[] {
+  const out: ParsedMobileVoiceCommand[] = [];
+  for (const act of actions) {
+    const args = act.args || {};
+    const recipientName = String(args.recipientName || '').trim();
+    const phone = String(args.phone || '').trim() || undefined;
+    const messageText = String(args.message || '').trim();
+    const wantsReminderTemplate = Boolean(args.useDebtReminder);
+    const delayMin = Number(args.scheduleDelayMinutes || 0);
+    const hasDelay = Number.isFinite(delayMin) && delayMin > 0;
+    const scheduledAtMs = hasDelay ? Date.now() + Math.min(delayMin, 60 * 24 * 14) * 60_000 : undefined;
+    const scheduleLabel = scheduledAtMs ? formatScheduleDateTime(scheduledAtMs) : undefined;
+
+    if (act.toolName === 'mobile_call_contact' && (recipientName || phone)) {
+      out.push({
+        rawText: rawFallbackText,
+        normalizedText: recipientName,
+        intent: 'call',
+        recipientQuery: recipientName,
+        spokenPhone: phone,
+        messageText: '',
+        wantsReminderTemplate: false,
+      });
+    } else if (act.toolName === 'mobile_send_whatsapp' && (recipientName || phone)) {
+      out.push({
+        rawText: rawFallbackText,
+        normalizedText: recipientName,
+        intent: 'whatsapp',
+        recipientQuery: recipientName,
+        spokenPhone: phone,
+        messageText,
+        wantsReminderTemplate: wantsReminderTemplate || (!messageText && Boolean(recipientName)),
+        ...(scheduledAtMs ? { scheduledAtMs, scheduleLabel } : {}),
+      });
+    } else if (act.toolName === 'mobile_send_sms' && (recipientName || phone)) {
+      out.push({
+        rawText: rawFallbackText,
+        normalizedText: recipientName,
+        intent: 'sms',
+        recipientQuery: recipientName,
+        spokenPhone: phone,
+        messageText,
+        wantsReminderTemplate,
+        ...(scheduledAtMs ? { scheduledAtMs, scheduleLabel } : {}),
+      });
+    } else if (act.toolName === 'mobile_lookup_balance' && recipientName) {
+      out.push({
+        rawText: rawFallbackText,
+        normalizedText: recipientName,
+        intent: 'balance',
+        recipientQuery: recipientName,
+        messageText: '',
+        wantsReminderTemplate: false,
+      });
+    } else if (act.toolName === 'mobile_get_summary') {
+      const rawKind = String(args.kind || 'overview').trim() as VoiceSummaryKind;
+      out.push({
+        rawText: rawFallbackText,
+        normalizedText: rawKind,
+        intent: 'summary',
+        summaryKind: VALID_SUMMARY_KINDS.has(rawKind) ? rawKind : 'overview',
+        recipientQuery: '',
+        messageText: '',
+        wantsReminderTemplate: false,
+      });
+    }
+  }
+  return out;
+}
+
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -136,6 +248,7 @@ interface ChatMessage {
   isVoice?: boolean;
   feedback?: AssistantFeedback;
   tone?: 'success' | 'info' | 'warning' | 'error';
+  queueSnapshot?: ActionQueueStep[];
 }
 
 const CHAT_HISTORY_KEY = 'amh_mobile_smart_chat_v2';
@@ -314,6 +427,8 @@ export function MobileSmartAccountantModal({
   const [processingLabel, setProcessingLabel] = useState('جارٍ التحليل...');
   const [offlineVoiceMode, setOfflineVoiceMode] = useState(false);
   const [showOptionsStrip, setShowOptionsStrip] = useState(false);
+  const [showQuickSheet, setShowQuickSheet] = useState(false);
+  const [activeQueue, setActiveQueue] = useState<ActionQueueState | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voicePackMissing, setVoicePackMissing] = useState(false);
   const [autoExecute, setAutoExecute] = useState(true);
@@ -345,8 +460,17 @@ export function MobileSmartAccountantModal({
   const recordTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const leftForExternalActionRef = useRef(false);
   const executeCommandRef = useRef<
-    (raw: string, opts?: { isVoice?: boolean; aiReplyFallback?: string; skipUserEcho?: boolean }) => void
+    (
+      raw: string,
+      opts?: {
+        isVoice?: boolean;
+        aiReplyFallback?: string;
+        skipUserEcho?: boolean;
+        aiActions?: ProposedMobileAction[];
+      }
+    ) => void
   >(() => {});
 
   const activeParties = useMemo(
@@ -439,9 +563,21 @@ export function MobileSmartAccountantModal({
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && leftForExternalActionRef.current) {
+        leftForExternalActionRef.current = false;
+        setActiveQueue((prev) => {
+          if (!prev) return null;
+          const hasNext = prev.steps.some((s) => s.status === 'pending' || s.status === 'needs_choice');
+          return hasNext ? { ...prev, returnPromptVisible: true } : prev;
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 
@@ -1061,7 +1197,12 @@ export function MobileSmartAccountantModal({
       audioBase64?: string;
       audioMimeType?: string;
       voiceHintText?: string;
-    }): Promise<{ reply?: string; transcribedText?: string; error?: string } | null> => {
+    }): Promise<{
+      reply?: string;
+      transcribedText?: string;
+      proposedActions?: ProposedMobileAction[];
+      error?: string;
+    } | null> => {
       const apiUrl = resolveSmartApiUrl();
       if (!apiUrl || !isOnline) return null;
 
@@ -1078,7 +1219,7 @@ export function MobileSmartAccountantModal({
       try {
         const systemSnapshot = {
           baseCurrency: 'YER',
-          parties: activeParties.slice(0, 60).map((p) => {
+          parties: activeParties.slice(0, 80).map((p) => {
             const stmt = partyMultiCurrencyMap.get(p.id);
             const balances = (stmt?.currencySummaries || [])
               .filter((s) => Math.abs(s.closingBalance) > 0.01)
@@ -1125,6 +1266,7 @@ export function MobileSmartAccountantModal({
           },
           ...(controller ? { signal: controller.signal } : {}),
           body: JSON.stringify({
+            clientContext: 'mobile',
             messages: historyTail,
             systemSnapshot,
             todayDate: realTodayISO(),
@@ -1140,7 +1282,12 @@ export function MobileSmartAccountantModal({
         });
         const raw = await res.text();
         if (!raw || /^\s*<!doctype|^\s*<html/i.test(raw)) return null;
-        const json = JSON.parse(raw) as { reply?: string; transcribedText?: string; error?: string };
+        const json = JSON.parse(raw) as {
+          reply?: string;
+          transcribedText?: string;
+          proposedActions?: ProposedMobileAction[];
+          error?: string;
+        };
         if (!res.ok) return { error: json.error || `HTTP ${res.status}` };
         return json;
       } catch {
@@ -1152,15 +1299,275 @@ export function MobileSmartAccountantModal({
     [activeInvoices, activeParties, activeVouchers, cashboxCards, isOnline, messages, partyMultiCurrencyMap]
   );
 
+  const executeSingleQueueStep = useCallback(
+    (step: ActionQueueStep, matchOverride?: UnifiedVoiceContactMatch): { status: ActionQueueStep['status']; note: string; launchedExternal: boolean } => {
+      const cmd = step.command;
+      if (cmd.intent === 'summary') {
+        const fb = executeSummary(cmd);
+        appendMessage({
+          id: `ast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          role: 'assistant',
+          text: fb.statusTitle,
+          tone: fb.tone,
+          timestamp: nowTimeLabel(),
+          feedback: fb,
+        });
+        return { status: 'done', note: fb.statusTitle, launchedExternal: false };
+      }
+
+      const target = matchOverride || step.selectedMatch;
+      if (!target) {
+        return { status: step.matches.length > 0 ? 'needs_choice' : 'not_found', note: 'لم يُحدد المستلم', launchedExternal: false };
+      }
+
+      const msg =
+        step.draftMessage.trim() ||
+        ((cmd.intent === 'whatsapp' || cmd.intent === 'sms') && target.party
+          ? (() => {
+              try {
+                return buildCustomerReminderMsg(target.party, true);
+              } catch {
+                return '';
+              }
+            })()
+          : '');
+
+      if (cmd.intent === 'balance') {
+        const fbId = `fb_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        setDraftMessages((prev) => ({ ...prev, [fbId]: msg }));
+        appendMessage({
+          id: `ast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          role: 'assistant',
+          tone: 'info',
+          timestamp: nowTimeLabel(),
+          text: `حساب ${target.name}`,
+          feedback: {
+            id: fbId,
+            command: cmd,
+            statusTitle: `حساب ${target.name}`,
+            statusSubtitle: target.phone ? `${target.sourceLabel} · ${target.phone}` : target.sourceLabel,
+            tone: 'info',
+            matches: [target],
+            draftMessage: msg,
+          },
+        });
+        return { status: 'done', note: `تم عرض ${target.name}`, launchedExternal: false };
+      }
+
+      if (cmd.scheduledAtMs && (cmd.intent === 'sms' || cmd.intent === 'whatsapp')) {
+        const ch: ScheduledMessageChannel = cmd.intent === 'sms' ? 'sms' : preferredWhatsAppApp;
+        if (msg.trim() || ch !== 'sms') {
+          handleScheduleForMatch(target, ch, msg, cmd.scheduledAtMs);
+          return {
+            status: 'done',
+            note: `مجدول: ${target.name}`,
+            launchedExternal: false,
+          };
+        }
+        return { status: 'needs_choice', note: 'يتطلب نص رسالة', launchedExternal: false };
+      }
+
+      if (cmd.intent === 'call' || cmd.intent === 'whatsapp' || cmd.intent === 'sms') {
+        const ok = runDirectAction(cmd.intent, target.phone, target.name, msg);
+        if (ok) {
+          leftForExternalActionRef.current = true;
+        }
+        const label =
+          cmd.intent === 'call'
+            ? `اتصال بـ ${target.name}`
+            : cmd.intent === 'whatsapp'
+            ? `واتساب لـ ${target.name}`
+            : `SMS لـ ${target.name}`;
+        return {
+          status: ok ? 'done' : 'skipped',
+          note: ok ? `جارٍ ${label}` : `تعذر ${label}`,
+          launchedExternal: ok,
+        };
+      }
+
+      return { status: 'skipped', note: 'أمر غير مدعوم', launchedExternal: false };
+    },
+    [appendMessage, buildCustomerReminderMsg, executeSummary, handleScheduleForMatch, preferredWhatsAppApp, runDirectAction]
+  );
+
+  const advanceQueueFrom = useCallback(
+    (queueId: string, stepId: string, matchOverride?: UnifiedVoiceContactMatch) => {
+      setActiveQueue((prev) => {
+        if (!prev || prev.id !== queueId) return prev;
+        const idx = prev.steps.findIndex((s) => s.id === stepId);
+        if (idx < 0) return prev;
+        const targetStep = prev.steps[idx];
+        const res = executeSingleQueueStep(targetStep, matchOverride);
+        const nextSteps = prev.steps.map((s, i) =>
+          i === idx
+            ? {
+                ...s,
+                ...(matchOverride ? { selectedMatch: matchOverride } : {}),
+                status: res.status,
+                resultNote: res.note,
+              }
+            : s
+        );
+        return { ...prev, steps: nextSteps, returnPromptVisible: false };
+      });
+    },
+    [executeSingleQueueStep]
+  );
+
+  const skipQueueStep = useCallback((queueId: string, stepId: string) => {
+    setActiveQueue((prev) => {
+      if (!prev || prev.id !== queueId) return prev;
+      return {
+        ...prev,
+        returnPromptVisible: false,
+        steps: prev.steps.map((s) => (s.id === stepId ? { ...s, status: 'skipped', resultNote: 'تم التخطي' } : s)),
+      };
+    });
+  }, []);
+
+  const launchCommandQueue = useCallback(
+    (commands: ParsedMobileVoiceCommand[], labelText?: string) => {
+      const currentContacts = phoneContacts.length > 0 ? phoneContacts : loadPhoneContacts(false);
+      if (currentContacts.length !== phoneContacts.length) {
+        setPhoneContacts(currentContacts);
+      }
+
+      const builtSteps: ActionQueueStep[] = commands.map((cmd, idx) => {
+        const sid = `qstep_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+        if (cmd.intent === 'summary') {
+          return { id: sid, command: cmd, matches: [], draftMessage: '', status: 'pending' };
+        }
+        if (cmd.spokenPhone && !cmd.recipientQuery.replace(/[\d+\s\-()]/g, '').trim()) {
+          const directMatch: UnifiedVoiceContactMatch = {
+            id: `direct:${cmd.spokenPhone}`,
+            name: cmd.spokenPhone,
+            phone: cmd.spokenPhone,
+            normalizedPhone: cmd.spokenPhone.replace(/\D/g, ''),
+            source: 'phone',
+            sourceLabel: 'رقم مباشر',
+            score: 1000,
+          };
+          return {
+            id: sid,
+            command: cmd,
+            matches: [directMatch],
+            selectedMatch: directMatch,
+            draftMessage: cmd.messageText.trim(),
+            status: 'pending',
+          };
+        }
+        const matches = cmd.recipientQuery
+          ? matchPartiesAndContacts(
+              cmd.recipientQuery,
+              activeParties,
+              currentContacts,
+              countryCode,
+              cmd.altRecipientQuery
+            )
+          : [];
+        if (matches.length === 0) {
+          return {
+            id: sid,
+            command: cmd,
+            matches: [],
+            draftMessage: cmd.messageText.trim(),
+            status: 'not_found',
+            resultNote: `لم يُعثر على «${cmd.recipientQuery}»`,
+          };
+        }
+        const unambiguous = isClearSingleAutoMatch(matches);
+        const top = unambiguous || matches[0];
+        const computedDraft = getPreferredMessageForMatch(
+          top,
+          cmd,
+          partyMultiCurrencyMap,
+          buildCustomerReminderMsg
+        );
+        return {
+          id: sid,
+          command: cmd,
+          matches,
+          selectedMatch: unambiguous || undefined,
+          draftMessage: computedDraft,
+          status: unambiguous ? 'pending' : 'needs_choice',
+        };
+      });
+
+      const queueId = `queue_${Date.now()}`;
+      let launchedExternal = false;
+      const finalSteps = builtSteps.map((s) => ({ ...s }));
+
+      if (autoExecute) {
+        for (let i = 0; i < finalSteps.length; i += 1) {
+          const s = finalSteps[i];
+          if (s.status !== 'pending') continue;
+          const isExternal = s.command.intent === 'call' || s.command.intent === 'whatsapp' || s.command.intent === 'sms';
+          if (isExternal && launchedExternal) break;
+          if (isExternal && s.command.scheduledAtMs) {
+            const res = executeSingleQueueStep(s);
+            finalSteps[i] = { ...s, status: res.status, resultNote: res.note };
+            continue;
+          }
+          const res = executeSingleQueueStep(s);
+          finalSteps[i] = { ...s, status: res.status, resultNote: res.note };
+          if (res.launchedExternal) {
+            launchedExternal = true;
+          }
+        }
+      }
+
+      const nextState: ActionQueueState = {
+        id: queueId,
+        steps: finalSteps,
+        createdAt: Date.now(),
+        returnPromptVisible: false,
+      };
+      setActiveQueue(nextState);
+
+      const doneCount = finalSteps.filter((s) => s.status === 'done').length;
+      const remainingCount = finalSteps.filter((s) => s.status === 'pending' || s.status === 'needs_choice').length;
+      const summaryLine =
+        labelText ||
+        (remainingCount > 0
+          ? `تم تجهيز ${finalSteps.length} عمليات متتالية — نُفذت ${doneCount}، والمتبقية ${remainingCount} جاهزة بضغطة واحدة بالأسفل.`
+          : `تم تنفيذ ${doneCount} من ${finalSteps.length} عمليات بنجاح.`);
+
+      appendMessage({
+        id: `ast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: 'assistant',
+        tone: remainingCount > 0 ? 'info' : 'success',
+        timestamp: nowTimeLabel(),
+        text: summaryLine,
+        queueSnapshot: finalSteps,
+      });
+    },
+    [
+      activeParties,
+      appendMessage,
+      autoExecute,
+      buildCustomerReminderMsg,
+      countryCode,
+      executeSingleQueueStep,
+      partyMultiCurrencyMap,
+      phoneContacts,
+    ]
+  );
+
   const executeCommand = useCallback(
     (
       raw: string,
-      opts?: { isVoice?: boolean; aiReplyFallback?: string; skipUserEcho?: boolean }
+      opts?: {
+        isVoice?: boolean;
+        aiReplyFallback?: string;
+        skipUserEcho?: boolean;
+        aiActions?: ProposedMobileAction[];
+      }
     ) => {
       const text = raw.trim();
       if (!text) return;
 
       setActiveTab('chat');
+      setShowQuickSheet(false);
       setInputText('');
       if (!opts?.skipUserEcho) {
         appendMessage({
@@ -1172,7 +1579,59 @@ export function MobileSmartAccountantModal({
         });
       }
 
-      const parsed = parseMobileVoiceCommand(text);
+      // If Gemini already returned structured mobile tool calls, execute them directly!
+      if (opts?.aiActions && opts.aiActions.length > 0) {
+        const aiCmds = geminiActionsToCommands(opts.aiActions, text);
+        if (aiCmds.length > 1) {
+          launchCommandQueue(aiCmds, opts.aiReplyFallback);
+          return;
+        }
+        if (aiCmds.length === 1) {
+          launchCommandQueue(aiCmds, opts.aiReplyFallback);
+          return;
+        }
+      }
+
+      // Multi-step sequential command chain (e.g., "اتصل لعبدالسلام الخدري ثم عثمان العولي ثم محمد علي فضل")
+      const chain = parseMobileVoiceCommandChain(text);
+      const hasAnyUnknown = chain.some((c) => c.intent === 'unknown');
+      if (chain.length > 1 && !hasAnyUnknown) {
+        launchCommandQueue(chain);
+        return;
+      }
+
+      // If complex/ambiguous multi-clause text and Gemini is available, let Gemini resolve cleanly
+      if (chain.length > 1 && hasAnyUnknown && isOnline && resolveSmartApiUrl() && auth.currentUser) {
+        setProcessing(true);
+        setProcessingLabel('جارٍ تحليل العمليات عبر Gemini...');
+        void askCloudSmartAccountant({ text }).then((aiRes) => {
+          setProcessing(false);
+          const aiCmds =
+            aiRes?.proposedActions && aiRes.proposedActions.length > 0
+              ? geminiActionsToCommands(aiRes.proposedActions, text)
+              : [];
+          if (aiCmds.length > 0) {
+            launchCommandQueue(aiCmds, aiRes?.reply);
+            return;
+          }
+          // Fall back to executing all recognized local steps if Gemini returned text only
+          const usableLocal = chain.filter((c) => c.intent !== 'unknown');
+          if (usableLocal.length > 0) {
+            launchCommandQueue(usableLocal, aiRes?.reply);
+            return;
+          }
+          appendMessage({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            tone: aiRes?.reply ? 'info' : 'warning',
+            timestamp: nowTimeLabel(),
+            text: aiRes?.reply || aiRes?.error || 'لم أفهم تسلسل الأوامر بدقة — جرّب: «اتصل بـ أ ثم ب ثم ج».',
+          });
+        });
+        return;
+      }
+
+      const parsed = chain[0] || parseMobileVoiceCommand(text);
 
       // Summary commands (offline, instant, 100% accurate from live mobile ledger!)
       if (parsed.intent === 'summary') {
@@ -1314,12 +1773,19 @@ export function MobileSmartAccountantModal({
           });
           return;
         }
-        // If online and this looks like an open accounting question, ask cloud AI automatically!
+        // If online and this looks like an open accounting or natural phone command, ask Gemini automatically!
         if (isOnline && resolveSmartApiUrl() && auth.currentUser && parsed.intent === 'unknown') {
           setProcessing(true);
-          setProcessingLabel('جارٍ سؤال المحاسب الذكي...');
+          setProcessingLabel('جارٍ التحليل عبر Gemini...');
           void askCloudSmartAccountant({ text }).then((aiRes) => {
             setProcessing(false);
+            if (aiRes?.proposedActions && aiRes.proposedActions.length > 0) {
+              const aiCmds = geminiActionsToCommands(aiRes.proposedActions, text);
+              if (aiCmds.length > 0) {
+                launchCommandQueue(aiCmds, aiRes.reply);
+                return;
+              }
+            }
             if (aiRes?.reply) {
               appendMessage({
                 id: `ast_${Date.now()}`,
@@ -1336,7 +1802,7 @@ export function MobileSmartAccountantModal({
                 timestamp: nowTimeLabel(),
                 text:
                   aiRes?.error ||
-                  `لم أجد «${parsed.recipientQuery || text}» في الحسابات أو جهات الاتصال. جرّب: «إجمالي الديون» أو «اتصل لـ ...» أو «كم حساب ...».`,
+                  `لم أجد «${parsed.recipientQuery || text}» في الحسابات أو جهات الاتصال. جرّب: «إجمالي الديون» أو «اتصل لـ ...» أو «اتصل لـ أ ثم ب».`,
               });
             }
           });
@@ -1500,6 +1966,7 @@ export function MobileSmartAccountantModal({
       executeSummary,
       handleScheduleForMatch,
       isOnline,
+      launchCommandQueue,
       partyMultiCurrencyMap,
       phoneContacts,
       preferredWhatsAppApp,
@@ -1646,6 +2113,7 @@ export function MobileSmartAccountantModal({
               executeCommandRef.current(finalTranscript, {
                 isVoice: true,
                 aiReplyFallback: aiRes?.reply,
+                aiActions: aiRes?.proposedActions,
               });
               return;
             }
@@ -1915,37 +2383,56 @@ export function MobileSmartAccountantModal({
     typeof navigator !== 'undefined' &&
     Boolean((navigator as Navigator & { contacts?: { select?: unknown } }).contacts?.select);
 
+  const geminiReady = Boolean(isOnline && resolveSmartApiUrl() && auth.currentUser);
+  const nextPendingQueueStep = activeQueue?.steps.find(
+    (s) => s.status === 'pending' || s.status === 'needs_choice'
+  );
+  const nextPendingQueueIndex = nextPendingQueueStep && activeQueue
+    ? activeQueue.steps.findIndex((s) => s.id === nextPendingQueueStep.id)
+    : -1;
+
   return createPortal(
     <div
-      className="fixed inset-0 z-[130] h-[100dvh] w-full bg-[#0B0D11] text-slate-100 flex flex-col overflow-hidden"
+      className="fixed inset-0 z-[130] h-[100dvh] w-full bg-black text-slate-100 flex flex-col overflow-hidden"
       dir="rtl"
       role="dialog"
       aria-modal="true"
       aria-label="المحاسب الذكي"
     >
-      {/* Full-Screen Chat Header */}
-      <header className="shrink-0 bg-[#12161E] border-b border-[#D9B23B]/20 px-3 pt-[max(10px,env(safe-area-inset-top))] pb-2.5 space-y-2">
+      {/* Ultra-Minimal Pure-Black Header */}
+      <header className="shrink-0 bg-black/95 px-3 pt-[max(10px,env(safe-area-inset-top))] pb-2 space-y-2 border-b border-white/[0.06]">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={onClose}
               aria-label="العودة للحسابات"
-              className="w-10 h-10 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0 touch-manipulation"
+              className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center shrink-0 touch-manipulation"
             >
-              <ArrowRight className="w-5 h-5" />
+              <ArrowRight className="w-4.5 h-4.5" />
             </button>
-            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#9E7B1C] text-[#0B0D11] flex items-center justify-center shrink-0 shadow">
-              <Sparkles className="w-4.5 h-4.5" />
-            </div>
             <div className="min-w-0">
-              <h2 className="font-black text-[15px] text-[#F3D26B] leading-tight truncate">
-                المحاسب الذكي
-              </h2>
-              <p className="text-[10.5px] text-slate-400 truncate flex items-center gap-1">
-                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                <span>{isOnline ? 'صوت ذكي عالي الدقة + بيانات حية' : 'وضع الأوفلاين (بيانات الهاتف)'}</span>
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="font-bold text-[15px] text-white leading-tight truncate">
+                  المحاسب الذكي
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold border ${
+                    geminiReady
+                      ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-300'
+                      : isOnline
+                      ? 'bg-amber-500/10 border-amber-400/25 text-amber-200'
+                      : 'bg-white/[0.06] border-white/10 text-slate-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      geminiReady ? 'bg-emerald-400' : isOnline ? 'bg-amber-400' : 'bg-slate-400'
+                    }`}
+                  />
+                  {geminiReady ? 'Gemini' : 'محلي'}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -1954,10 +2441,10 @@ export function MobileSmartAccountantModal({
               type="button"
               onClick={() => setShowOptionsStrip((v) => !v)}
               aria-label="إعدادات الصوت والاتصال"
-              className={`w-9 h-9 rounded-full border flex items-center justify-center touch-manipulation ${
+              className={`w-9 h-9 rounded-full flex items-center justify-center touch-manipulation transition-colors ${
                 showOptionsStrip
-                  ? 'bg-[#D9B23B]/20 border-[#D9B23B]/50 text-[#F3D26B]'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                  ? 'bg-[#D9B23B]/20 text-[#F3D26B]'
+                  : 'bg-white/[0.06] text-slate-300 hover:bg-white/[0.12]'
               }`}
             >
               <SlidersHorizontal className="w-4 h-4" />
@@ -1965,26 +2452,28 @@ export function MobileSmartAccountantModal({
             {messages.length > 0 && activeTab === 'chat' && (
               <button
                 type="button"
-                onClick={resetChat}
+                onClick={() => {
+                  setActiveQueue(null);
+                  resetChat();
+                }}
                 aria-label="محادثة جديدة"
-                className="min-h-[36px] px-2.5 rounded-full bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 touch-manipulation"
+                className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center touch-manipulation"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>جديد</span>
+                <Plus className="w-4.5 h-4.5" />
               </button>
             )}
           </div>
         </div>
 
-        {/* Compact Tab Switcher */}
-        <div className="grid grid-cols-2 gap-1.5 bg-[#0B0D11] p-1 rounded-xl border border-slate-800">
+        {/* Calm Segmented Tab Switcher */}
+        <div className="grid grid-cols-2 gap-1 bg-white/[0.05] p-0.5 rounded-full max-w-xs mx-auto">
           <button
             type="button"
             onClick={() => setActiveTab('chat')}
-            className={`min-h-[34px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
+            className={`min-h-[30px] rounded-full text-[11.5px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
               activeTab === 'chat'
-                ? 'bg-[#D9B23B] text-[#0B0D11]'
-                : 'text-slate-300 hover:bg-slate-800/60'
+                ? 'bg-white/[0.14] text-white'
+                : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <MessageCircle className="w-3.5 h-3.5" />
@@ -1996,10 +2485,10 @@ export function MobileSmartAccountantModal({
               refreshScheduledJobs();
               setActiveTab('scheduled');
             }}
-            className={`min-h-[34px] rounded-lg text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
+            className={`min-h-[30px] rounded-full text-[11.5px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation ${
               activeTab === 'scheduled'
-                ? 'bg-[#D9B23B] text-[#0B0D11]'
-                : 'text-slate-300 hover:bg-slate-800/60'
+                ? 'bg-white/[0.14] text-white'
+                : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <CalendarClock className="w-3.5 h-3.5" />
@@ -2009,40 +2498,40 @@ export function MobileSmartAccountantModal({
 
         {/* Optional Collapsible Voice/Sync Strip */}
         {showOptionsStrip && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[11px]">
             <button
               type="button"
               onClick={() => setAutoExecute((v) => !v)}
-              className={`min-h-[32px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 touch-manipulation ${
+              className={`min-h-[30px] px-2.5 rounded-full border font-semibold inline-flex items-center gap-1 touch-manipulation ${
                 autoExecute
-                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                  ? 'bg-emerald-500/12 border-emerald-400/30 text-emerald-300'
+                  : 'bg-white/[0.04] border-white/10 text-slate-400'
               }`}
             >
-              <Zap className="w-3.5 h-3.5" />
+              <Zap className="w-3 h-3" />
               <span>تنفيذ مباشر: {autoExecute ? 'مفعّل' : 'متوقف'}</span>
             </button>
             <button
               type="button"
               onClick={() => setOfflineVoiceMode((v) => !v)}
-              className={`min-h-[32px] px-2.5 rounded-lg border font-bold inline-flex items-center gap-1 touch-manipulation ${
+              className={`min-h-[30px] px-2.5 rounded-full border font-semibold inline-flex items-center gap-1 touch-manipulation ${
                 offlineVoiceMode
-                  ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                  ? 'bg-sky-500/12 border-sky-400/30 text-sky-200'
+                  : 'bg-white/[0.04] border-white/10 text-slate-400'
               }`}
               title={hasOnDeviceVoiceEngine ? 'محرك الصوت المحلي متاح' : 'يستخدم الصوت الذكي السحابي تلقائياً عند توفر الإنترنت'}
             >
-              <WifiOff className="w-3.5 h-3.5" />
-              <span>صوت بدون نت: {offlineVoiceMode ? 'مفعّل' : 'تلقائي'}</span>
+              <WifiOff className="w-3 h-3" />
+              <span>بدون نت: {offlineVoiceMode ? 'مفعّل' : 'تلقائي'}</span>
             </button>
             {canPickBrowserContacts && (
               <button
                 type="button"
                 onClick={handlePickBrowserContacts}
                 disabled={browserPickBusy}
-                className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1 touch-manipulation"
+                className="min-h-[30px] px-2.5 rounded-full bg-white/[0.06] border border-white/10 text-slate-200 font-semibold inline-flex items-center gap-1 touch-manipulation"
               >
-                {browserPickBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookUser className="w-3.5 h-3.5 text-[#D9B23B]" />}
+                {browserPickBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <BookUser className="w-3 h-3 text-[#D9B23B]" />}
                 <span>جهات</span>
               </button>
             )}
@@ -2052,9 +2541,9 @@ export function MobileSmartAccountantModal({
                 invalidatePhoneContactsCache();
                 refreshContacts(true);
               }}
-              className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 inline-flex items-center gap-1 touch-manipulation"
+              className="min-h-[30px] px-2.5 rounded-full bg-white/[0.06] border border-white/10 text-slate-300 inline-flex items-center gap-1 touch-manipulation"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className="w-3 h-3" />
               <span className="font-mono-num">{phoneContacts.length}</span>
             </button>
           </div>
@@ -2064,20 +2553,18 @@ export function MobileSmartAccountantModal({
       {/* Main Content Area */}
       {activeTab === 'chat' ? (
         <>
-          <main className="flex-1 overflow-y-auto px-3.5 py-4 space-y-3.5">
+          <main className="flex-1 overflow-y-auto px-4 py-4 space-y-5">
             {/* Permission Banners (only when needed) */}
             {contactsBridgePresent && !contactsPermissionGranted && (
-              <div className="rounded-2xl bg-amber-500/12 border border-amber-400/35 p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[12px] font-bold text-amber-200 flex items-center gap-1.5">
-                    <BookUser className="w-4 h-4 shrink-0" />
-                    <span>فعّل جهات الاتصال للوصول لأي شخص</span>
-                  </div>
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2 max-w-2xl mx-auto">
+                <div className="min-w-0 text-[12px] font-semibold text-amber-200 flex items-center gap-1.5">
+                  <BookUser className="w-4 h-4 shrink-0" />
+                  <span>فعّل جهات الاتصال للبحث وتنفيذ المكالمات</span>
                 </div>
                 <button
                   type="button"
                   onClick={handleRequestContacts}
-                  className="min-h-[34px] px-3 rounded-xl bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11px] whitespace-nowrap shrink-0 touch-manipulation"
+                  className="min-h-[32px] px-3 rounded-full bg-[#D9B23B] text-black font-bold text-[11px] whitespace-nowrap shrink-0 touch-manipulation"
                 >
                   منح الإذن
                 </button>
@@ -2085,41 +2572,43 @@ export function MobileSmartAccountantModal({
             )}
 
             {hasSchedulerBridge && !exactAlarmAllowed && (
-              <div className="rounded-2xl bg-sky-500/12 border border-sky-400/30 p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0 text-[12px] font-bold text-sky-200 flex items-center gap-1.5">
+              <div className="rounded-2xl bg-sky-500/10 border border-sky-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2 max-w-2xl mx-auto">
+                <div className="min-w-0 text-[12px] font-semibold text-sky-200 flex items-center gap-1.5">
                   <BellRing className="w-4 h-4 shrink-0" />
-                  <span>فعّل المنبهات الدقيقة لوصول الرسائل المجدولة في وقتها</span>
+                  <span>فعّل المنبهات الدقيقة للرسائل المجدولة</span>
                 </div>
                 <button
                   type="button"
                   onClick={handleOpenExactAlarmSettings}
-                  className="min-h-[34px] px-2.5 rounded-xl bg-sky-400 text-[#0B0D11] font-extrabold text-[11px] shrink-0 touch-manipulation"
+                  className="min-h-[32px] px-3 rounded-full bg-sky-400 text-black font-bold text-[11px] shrink-0 touch-manipulation"
                 >
                   تفعيل
                 </button>
               </div>
             )}
 
-            {/* Empty Welcome Screen (Full-screen Chat style) */}
+            {/* Empty Welcome Screen (Ultra-minimal pure-black style) */}
             {messages.length === 0 ? (
-              <div className="pt-8 pb-4 space-y-6 max-w-md mx-auto">
-                <div className="text-center space-y-2">
-                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#9E7B1C] text-[#0B0D11] flex items-center justify-center mx-auto shadow-lg">
-                    <Sparkles className="w-7 h-7" />
+              <div className="pt-12 pb-6 space-y-7 max-w-md mx-auto">
+                <div className="text-center space-y-2.5">
+                  <div className="w-11 h-11 rounded-full bg-white/[0.07] text-[#F3D26B] flex items-center justify-center mx-auto">
+                    <Sparkles className="w-5 h-5" />
                   </div>
-                  <h3 className="text-xl font-black text-white">كيف أساعدك في حساباتك؟</h3>
+                  <h3 className="text-xl font-bold text-white">كيف أساعدك؟</h3>
                   <p className="text-[12.5px] text-slate-400 leading-relaxed">
-                    اضغط الميكروفون بالأسفل وتحدث بحرية — سأفرّغ الصوت بدقة، وأجيب عن الأرصدة والديون، وأنفّذ الاتصال والواتساب والرسائل المجدولة.
+                    نفّذ أمراً مباشراً أو عدة أوامر متتالية بصوتك أو كتابة:
+                    <br />
+                    <span className="text-slate-300">«اتصل لـ ... ثم ...»</span> · <span className="text-slate-300">«واتساب إلى ... ثم ...»</span>
                   </p>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="flex flex-wrap justify-center gap-2">
                   {quickExamples.map((ex) => (
                     <button
                       key={ex.label}
                       type="button"
                       onClick={() => executeCommand(ex.cmd)}
-                      className="min-h-[44px] px-3 py-2.5 rounded-2xl bg-[#151A24] hover:bg-[#1E2533] border border-slate-700/80 text-[12px] font-bold text-slate-100 text-right leading-snug touch-manipulation"
+                      className="min-h-[38px] px-3.5 py-2 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[12px] font-medium text-slate-200 touch-manipulation transition-colors"
                     >
                       {ex.label}
                     </button>
@@ -2127,8 +2616,8 @@ export function MobileSmartAccountantModal({
                 </div>
               </div>
             ) : (
-              /* Conversation Messages Stream */
-              <div className="space-y-3.5 max-w-2xl mx-auto">
+              /* Conversation Messages Stream — open unboxed assistant text on pure black */
+              <div className="space-y-5 max-w-2xl mx-auto">
                 {messages.map((msg) => {
                   const isUser = msg.role === 'user';
                   const fb = msg.feedback;
@@ -2140,54 +2629,49 @@ export function MobileSmartAccountantModal({
                       className={`flex ${isUser ? 'justify-start' : 'justify-end'}`}
                     >
                       <div
-                        className={`max-w-[92%] space-y-2.5 ${
+                        className={`space-y-2.5 ${
                           isUser
-                            ? 'rounded-2xl rounded-tr-sm bg-[#1E2634] border border-[#D9B23B]/35 px-3.5 py-2.5 text-slate-100'
-                            : 'w-full rounded-2xl rounded-tl-sm bg-[#141923] border border-slate-800 px-3.5 py-3 text-slate-100'
+                            ? 'max-w-[85%] rounded-3xl bg-[#1E1E24] px-4 py-2.5 text-slate-100'
+                            : 'w-full text-slate-100 px-0.5'
                         }`}
                       >
                         <div className="flex items-start gap-2">
                           {!isUser && (
                             <div
-                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                              className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
                                 msg.tone === 'success'
-                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
                                   : msg.tone === 'warning'
-                                  ? 'bg-amber-500/20 text-amber-300'
+                                  ? 'bg-amber-500/15 text-amber-300'
                                   : msg.tone === 'error'
-                                  ? 'bg-red-500/20 text-red-300'
-                                  : 'bg-[#D9B23B]/20 text-[#F3D26B]'
+                                  ? 'bg-red-500/15 text-red-300'
+                                  : 'bg-white/[0.08] text-[#F3D26B]'
                               }`}
                             >
                               {msg.tone === 'success' ? (
-                                <CheckCircle2 className="w-4 h-4" />
+                                <CheckCircle2 className="w-3.5 h-3.5" />
                               ) : fb?.command.intent === 'summary' ? (
                                 fb.command.summaryKind === 'cashboxes' ? (
-                                  <Wallet className="w-4 h-4" />
+                                  <Wallet className="w-3.5 h-3.5" />
                                 ) : (
-                                  <TrendingUp className="w-4 h-4" />
+                                  <TrendingUp className="w-3.5 h-3.5" />
                                 )
                               ) : fb?.matches?.length ? (
-                                <UserCheck className="w-4 h-4" />
+                                <UserCheck className="w-3.5 h-3.5" />
                               ) : (
                                 <Sparkles className="w-3.5 h-3.5" />
                               )}
                             </div>
                           )}
                           <div className="min-w-0 flex-1">
-                            <div className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words font-medium flex items-start gap-1.5">
+                            <div className="text-[14.5px] leading-relaxed whitespace-pre-wrap break-words font-normal flex items-start gap-1.5">
                               {isUser && msg.isVoice && (
                                 <Mic className="w-3.5 h-3.5 text-[#F3D26B] shrink-0 mt-1" />
                               )}
                               <span>{msg.text}</span>
                             </div>
                             {fb?.statusSubtitle && (
-                              <p className="text-[11px] text-slate-400 mt-0.5">{fb.statusSubtitle}</p>
-                            )}
-                            {msg.timestamp && (
-                              <div className="text-[10px] text-slate-500 mt-1 font-mono-num">
-                                {msg.timestamp}
-                              </div>
+                              <p className="text-[11.5px] text-slate-400 mt-0.5">{fb.statusSubtitle}</p>
                             )}
                           </div>
                         </div>
@@ -2253,14 +2737,15 @@ export function MobileSmartAccountantModal({
                                 </button>
                               )}
                             </div>
-                            <textarea
+                            <ImeSafeTextarea
                               value={activeDraft}
+                              dir="rtl"
                               onChange={(e) =>
                                 setDraftMessages((prev) => ({ ...prev, [fb.id]: e.target.value }))
                               }
                               rows={2}
                               placeholder="اكتب نص الرسالة..."
-                              className="w-full rounded-xl bg-[#0B0D11] border border-slate-700 focus:border-[#D9B23B] focus:outline-none p-2.5 text-[12px] text-slate-100 leading-relaxed resize-none"
+                              className="w-full rounded-xl bg-white/[0.04] border border-white/10 focus:border-[#D9B23B]/60 focus:outline-none p-2.5 text-[12.5px] text-slate-100 leading-relaxed resize-none"
                             />
 
                             {/* Schedule Preset Row */}
@@ -2519,11 +3004,11 @@ export function MobileSmartAccountantModal({
               </div>
             )}
 
-            {/* Processing Indicator Bubble */}
+            {/* Calm Unboxed Processing Indicator */}
             {processing && (
-              <div className="flex justify-end max-w-2xl mx-auto">
-                <div className="rounded-2xl bg-[#141923] border border-[#D9B23B]/30 px-3.5 py-2.5 text-[12.5px] text-[#F3D26B] font-bold inline-flex items-center gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin" />
+              <div className="flex justify-end max-w-2xl mx-auto px-0.5">
+                <div className="text-[13px] text-[#F3D26B] font-medium inline-flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   <span>{processingLabel}</span>
                 </div>
               </div>
@@ -2532,19 +3017,155 @@ export function MobileSmartAccountantModal({
             <div ref={scrollEndRef} />
           </main>
 
-          {/* Fixed Bottom Composer Bar (Chat Style) */}
-          <footer className="shrink-0 bg-[#12161E] border-t border-slate-800 px-3 pt-2.5 pb-[max(12px,env(safe-area-inset-bottom))] space-y-2">
+          {/* Live Sequential Multi-Action Queue Bar (shows when chained commands are active) */}
+          {activeQueue && activeQueue.steps.length > 0 && (
+            <div className="shrink-0 px-3 pb-1.5 max-w-2xl w-full mx-auto">
+              <div
+                className={`rounded-2xl border px-3 py-2.5 space-y-2 transition-colors ${
+                  activeQueue.returnPromptVisible && nextPendingQueueStep
+                    ? 'bg-[#1D1B12] border-[#D9B23B]/55'
+                    : 'bg-[#141418] border-white/10'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5 text-slate-200 font-bold min-w-0">
+                    <Zap className="w-3.5 h-3.5 text-[#F3D26B] shrink-0" />
+                    <span className="truncate">
+                      قائمة التنفيذ المتتالي ({activeQueue.steps.filter((s) => s.status === 'done').length}/{activeQueue.steps.length})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveQueue(null)}
+                    aria-label="إغلاق القائمة"
+                    className="p-0.5 text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Compact Step Pills */}
+                <div className="flex flex-wrap gap-1.5">
+                  {activeQueue.steps.map((step, idx) => {
+                    const name = step.selectedMatch?.name || step.command.recipientQuery || 'ملخص';
+                    const intentIcon =
+                      step.command.intent === 'call'
+                        ? 'اتصال'
+                        : step.command.intent === 'whatsapp'
+                        ? 'واتساب'
+                        : step.command.intent === 'sms'
+                        ? 'SMS'
+                        : 'حساب';
+                    return (
+                      <div
+                        key={step.id}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-semibold border ${
+                          step.status === 'done'
+                            ? 'bg-emerald-500/12 border-emerald-400/25 text-emerald-300'
+                            : step.status === 'skipped' || step.status === 'not_found'
+                            ? 'bg-white/[0.04] border-white/10 text-slate-400 line-through'
+                            : idx === nextPendingQueueIndex
+                            ? 'bg-[#D9B23B]/18 border-[#D9B23B]/50 text-[#F3D26B]'
+                            : 'bg-white/[0.05] border-white/10 text-slate-300'
+                        }`}
+                      >
+                        <span className="font-mono-num">{idx + 1}.</span>
+                        <span>{intentIcon}: {name}</span>
+                        {step.status === 'done' && <Check className="w-3 h-3" />}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Primary Next-Step Trigger */}
+                {nextPendingQueueStep && (
+                  <div className="space-y-1.5 pt-0.5">
+                    {nextPendingQueueStep.status === 'needs_choice' && nextPendingQueueStep.matches.length > 0 ? (
+                      <div className="space-y-1">
+                        <div className="text-[10.5px] text-amber-300 font-semibold">
+                          اختر جهة الاتصال الصحيحة للخطوة {nextPendingQueueIndex + 1}:
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {nextPendingQueueStep.matches.slice(0, 4).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => advanceQueueFrom(activeQueue.id, nextPendingQueueStep.id, m)}
+                              className="min-h-[32px] px-2.5 rounded-full bg-[#D9B23B] text-black text-[11px] font-bold inline-flex items-center gap-1 touch-manipulation"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>{m.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => advanceQueueFrom(activeQueue.id, nextPendingQueueStep.id)}
+                          className="flex-1 min-h-[38px] px-3.5 rounded-full bg-[#D9B23B] hover:bg-[#E5C14D] text-black text-[12px] font-extrabold inline-flex items-center justify-center gap-1.5 touch-manipulation"
+                        >
+                          {nextPendingQueueStep.command.intent === 'call' ? (
+                            <PhoneCall className="w-3.5 h-3.5" />
+                          ) : nextPendingQueueStep.command.intent === 'whatsapp' ? (
+                            <MessageCircle className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5" />
+                          )}
+                          <span className="truncate">
+                            تنفيذ التالي ({nextPendingQueueIndex + 1}/{activeQueue.steps.length}):{' '}
+                            {nextPendingQueueStep.selectedMatch?.name || nextPendingQueueStep.command.recipientQuery}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => skipQueueStep(activeQueue.id, nextPendingQueueStep.id)}
+                          aria-label="تخطي الخطوة"
+                          className="min-h-[38px] px-3 rounded-full bg-white/[0.06] border border-white/10 text-slate-300 text-[11px] font-semibold inline-flex items-center gap-1 touch-manipulation"
+                        >
+                          <SkipForward className="w-3.5 h-3.5" />
+                          <span>تخطي</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Floating Pure-Black Bottom Pill Composer */}
+          <footer className="shrink-0 bg-black px-3 pt-1.5 pb-[max(12px,env(safe-area-inset-bottom))] space-y-2 relative">
+            {showQuickSheet && !listening && (
+              <div className="max-w-2xl mx-auto rounded-2xl bg-[#16161B] border border-white/10 p-2 flex flex-wrap gap-1.5">
+                {quickExamples.map((ex) => (
+                  <button
+                    key={ex.label}
+                    type="button"
+                    onClick={() => {
+                      setShowQuickSheet(false);
+                      executeCommand(ex.cmd);
+                    }}
+                    className="min-h-[34px] px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-slate-100 text-[11.5px] font-medium touch-manipulation"
+                  >
+                    {ex.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {voiceError && (
-              <div className="rounded-xl bg-red-500/15 border border-red-400/35 px-3 py-2 text-[11.5px] text-red-200 font-semibold flex flex-wrap items-center justify-between gap-2">
+              <div className="max-w-2xl mx-auto rounded-2xl bg-red-500/12 border border-red-400/25 px-3 py-2 text-[11.5px] text-red-200 font-medium flex flex-wrap items-center justify-between gap-2">
                 <span>{voiceError}</span>
                 <div className="flex items-center gap-1.5">
                   {voicePackMissing && (
                     <button
                       type="button"
                       onClick={handleOpenOfflineVoiceSettings}
-                      className="min-h-[30px] px-2.5 rounded-lg bg-[#D9B23B] text-[#0B0D11] font-extrabold text-[11px] inline-flex items-center gap-1 touch-manipulation"
+                      className="min-h-[28px] px-2.5 rounded-full bg-[#D9B23B] text-black font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
                     >
-                      <Settings2 className="w-3.5 h-3.5" />
+                      <Settings2 className="w-3 h-3" />
                       <span>إعداد الصوت</span>
                     </button>
                   )}
@@ -2561,21 +3182,21 @@ export function MobileSmartAccountantModal({
             )}
 
             {listening ? (
-              /* Live Voice Recording Strip */
-              <div className="rounded-2xl bg-rose-500/15 border border-rose-400/45 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+              /* Calm Live Voice Recording Pill */
+              <div className="max-w-2xl mx-auto rounded-full bg-[#1C1417] border border-rose-400/35 px-3.5 py-2 flex items-center justify-between gap-2.5">
                 <div className="min-w-0 flex items-center gap-2.5 flex-1">
-                  <span className="relative flex h-3.5 w-3.5 shrink-0">
+                  <span className="relative flex h-3 w-3 shrink-0">
                     <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-rose-500" />
+                    <span className="relative inline-flex rounded-full h-3 w-3 bg-rose-500" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-[12px] font-black text-rose-100 flex items-center gap-2">
+                    <div className="text-[11.5px] font-bold text-rose-100 flex items-center gap-2">
                       <span>جارٍ الاستماع</span>
                       <span className="font-mono-num text-rose-300">
                         00:{String(recordingSec).padStart(2, '0')}
                       </span>
                     </div>
-                    <p className="text-[11px] text-rose-200/90 truncate">
+                    <p className="text-[11px] text-rose-200/85 truncate">
                       {partialText || 'تحدث الآن بوضوح...'}
                     </p>
                   </div>
@@ -2585,22 +3206,22 @@ export function MobileSmartAccountantModal({
                   <button
                     type="button"
                     onClick={cancelVoiceRecording}
-                    className="min-h-[38px] px-3 rounded-xl bg-slate-900 border border-rose-400/40 text-rose-200 font-bold text-[11.5px] touch-manipulation"
+                    className="min-h-[34px] px-3 rounded-full bg-white/[0.08] text-rose-200 font-semibold text-[11px] touch-manipulation"
                   >
                     إلغاء
                   </button>
                   <button
                     type="button"
                     onClick={stopVoiceAndSend}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-500 text-white font-black text-[11.5px] inline-flex items-center gap-1 touch-manipulation"
+                    className="min-h-[34px] px-3.5 rounded-full bg-emerald-500 text-black font-bold text-[11px] inline-flex items-center gap-1 touch-manipulation"
                   >
-                    <Check className="w-4 h-4" />
+                    <Check className="w-3.5 h-3.5" />
                     <span>إرسال</span>
                   </button>
                 </div>
               </div>
             ) : (
-              /* Pill-Rounded Chat Composer */
+              /* Floating Minimal Dark Pill Composer (matches reference aesthetic) */
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -2608,34 +3229,47 @@ export function MobileSmartAccountantModal({
                     executeCommand(inputText);
                   }
                 }}
-                className="flex items-end gap-2 max-w-2xl mx-auto"
+                className="max-w-2xl mx-auto rounded-[28px] bg-[#18181D] border border-white/10 focus-within:border-white/25 px-2 py-1.5 flex items-end gap-1.5 shadow-2xl"
               >
-                <div className="flex-1 min-w-0 rounded-3xl bg-[#0B0D11] border border-slate-700 focus-within:border-[#D9B23B] px-3.5 py-2 flex items-end gap-2">
-                  <textarea
-                    ref={textareaRef}
-                    rows={1}
-                    value={inputText}
-                    onChange={(e) => setInputText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        if (inputText.trim() && !processing) executeCommand(inputText);
-                      }
-                    }}
-                    disabled={processing}
-                    placeholder="اكتب أمراً أو تحدث بالصوت..."
-                    className="flex-1 min-w-0 bg-transparent text-[13.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none max-h-28 leading-relaxed py-1"
-                  />
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickSheet((v) => !v)}
+                  aria-label="أوامر سريعة"
+                  className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors touch-manipulation ${
+                    showQuickSheet ? 'bg-white/[0.16] text-white' : 'text-slate-300 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Plus className={`w-5 h-5 transition-transform ${showQuickSheet ? 'rotate-45' : ''}`} />
+                </button>
+
+                <ImeSafeTextarea
+                  ref={textareaRef}
+                  data-enter-ignore="true"
+                  dir="rtl"
+                  enterKeyHint="send"
+                  rows={1}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeComposingKeyEvent(e)) return;
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      if (inputText.trim() && !processing) executeCommand(inputText);
+                    }
+                  }}
+                  disabled={processing}
+                  placeholder="اسأل أو اطلب تنفيذ أمر..."
+                  className="flex-1 min-w-0 bg-transparent text-[14.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none max-h-28 leading-relaxed py-2 px-1"
+                />
 
                 {inputText.trim() ? (
                   <button
                     type="submit"
                     disabled={processing}
                     aria-label="إرسال الأمر"
-                    className="w-12 h-12 rounded-full bg-[#D9B23B] disabled:opacity-40 text-[#0B0D11] flex items-center justify-center shrink-0 shadow-lg touch-manipulation"
+                    className="w-10 h-10 rounded-full bg-[#D9B23B] disabled:opacity-40 text-black flex items-center justify-center shrink-0 active:scale-95 transition-transform touch-manipulation"
                   >
-                    <Send className="w-5 h-5" />
+                    <Send className="w-4.5 h-4.5" />
                   </button>
                 ) : (
                   <button
@@ -2643,9 +3277,9 @@ export function MobileSmartAccountantModal({
                     disabled={processing}
                     onClick={() => void startVoiceRecording()}
                     aria-label="تسجيل أمر صوتي"
-                    className="w-12 h-12 rounded-full bg-gradient-to-br from-[#F3D26B] via-[#D9B23B] to-[#A6811E] disabled:opacity-40 text-[#0B0D11] flex items-center justify-center shrink-0 shadow-lg active:scale-95 transition-transform touch-manipulation"
+                    className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.15] disabled:opacity-40 text-slate-100 flex items-center justify-center shrink-0 active:scale-95 transition-transform touch-manipulation"
                   >
-                    <Mic className="w-5 h-5" />
+                    <Mic className="w-4.5 h-4.5" />
                   </button>
                 )}
               </form>

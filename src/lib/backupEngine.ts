@@ -724,6 +724,78 @@ const BACKUP_COLLECTION_KEYS: BackupCollectionKey[] = [
   'vouchers',
 ];
 
+function utf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    try {
+      return new TextEncoder().encode(str).byteLength;
+    } catch {
+      // fall through
+    }
+  }
+  return str.length * 2;
+}
+
+/**
+ * Produces a compact settings map for the Firestore backup section so Batch 1
+ * (manifest + settings) stays lightweight over HTTP long-polling on slow networks
+ * and always well under Firestore's 1 MiB document limit. Full untrimmed settings
+ * remain stored in Local IndexedDB, JSON export, Google Drive, and Relay backups.
+ */
+function compactSettingsForFirestore(
+  rawSettings: Record<string, unknown>,
+  minimal = false
+): Record<string, unknown> {
+  const base = stripUndefinedDeep({ ...(rawSettings || {}) }) as Record<string, unknown>;
+  if (Array.isArray(base.exchangeRateHistory)) {
+    base.exchangeRateHistory = minimal ? [] : base.exchangeRateHistory.slice(-20);
+  }
+  if (Array.isArray(base.appUpdates)) {
+    base.appUpdates = minimal ? [] : base.appUpdates.slice(0, 10);
+  }
+  if (Array.isArray(base.syncedDevices)) {
+    base.syncedDevices = minimal ? [] : base.syncedDevices.slice(0, 10);
+  }
+  if (minimal) {
+    if (typeof base.companyLogo === 'string' && base.companyLogo.length > 0) {
+      delete base.companyLogo;
+    }
+    if (base.autoSchedule && typeof base.autoSchedule === 'object') {
+      const sched = { ...(base.autoSchedule as Record<string, unknown>) };
+      delete sched.autoTextStateJson;
+      base.autoSchedule = sched;
+    }
+    return base;
+  }
+
+  let approxBytes = 0;
+  try {
+    approxBytes = utf8ByteLength(JSON.stringify(base));
+  } catch {
+    approxBytes = 200 * 1024;
+  }
+
+  // First trim heavy cached auto-text state if settings exceed 100 KB UTF-8
+  if (approxBytes > 100 * 1024 && base.autoSchedule && typeof base.autoSchedule === 'object') {
+    const sched = { ...(base.autoSchedule as Record<string, unknown>) };
+    if (typeof sched.autoTextStateJson === 'string' && utf8ByteLength(sched.autoTextStateJson) > 24 * 1024) {
+      delete sched.autoTextStateJson;
+      base.autoSchedule = sched;
+      try {
+        approxBytes = utf8ByteLength(JSON.stringify(base));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Next trim oversized inline base64 logo if still above 110 KB UTF-8
+  if (approxBytes > 110 * 1024 && typeof base.companyLogo === 'string' && utf8ByteLength(base.companyLogo) > 48 * 1024) {
+    delete base.companyLogo;
+  }
+
+  return base;
+}
+
 export async function uploadCloudBackupSnapshot(params: {
   ownerId: string;
   payload: FullBackupPayload;
@@ -759,6 +831,9 @@ export async function uploadCloudBackupSnapshot(params: {
   if (!auth.currentUser) {
     throw new Error('FIRESTORE_UNAUTHENTICATED');
   }
+  if (auth.currentUser.emailVerified === false) {
+    throw new Error('FIRESTORE_EMAIL_NOT_VERIFIED');
+  }
   await enableFirestoreSync().catch(() => {});
   const backupDate = params.payload.backupDate || todayISO();
   const nowDate = new Date();
@@ -776,7 +851,7 @@ export async function uploadCloudBackupSnapshot(params: {
   const sectionWrites: SectionWrite[] = [];
   const sectionKeys: string[] = [];
 
-  // Always write settings section first so sectionKeys is guaranteed non-empty
+  // Always write compact settings section first so sectionKeys is guaranteed non-empty
   sectionKeys.push('settings');
   sectionWrites.push({
     sectionId: 'settings',
@@ -785,7 +860,10 @@ export async function uploadCloudBackupSnapshot(params: {
       backupId,
       collectionName: 'settings',
       pageIndex: 0,
-      settingsData: stripUndefinedDeep(params.payload.settings || {}),
+      settingsData: compactSettingsForFirestore(
+        (params.payload.settings || {}) as unknown as Record<string, unknown>,
+        false
+      ),
       createdAt: serverTimestamp(),
     },
   });
@@ -857,14 +935,14 @@ export async function uploadCloudBackupSnapshot(params: {
 
   // Write manifest IN THE FIRST BATCH so firestore.rules existsAfter(/backups/{backupId})
   // always passes even when a workspace spans multiple batches.
-  // Keep Batch 1 strictly manifest + settings (1 section) and cap data batches at ~180 KB / 2 sections
-  // so uploads commit reliably over Firestore HTTP long-polling inside the Windows EXE.
+  // Keep Batch 1 strictly manifest + compact settings (1 section) and cap data batches at
+  // ~95 KB UTF-8 (Arabic is 2 bytes/char!) so HTTP long-polling commits reliably on slow networks.
   const MAX_SECTIONS_PER_BATCH = 2;
-  const MAX_BATCH_BYTES = 180 * 1024;
+  const MAX_BATCH_BYTES = 95 * 1024;
   const totalSections = Math.max(1, sectionWrites.length);
   const sectionSizes = sectionWrites.map((sw) => {
     try {
-      return JSON.stringify(sw.data).length;
+      return utf8ByteLength(JSON.stringify(sw.data));
     } catch {
       return 64 * 1024;
     }
@@ -889,7 +967,7 @@ export async function uploadCloudBackupSnapshot(params: {
   const commitBatchWithRetry = async (
     buildBatch: () => ReturnType<typeof writeBatch>,
     batchNo: number,
-    timeoutMs = 50_000,
+    timeoutMs = 35_000,
     maxAttempts = 2
   ) => {
     let lastErr: unknown = null;
@@ -914,7 +992,7 @@ export async function uploadCloudBackupSnapshot(params: {
         if (!isTimeout || isQuotaExceededError(err) || attempt >= maxAttempts) {
           throw err;
         }
-        await new Promise((r) => setTimeout(r, 1200 * attempt));
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
       } finally {
         if (timer !== null) clearTimeout(timer);
       }
@@ -936,7 +1014,7 @@ export async function uploadCloudBackupSnapshot(params: {
         const batch = writeBatch(db);
         batch.set(doc(db, 'backups', backupId), manifestData);
         return batch;
-      }, 1, 40_000, 3);
+      }, 1, 35_000, 3);
       params.onProgress?.({
         done: 1,
         total: 1,
@@ -972,42 +1050,76 @@ export async function uploadCloudBackupSnapshot(params: {
               return batch;
             },
             batchIndex,
-            50_000,
+            35_000,
             slice.length > 1 ? 1 : 2
           );
           committedCount += slice.length;
         } catch (batchErr) {
           const isTimeout =
             batchErr instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(batchErr.message);
-          if (!isTimeout || isQuotaExceededError(batchErr) || slice.length <= 1) {
-            throw batchErr;
-          }
-          // Automatic per-section split fallback so a slow network finishes reliably instead of timing out
-          for (let sIdx = 0; sIdx < slice.length; sIdx += 1) {
-            const sw = slice[sIdx];
-            const includeManifestHere = includeManifest && sIdx === 0;
+          if (isTimeout && !isQuotaExceededError(batchErr) && includeManifest && slice.length === 1 && slice[0].sectionId === 'settings') {
+            // Retry Batch 1 with ultra-minimal core settings (strips logo & cached history) so slow links succeed
             params.onProgress?.({
               done: committedCount,
               total: totalSections,
               pct: Math.round((committedCount / totalSections) * 100),
               batchIndex,
               totalBatches,
-              label: `جارٍ رفع القسم ${committedCount + 1}/${totalSections} منفرداً لضمان الاستقرار...`,
+              label: 'إعادة المحاولة بضغط إعدادات الدفعة الأولى لتجاوز بطء الاتصال...',
             });
+            const minimalSettingsData = {
+              ownerId: params.ownerId,
+              backupId,
+              collectionName: 'settings',
+              pageIndex: 0,
+              settingsData: compactSettingsForFirestore(
+                (params.payload.settings || {}) as unknown as Record<string, unknown>,
+                true
+              ),
+              createdAt: serverTimestamp(),
+            };
             await commitBatchWithRetry(
               () => {
                 const batch = writeBatch(db);
-                if (includeManifestHere) {
-                  batch.set(doc(db, 'backups', backupId), manifestData);
-                }
-                batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+                batch.set(doc(db, 'backups', backupId), manifestData);
+                batch.set(doc(db, 'backups', backupId, 'sections', 'settings'), minimalSettingsData);
                 return batch;
               },
               batchIndex,
-              60_000,
+              45_000,
               2
             );
             committedCount += 1;
+          } else if (!isTimeout || isQuotaExceededError(batchErr) || slice.length <= 1) {
+            throw batchErr;
+          } else {
+            // Automatic per-section split fallback so a slow network finishes reliably instead of timing out
+            for (let sIdx = 0; sIdx < slice.length; sIdx += 1) {
+              const sw = slice[sIdx];
+              const includeManifestHere = includeManifest && sIdx === 0;
+              params.onProgress?.({
+                done: committedCount,
+                total: totalSections,
+                pct: Math.round((committedCount / totalSections) * 100),
+                batchIndex,
+                totalBatches,
+                label: `جارٍ رفع القسم ${committedCount + 1}/${totalSections} منفرداً لضمان الاستقرار...`,
+              });
+              await commitBatchWithRetry(
+                () => {
+                  const batch = writeBatch(db);
+                  if (includeManifestHere) {
+                    batch.set(doc(db, 'backups', backupId), manifestData);
+                  }
+                  batch.set(doc(db, 'backups', backupId, 'sections', sw.sectionId), sw.data);
+                  return batch;
+                },
+                batchIndex,
+                50_000,
+                2
+              );
+              committedCount += 1;
+            }
           }
         }
         params.onProgress?.({
