@@ -17,6 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { parseAuditDiffSummary } from '../../lib/auditDiff';
 import {
   ASSIGNABLE_EMPLOYEE_NAVS,
   DEFAULT_EMPLOYEE_PERMISSIONS,
@@ -536,39 +537,63 @@ export function StaffManagementView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredAuditLogs.slice(0, 150).map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-3 font-mono text-slate-500 whitespace-nowrap">
-                        {log.date} · {log.time}
-                      </td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                        {log.actorName}
-                        <span className="text-[10px] text-slate-400 mr-1">
-                          ({log.actorRole === 'manager' ? 'مدير' : 'موظف'})
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span
-                          className={`px-2 py-0.5 rounded font-semibold text-[11px] ${
-                            log.action === 'delete'
-                              ? 'bg-rose-50 text-rose-700'
-                              : log.action === 'shift_close'
-                              ? 'bg-amber-50 text-amber-800'
-                              : log.action === 'expense'
-                              ? 'bg-orange-50 text-orange-700'
-                              : 'bg-sky-50 text-sky-700'
-                          }`}
-                        >
-                          {AUDIT_ACTION_LABELS[log.action] || log.action}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">{log.module}</td>
-                      <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
-                        {log.docRef || '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-800">{log.summary}</td>
-                    </tr>
-                  ))}
+                  {filteredAuditLogs.slice(0, 150).map((log) => {
+                    const parsed = parseAuditDiffSummary(log.summary);
+                    return (
+                      <tr key={log.id} className="hover:bg-slate-50/70 align-top">
+                        <td className="py-2.5 px-3 font-mono text-slate-500 whitespace-nowrap">
+                          {log.date} · {log.time}
+                        </td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                          {log.actorName}
+                          <span className="text-[10px] text-slate-400 mr-1">
+                            ({log.actorRole === 'manager' ? 'مدير' : 'موظف'})
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded font-semibold text-[11px] ${
+                              log.action === 'delete'
+                                ? 'bg-rose-50 text-rose-700'
+                                : log.action === 'shift_close'
+                                ? 'bg-amber-50 text-amber-800'
+                                : log.action === 'expense'
+                                ? 'bg-orange-50 text-orange-700'
+                                : 'bg-sky-50 text-sky-700'
+                            }`}
+                          >
+                            {AUDIT_ACTION_LABELS[log.action] || log.action}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">{log.module}</td>
+                        <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
+                          {log.docRef || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-800 space-y-1.5">
+                          <div>{parsed.text}</div>
+                          {parsed.diffs.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {parsed.diffs.map((d, di) => (
+                                <span
+                                  key={`${log.id}_d_${di}`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[10px] font-semibold"
+                                >
+                                  <span className="text-slate-600">{d.field}:</span>
+                                  <span className="px-1 rounded bg-rose-100 text-rose-800 line-through font-mono" dir="ltr">
+                                    {d.before}
+                                  </span>
+                                  <span className="text-slate-400">←</span>
+                                  <span className="px-1 rounded bg-emerald-100 text-emerald-900 font-bold font-mono" dir="ltr">
+                                    {d.after}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

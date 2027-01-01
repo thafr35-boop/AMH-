@@ -42,6 +42,7 @@ export const RELAY_ALLOWED_COLLECTIONS = new Set([
   'shiftCloses',
   'quotations',
   'trashItems',
+  'purchaseOrders',
   'settings',
   'autotext',
 ]);
@@ -2588,5 +2589,110 @@ export function replaceRelayWithAuthoritativeSnapshot(params: {
   replaceStagingSessions.delete(stagingKey);
   return finalizeSwap(existingSession);
 }
+
+// ---------------------------------------------------------------------------
+// Dedicated Relay Purchase Orders Sync (PC <-> Mobile, 0 Firestore Quota)
+// Isolated from accounting ledgers & Firestore security rules.
+// ---------------------------------------------------------------------------
+interface RelayPoStoreFile {
+  orders: Record<string, Record<string, unknown>>;
+  deleted: Record<string, string>; // id -> deletedAtIso
+}
+
+function getPoFilePath(uid: string): string {
+  const safeUid = String(uid || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  return path.join(RELAY_STORAGE_ROOT, `po_${safeUid}.json`);
+}
+
+function readRelayPoStore(uid: string): RelayPoStoreFile {
+  const filePath = getPoFilePath(uid);
+  try {
+    if (!fs.existsSync(filePath)) return { orders: {}, deleted: {} };
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<RelayPoStoreFile>;
+    return {
+      orders: parsed.orders && typeof parsed.orders === 'object' ? parsed.orders : {},
+      deleted: parsed.deleted && typeof parsed.deleted === 'object' ? parsed.deleted : {},
+    };
+  } catch {
+    return { orders: {}, deleted: {} };
+  }
+}
+
+function writeRelayPoStore(uid: string, store: RelayPoStoreFile): void {
+  const filePath = getPoFilePath(uid);
+  fs.mkdirSync(RELAY_STORAGE_ROOT, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function getRelayPurchaseOrders(uid: string): {
+  ok: true;
+  orders: Record<string, unknown>[];
+  deletedIds: string[];
+} {
+  const store = readRelayPoStore(uid);
+  const orders = Object.values(store.orders).sort((a, b) =>
+    String(b.updatedAtIso || b.createdAtIso || '').localeCompare(
+      String(a.updatedAtIso || a.createdAtIso || '')
+    )
+  );
+  return { ok: true, orders, deletedIds: Object.keys(store.deleted) };
+}
+
+export function mergeRelayPurchaseOrders(
+  uid: string,
+  incomingOrders: unknown[],
+  deletedIds: string[] = []
+): {
+  ok: true;
+  orders: Record<string, unknown>[];
+  deletedIds: string[];
+  mergedCount: number;
+} {
+  const store = readRelayPoStore(uid);
+  const nowIso = new Date().toISOString();
+  let mergedCount = 0;
+
+  for (const rawId of deletedIds) {
+    const id = String(rawId || '').trim().slice(0, 120);
+    if (!id) continue;
+    if (store.orders[id]) {
+      delete store.orders[id];
+      mergedCount += 1;
+    }
+    store.deleted[id] = store.deleted[id] || nowIso;
+  }
+
+  for (const raw of incomingOrders.slice(0, 500)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const id = String(item.id || '').trim().slice(0, 120);
+    if (!id) continue;
+    const incomingIso = String(item.updatedAtIso || item.createdAtIso || nowIso);
+    const deletedIso = store.deleted[id];
+    if (deletedIso && deletedIso >= incomingIso) {
+      continue; // Keep tombstone if delete is newer or equal
+    }
+    const existing = store.orders[id];
+    const existingIso = existing
+      ? String(existing.updatedAtIso || existing.createdAtIso || '')
+      : '';
+    if (!existing || incomingIso >= existingIso) {
+      store.orders[id] = item;
+      delete store.deleted[id];
+      mergedCount += 1;
+    }
+  }
+
+  writeRelayPoStore(uid, store);
+  const orders = Object.values(store.orders).sort((a, b) =>
+    String(b.updatedAtIso || b.createdAtIso || '').localeCompare(
+      String(a.updatedAtIso || a.createdAtIso || '')
+    )
+  );
+  return { ok: true, orders, deletedIds: Object.keys(store.deleted), mergedCount };
+}
+
 
 

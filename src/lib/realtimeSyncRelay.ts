@@ -2330,4 +2330,58 @@ export async function flushMobileReminderSettingsOutbox(uid: string): Promise<nu
   }
 }
 
+export async function syncPurchaseOrdersViaRelay<T extends { id: string }>(
+  orders: T[],
+  deletedIds: string[] = [],
+  mode: 'pull' | 'merge' = 'merge'
+): Promise<{ ok: boolean; orders?: T[]; deletedIds?: string[]; error?: string }> {
+  if (typeof window === 'undefined') return { ok: false, error: 'no_window' };
+  const tryFetch = async (url: string, init: RequestInit) => {
+    const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+    const headers: Record<string, string> = {
+      ...(init.headers as Record<string, string> | undefined),
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    };
+    const res = await fetch(url, { ...init, headers });
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      orders?: T[];
+      deletedIds?: string[];
+      error?: string;
+    } | null;
+    return { status: res.status, ok: res.ok && Boolean(parsed?.ok), parsed };
+  };
+
+  const path = '/api/relay/purchase-orders';
+  const init: RequestInit =
+    mode === 'pull'
+      ? { method: 'GET' }
+      : {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orders, deletedIds }),
+        };
+
+  try {
+    let out = await tryFetch(await resolveRelayHttpUrl(path), init);
+    if (!out.ok && out.status >= 500) {
+      const origin = await resolveRelayStreamOrigin();
+      if (origin) {
+        out = await tryFetch(`${origin}${path}`, init);
+      }
+    }
+    if (out.ok && Array.isArray(out.parsed?.orders)) {
+      return {
+        ok: true,
+        orders: out.parsed.orders,
+        deletedIds: Array.isArray(out.parsed.deletedIds) ? out.parsed.deletedIds : [],
+      };
+    }
+    return { ok: false, error: out.parsed?.error || `HTTP ${out.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'relay_offline' };
+  }
+}
+
+
 

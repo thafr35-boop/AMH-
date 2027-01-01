@@ -34,6 +34,11 @@ import {
   subscribeDeferredWriteErrors,
   subscribeQuotaPaused,
 } from '../lib/firebase';
+import { formatAuditDiffSummary } from '../lib/auditDiff';
+import {
+  isMaxSaverModeEnabled,
+  recordLocalFirestoreUsage,
+} from '../lib/firestoreQuotaTracker';
 import {
   broadcastCrossTabSyncSignal,
   formatOperatorWithPhoneTag,
@@ -621,6 +626,7 @@ const setDoc = (async (...args: Parameters<typeof rawSetDoc>) => {
     throw new Error(PHONE_READ_ONLY_MESSAGE);
   }
   assertLocalSessionReady();
+  recordLocalFirestoreUsage('writes', 1);
 
   const cleanData = (sanitizePlainValueForCloud(data || {}) || {}) as Record<string, unknown>;
   await localSetDoc(docPath, cleanData, Boolean(opts?.merge));
@@ -660,6 +666,7 @@ const updateDoc = (async (...args: unknown[]) => {
     throw new Error(PHONE_READ_ONLY_MESSAGE);
   }
   assertLocalSessionReady();
+  recordLocalFirestoreUsage('writes', 1);
 
   let rawPatch: Record<string, unknown>;
   if (typeof args[1] === 'string') {
@@ -710,6 +717,7 @@ const deleteDoc = (async (...args: Parameters<typeof rawDeleteDoc>) => {
     throw new Error(PHONE_READ_ONLY_MESSAGE);
   }
   assertLocalSessionReady();
+  recordLocalFirestoreUsage('deletes', 1);
 
   await localDeleteDoc(docPath);
   markLocalDataChanged();
@@ -4413,12 +4421,13 @@ export function useAmhData(
           (isSessionFirstSync && (!persistedSyncStamp || !remoteStamp));
         const mismatchedCols = new Set<EmbeddedCollectionName>();
         const precheckedCounts = new Map<EmbeddedCollectionName, number>();
+        const maxSaverActive = isMaxSaverModeEnabled();
         const countProbeIntervalMs = deviceRole === 'pc_primary' ? 15 * 60_000 : 10 * 60_000;
         const periodicCountProbeDue =
-          Date.now() - lastCountProbeMsRef.current >= countProbeIntervalMs;
+          !maxSaverActive && Date.now() - lastCountProbeMsRef.current >= countProbeIntervalMs;
         if (
           !isFirestoreQuotaPaused() &&
-          (Boolean(options?.force) || isSessionFirstSync || periodicCountProbeDue)
+          (Boolean(options?.force) || (!maxSaverActive && (isSessionFirstSync || periodicCountProbeDue)))
         ) {
           lastCountProbeMsRef.current = Date.now();
           const probeCols: EmbeddedCollectionName[] = [
@@ -4438,6 +4447,7 @@ export function useAmhData(
                   `count:${c}`
                 );
                 const cloudCount = countSnap.data().count;
+                recordLocalFirestoreUsage('reads', Math.max(1, Math.ceil(cloudCount / 1000)));
                 precheckedCounts.set(c, cloudCount);
                 if (c === 'accounts' || c === 'parties' || c === 'invoices' || c === 'vouchers') {
                   cloudLedgerCounts[c] = cloudCount;
@@ -5997,10 +6007,30 @@ export function useAmhData(
         if (sourceDeleted) summaryParts.push('وحُذف الحساب القديم');
 
         const summaryText = summaryParts.length > 0 ? summaryParts.join('، ') : 'الأرصدة';
+        const srcBalBefore = sourceParties.reduce((s, p) => s + (Number(p.balance) || 0), 0);
+        const tgtBalBefore = Number(targetParty.balance) || 0;
+        const tgtBalAfter = Number((tgtBalBefore + totalMovedDeltaToTarget).toFixed(2));
         recordAuditLog(
           'update',
-          'العملاء والفواتير',
-          `نقل كامل (${summaryText}) من «${params.sourcePartyName || sourcePartyObj?.name || srcId}» إلى «${targetParty.name}»`,
+          'نقل الحسابات',
+          formatAuditDiffSummary(
+            `نقل كامل (${summaryText}) من «${params.sourcePartyName || sourcePartyObj?.name || srcId}» إلى «${targetParty.name}»`,
+            [
+              {
+                field: 'رصيد المصدر',
+                before: formatMoney(srcBalBefore, activeSettings.baseCurrency),
+                after: formatMoney(0, activeSettings.baseCurrency),
+              },
+              {
+                field: 'رصيد الهدف',
+                before: formatMoney(tgtBalBefore, activeSettings.baseCurrency),
+                after: formatMoney(tgtBalAfter, activeSettings.baseCurrency),
+              },
+              ...(sourceDeleted
+                ? [{ field: 'حالة المصدر', before: 'نشط', after: 'محذوف للسلة' }]
+                : []),
+            ]
+          ),
           targetParty.name
         );
         return {
@@ -6341,6 +6371,48 @@ export function useAmhData(
           p.id === id ? { ...p, ...localPatch } : p
         );
         await updateDoc(doc(db, 'products', id), clean);
+        const prodDiffs: Array<{ field: string; before: string; after: string }> = [];
+        if (existingProd) {
+          if (localPatch.retailPrice !== undefined && localPatch.retailPrice !== existingProd.retailPrice) {
+            prodDiffs.push({
+              field: 'سعر البيع',
+              before: String(existingProd.retailPrice ?? 0),
+              after: String(localPatch.retailPrice),
+            });
+          }
+          if (localPatch.wholesalePrice !== undefined && localPatch.wholesalePrice !== existingProd.wholesalePrice) {
+            prodDiffs.push({
+              field: 'سعر الجملة',
+              before: String(existingProd.wholesalePrice ?? 0),
+              after: String(localPatch.wholesalePrice),
+            });
+          }
+          if (localPatch.costPrice !== undefined && localPatch.costPrice !== existingProd.costPrice) {
+            prodDiffs.push({
+              field: 'سعر الشراء',
+              before: String(existingProd.costPrice ?? 0),
+              after: String(localPatch.costPrice),
+            });
+          }
+          if (localPatch.stockQty !== undefined && localPatch.stockQty !== existingProd.stockQty) {
+            prodDiffs.push({
+              field: 'الكمية',
+              before: String(existingProd.stockQty ?? 0),
+              after: String(localPatch.stockQty),
+            });
+          }
+        }
+        if (prodDiffs.length > 0) {
+          recordAuditLog(
+            'update',
+            'الأسعار والمخزون',
+            formatAuditDiffSummary(
+              `تعديل صنف «${localPatch.name || existingProd?.name || id}»`,
+              prodDiffs
+            ),
+            (localPatch.sku || existingProd?.sku || id) as string
+          );
+        }
         mirrorOperationToSystemGroup(activeSettings, {
           action: 'update',
           operationLabel: 'تعديل صنف',
@@ -8122,6 +8194,44 @@ export function useAmhData(
           actorRole: activeOperatorRole,
           isUpdate: true,
         });
+        const invDiffs: Array<{ field: string; before: string; after: string }> = [];
+        if (Math.abs((Number(existingInvoice.total) || 0) - (Number(updatedInvoice.total) || 0)) >= 0.01) {
+          invDiffs.push({
+            field: 'الإجمالي',
+            before: formatMoney(existingInvoice.total || 0, existingInvoice.currency || activeSettings.baseCurrency),
+            after: formatMoney(updatedInvoice.total || 0, updatedInvoice.currency || activeSettings.baseCurrency),
+          });
+        }
+        if (Math.abs((Number(existingInvoice.paidAmount) || 0) - (Number(updatedInvoice.paidAmount) || 0)) >= 0.01) {
+          invDiffs.push({
+            field: 'المدفوع',
+            before: formatMoney(existingInvoice.paidAmount || 0, existingInvoice.currency || activeSettings.baseCurrency),
+            after: formatMoney(updatedInvoice.paidAmount || 0, updatedInvoice.currency || activeSettings.baseCurrency),
+          });
+        }
+        if (String(existingInvoice.partyName || '') !== String(updatedInvoice.partyName || '')) {
+          invDiffs.push({
+            field: 'الطرف',
+            before: existingInvoice.partyName || '—',
+            after: updatedInvoice.partyName || '—',
+          });
+        }
+        if (existingInvoice.paymentMethod !== updatedInvoice.paymentMethod) {
+          invDiffs.push({
+            field: 'الدفع',
+            before: existingInvoice.paymentMethod === 'credit' ? 'آجل' : 'نقد',
+            after: updatedInvoice.paymentMethod === 'credit' ? 'آجل' : 'نقد',
+          });
+        }
+        recordAuditLog(
+          'update',
+          'الفواتير',
+          formatAuditDiffSummary(
+            `تعديل ${INVOICE_TYPE_LABELS[updatedInvoice.invoiceType] || 'فاتورة'} ${updatedInvoice.invoiceNo}`,
+            invDiffs
+          ),
+          updatedInvoice.invoiceNo
+        );
         mirrorOperationToSystemGroup(activeSettings, {
           action: 'update',
           operationLabel: INVOICE_TYPE_LABELS[updatedInvoice.invoiceType] || 'فاتورة',
@@ -10300,6 +10410,44 @@ export function useAmhData(
         }
         if (!isReminderOnlyPatch) {
           const targetParty = parties.find((p) => p.id === id);
+          const partyDiffs: Array<{ field: string; before: string; after: string }> = [];
+          if (targetParty) {
+            if (patch.name !== undefined && String(patch.name).trim() !== targetParty.name) {
+              partyDiffs.push({ field: 'الاسم', before: targetParty.name, after: String(patch.name).trim() });
+            }
+            if (patch.phone !== undefined && String(patch.phone).trim() !== (targetParty.phone || '')) {
+              partyDiffs.push({ field: 'الهاتف', before: targetParty.phone || '—', after: String(patch.phone).trim() || '—' });
+            }
+            if (patch.balance !== undefined && Math.abs((Number(patch.balance) || 0) - (Number(targetParty.balance) || 0)) >= 0.01) {
+              partyDiffs.push({
+                field: 'الرصيد',
+                before: formatMoney(targetParty.balance || 0, activeSettings.baseCurrency),
+                after: formatMoney(Number(patch.balance) || 0, activeSettings.baseCurrency),
+              });
+            }
+            if (patch.openingBalances !== undefined) {
+              const ob = clean.openingBalances as Record<CurrencyCode, number> | undefined;
+              const prevOb = targetParty.openingBalances;
+              for (const c of ['YER', 'SAR', 'USD'] as CurrencyCode[]) {
+                const bv = Number(prevOb?.[c]) || 0;
+                const av = Number(ob?.[c]) || 0;
+                if (Math.abs(av - bv) >= 0.01) {
+                  partyDiffs.push({ field: `افتتاحي ${c}`, before: String(bv), after: String(av) });
+                }
+              }
+            }
+          }
+          if (partyDiffs.length > 0) {
+            recordAuditLog(
+              'update',
+              'العملاء والموردون',
+              formatAuditDiffSummary(
+                `تعديل حساب «${patch.name || targetParty?.name || id}»`,
+                partyDiffs
+              ),
+              String(patch.name || targetParty?.name || id)
+            );
+          }
           mirrorOperationToSystemGroup(activeSettings, {
             action: 'update',
             operationLabel:

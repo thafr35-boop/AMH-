@@ -114,7 +114,7 @@ export function DailyComprehensiveReportPanel({
   const alreadySentForDate = Boolean(controller.prefs.lastSentDates[report.dateISO]);
 
   return (
-    <div className="space-y-5 amh-report-scope">
+    <div className="space-y-5 amh-report-scope amh-executive-reports">
       {/* Top Action & Date Navigation Card */}
       <div className="no-print bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">

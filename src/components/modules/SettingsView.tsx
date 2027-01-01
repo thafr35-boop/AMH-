@@ -19,6 +19,7 @@ import { BrandLogo } from '../BrandLogo';
 import { BackgroundWhatsAppPanel } from '../BackgroundWhatsAppPanel';
 import { DailyBackupPanel } from '../DailyBackupPanel';
 import { DevicePermissionsPanel } from '../DevicePermissionsPanel';
+import { FirestoreQuotaCard } from '../FirestoreQuotaCard';
 import type { DailyBackupController } from '../../hooks/useDailyBackup';
 import { isPhoneDevice } from '../../lib/appMode';
 import {
@@ -1602,6 +1603,9 @@ export function SettingsView({
               />
             </div>
           </div>
+
+          {/* Local Firestore Daily Quota Meter & Max Saver Mode */}
+          <FirestoreQuotaCard />
 
           {/* Automatic Sync between App, Windows EXE, and Android APK */}
           <div className="bg-white border border-sky-200 rounded-xl p-5 space-y-4 text-xs">

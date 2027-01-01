@@ -42,9 +42,11 @@ import {
 } from './src/lib/pdfProductParser.ts';
 import {
   deleteRelayUnifiedBackup,
+  getRelayPurchaseOrders,
   getRelayStatusSummary,
   getRelayUnifiedBackup,
   listRelayUnifiedBackups,
+  mergeRelayPurchaseOrders,
   pullSyncRelaySince,
   pushSyncRelayOps,
   replaceRelayWithAuthoritativeSnapshot,
@@ -4030,6 +4032,36 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
         ok: false,
         error: err instanceof Error ? err.message : 'Auto-send settings sync failed',
       });
+    }
+  });
+
+  // Zero-quota Purchase Orders sync between PC & Mobile via Relay (non-posting, does not touch Firestore rules/ledgers)
+  app.get('/api/relay/purchase-orders', async (req, res) => {
+    const authCtx = await verifyRelayOrBackupAuth(req);
+    if (!authCtx) {
+      res.status(401).json({ ok: false, error: 'Unauthorized: valid Firebase ID token or X-AMH-Key required.' });
+      return;
+    }
+    try {
+      res.json(getRelayPurchaseOrders(authCtx.uid));
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'PO pull failed' });
+    }
+  });
+
+  app.post('/api/relay/purchase-orders', async (req, res) => {
+    const authCtx = await verifyRelayOrBackupAuth(req);
+    if (!authCtx) {
+      res.status(401).json({ ok: false, error: 'Unauthorized: valid Firebase ID token or X-AMH-Key required.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { orders?: unknown[]; deletedIds?: string[] };
+      const orders = Array.isArray(body.orders) ? body.orders : [];
+      const deletedIds = Array.isArray(body.deletedIds) ? body.deletedIds : [];
+      res.json(mergeRelayPurchaseOrders(authCtx.uid, orders, deletedIds));
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'PO sync failed' });
     }
   });
 

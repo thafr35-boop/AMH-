@@ -7,12 +7,14 @@ import {
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { openInstalledWhatsAppApp } from '../lib/whatsapp';
 import { printHtmlDocument } from '../lib/htmlPrint';
+import { syncPurchaseOrdersViaRelay } from '../lib/realtimeSyncRelay';
 import {
   ALL_CURRENCIES,
   CURRENCY_NAMES,
@@ -126,16 +128,34 @@ export function PurchaseOrdersPanel({
   const [customItemPrice, setCustomItemPrice] = useState('0');
   const [formError, setFormError] = useState<string | null>(null);
 
+  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'synced' | 'offline'>('idle');
+
+  const runRelaySync = async (localList: PurchaseOrder[], deletedIds: string[] = []) => {
+    setSyncState('syncing');
+    const res = await syncPurchaseOrdersViaRelay<PurchaseOrder>(localList, deletedIds, 'merge');
+    if (res.ok && res.orders) {
+      setOrders(res.orders);
+      savePurchaseOrders(ownerKey, res.orders);
+      onCountChange?.(res.orders.length);
+      setSyncState('synced');
+    } else {
+      setSyncState('offline');
+    }
+  };
+
   useEffect(() => {
     const loaded = loadPurchaseOrders(ownerKey);
     setOrders(loaded);
     onCountChange?.(loaded.length);
-  }, [ownerKey, onCountChange]);
+    void runRelaySync(loaded);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerKey]);
 
-  const persistOrders = (next: PurchaseOrder[]) => {
+  const persistOrders = (next: PurchaseOrder[], deletedIds: string[] = []) => {
     setOrders(next);
     savePurchaseOrders(ownerKey, next);
     onCountChange?.(next.length);
+    void runRelaySync(next, deletedIds);
   };
 
   const orderedSuppliers = useMemo(() => {
@@ -301,7 +321,7 @@ export function PurchaseOrdersPanel({
   };
 
   const handleDelete = (id: string) => {
-    persistOrders(orders.filter((o) => o.id !== id));
+    persistOrders(orders.filter((o) => o.id !== id), [id]);
   };
 
   const handlePrintPo = (po: PurchaseOrder) => {
@@ -408,14 +428,40 @@ export function PurchaseOrdersPanel({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={openCreate}
-          className="px-4 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-800 text-white rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-        >
-          <Plus className="w-4 h-4" />
-          <span>طلب شراء جديد</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void runRelaySync(orders)}
+            disabled={syncState === 'syncing'}
+            className={`px-3 py-2 text-xs font-bold rounded-xl border inline-flex items-center gap-1.5 whitespace-nowrap ${
+              syncState === 'synced'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : syncState === 'offline'
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-white border-teal-300 text-teal-900'
+            }`}
+            title="مزامنة طلبات الشراء بين الكمبيوتر والهاتف عبر خادم المزامنة"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncState === 'syncing' ? 'animate-spin' : ''}`} />
+            <span>
+              {syncState === 'syncing'
+                ? 'جارٍ المزامنة...'
+                : syncState === 'synced'
+                ? 'متزامن (كمبيوتر ↔ هاتف)'
+                : syncState === 'offline'
+                ? 'محفوظ محلياً — إعادة المحاولة'
+                : 'مزامنة الطلبات'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreate}
+            className="px-4 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-800 text-white rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>طلب شراء جديد</span>
+          </button>
+        </div>
       </div>
 
       {/* Filters */}

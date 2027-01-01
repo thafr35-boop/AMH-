@@ -712,7 +712,7 @@ export function ProfitAnalysisReport({
   };
 
   return (
-    <div className="space-y-5 amh-report-scope">
+    <div className="space-y-5 amh-report-scope amh-executive-reports">
       {/* Control Bar: Tabs + Currency Filter + Date Range + Search + Print/Export */}
       <div className="no-print bg-white border border-slate-200/90 rounded-2xl p-4 space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
@@ -1635,7 +1635,7 @@ export function StagnantStockReport({
   }, [products, invoices, daysThreshold, deferredSearch]);
 
   return (
-    <div className="space-y-5 amh-report-scope">
+    <div className="space-y-5 amh-report-scope amh-executive-reports">
       <div className="no-print bg-white border border-slate-200/90 rounded-2xl p-4 flex flex-wrap items-end justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-slate-700">مدة الركود (لم يُبع منذ):</span>
@@ -1930,7 +1930,7 @@ export function CashboxReconciliationReport({
       : null;
 
   return (
-    <div className="space-y-5 amh-report-scope">
+    <div className="space-y-5 amh-report-scope amh-executive-reports">
       {/* Controls */}
       <div className="no-print bg-white border border-slate-200/90 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs items-end">
         <div>

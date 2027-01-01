@@ -23,6 +23,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { DebtAgingReportPanel } from '../reports/DebtAgingReportPanel';
+import { ExecutiveItemSummaryPanel } from '../reports/ExecutiveItemSummaryPanel';
 import { loadModuleSubState, saveModuleSubState } from '../../lib/appStability';
 import { matchesProductWordTokens } from '../../lib/productSearch';
 import { isCreditReturnInvoice } from '../../lib/multiCurrencyStatement';
@@ -104,6 +106,8 @@ type ReportTab =
   | 'income'
   | 'profit_analysis'
   | 'item_movement'
+  | 'items_summary'
+  | 'debt_aging'
   | 'stagnant_stock'
   | 'cashbox_reconcile'
   | 'trial'
@@ -405,6 +409,8 @@ export function ReportsView({
       'income',
       'profit_analysis',
       'item_movement',
+      'items_summary',
+      'debt_aging',
       'stagnant_stock',
       'cashbox_reconcile',
       'trial',
@@ -2246,6 +2252,8 @@ export function ReportsView({
     income: 'قائمة الدخل والأرباح',
     profit_analysis: 'تقرير أرباح الفواتير والأصناف (كريستال)',
     item_movement: 'تقرير حركة الصنف والمبيعات والمشتريات الشامل',
+    items_summary: 'تقرير إجمالي حركات الأصناف (المبيوع / المرتجع / الصافي)',
+    debt_aging: 'تقرير أعمار الديون (0–7 / 8–30 / 31–60 / +60 يوم)',
     stagnant_stock: 'تقرير الأصناف الراكدة (المواد غير النشطة)',
     cashbox_reconcile: 'محضر مطابقة الصندوق اليومي وإقفال الدرج',
     trial: 'ميزان المراجعة',
@@ -2396,6 +2404,8 @@ export function ReportsView({
         {(
           [
             ['daily', 'التقرير اليومي الشامل (PDF + واتساب)'],
+            ['items_summary', 'إجمالي الأصناف (مبيوع/مرتجع/صافي + Excel)'],
+            ['debt_aging', 'أعمار الديون (0–7 / 8–30 / 31–60 / +60)'],
             ['item_movement', 'حركة الصنف الشامل (مبيعات / مشتريات / إجمالي / عملاء)'],
             ['profit_analysis', 'تقرير الأرباح الشامل (بكل العملات)'],
             ['stagnant_stock', 'الأصناف الراكدة'],
@@ -2418,6 +2428,22 @@ export function ReportsView({
           </button>
         ))}
       </div>
+
+      {reportTab === 'items_summary' && (
+        <ExecutiveItemSummaryPanel
+          invoices={invoices}
+          products={products}
+          baseCurrency={currency}
+        />
+      )}
+
+      {reportTab === 'debt_aging' && (
+        <DebtAgingReportPanel
+          parties={parties}
+          invoices={invoices}
+          settings={settings}
+        />
+      )}
 
       {/* Crystal Specialty Tabs */}
       {reportTab === 'profit_analysis' && (
