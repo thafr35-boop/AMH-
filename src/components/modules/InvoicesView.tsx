@@ -158,6 +158,11 @@ import {
   PdfProductImportModal,
 } from '../PdfProductImportModal';
 import { QuotationsPanel } from '../QuotationsPanel';
+import {
+  loadPurchaseOrders,
+  PurchaseOrder,
+  PurchaseOrdersPanel,
+} from '../PurchaseOrdersPanel';
 import { SearchableSelect, SearchableSelectHandle } from '../SearchableSelect';
 import { ContactPickerButton } from '../ContactPickerButton';
 import {
@@ -281,7 +286,12 @@ export function InvoicesView({
   const canEditPosted = staffPermissions?.canEditPosted ?? true;
   const canViewCost = staffPermissions?.canViewCostAndProfit ?? true;
 
-  const [mode, setMode] = useState<'list' | 'create' | 'quotations'>('create');
+  const [mode, setMode] = useState<'list' | 'create' | 'quotations' | 'purchase_orders'>('create');
+  const poOwnerKey = invoices[0]?.ownerId || parties[0]?.ownerId || products[0]?.ownerId || 'local';
+  const [poCount, setPoCount] = useState<number>(() => loadPurchaseOrders(poOwnerKey).length);
+  useEffect(() => {
+    setPoCount(loadPurchaseOrders(poOwnerKey).length);
+  }, [poOwnerKey]);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [deleteConfirmInvoice, setDeleteConfirmInvoice] = useState<Invoice | null>(null);
   const [deletingInvoice, setDeletingInvoice] = useState(false);
@@ -687,6 +697,7 @@ export function InvoicesView({
   useMobileBackHandler(partyManagerOpen, () => setPartyManagerOpen(false), 18);
   useMobileBackHandler(pdfImportOpen, () => setPdfImportOpen(false), 18);
   useMobileBackHandler(mode === 'quotations', () => setMode('list'), 9);
+  useMobileBackHandler(mode === 'purchase_orders', () => setMode('list'), 9);
   useMobileBackHandler(mode === 'list', () => setMode('create'), 7);
   const onyxModalSearchRef = useRef<HTMLInputElement | null>(null);
   const partySelectRef = useRef<SearchableSelectHandle | null>(null);
@@ -1312,6 +1323,50 @@ export function InvoicesView({
     setMode('create');
   };
 
+  const handleConvertPurchaseOrderToInvoice = (po: PurchaseOrder) => {
+    setEditingInvoice(null);
+    setInvoiceType('purchase');
+    const isCashWalkIn = isCashWalkInCustomer(po.partyId, po.partyName);
+    manualPaymentChosenRef.current = !isCashWalkIn;
+    setPaymentMethod(isCashWalkIn ? 'cash' : 'credit');
+    setPartyId(po.partyId || '');
+    setPartyName(po.partyName || 'مورد نقدي');
+    setPartyPhone(po.partyPhone || getDefaultPhonePrefix(settings.whatsappCountryCode));
+    setWarehouse('main');
+    setCashbox('main');
+    setPurchasePaymentAccountCode('');
+    setPriceTierOverride('cost');
+    const poCur = po.currency || settings.baseCurrency;
+    setInvoiceCurrency(poCur);
+    setExchangeRate(
+      poCur === settings.baseCurrency
+        ? 1
+        : normalizeExchangeRateValue(po.exchangeRate, poCur, settings.baseCurrency)
+    );
+    setDate(todayISO());
+    setDiscountMode('amount');
+    setDiscountPercent(0);
+    setDiscount(0);
+    setTaxRate(settings.taxRate);
+    setPaidAmount(isCashWalkIn ? '' : '0');
+    setNotes(
+      po.notes ? `محوّل من طلب شراء ${po.poNo} — ${po.notes}` : `محوّل من طلب شراء ${po.poNo}`
+    );
+    setItems(
+      po.items.map((it) => ({
+        ...it,
+        costPrice: Number(it.unitPrice) || 0,
+        imei: '',
+        imeiId: undefined,
+      }))
+    );
+    resetDraftEntry();
+    setScanFeedback(null);
+    setHasUnsavedChanges(true);
+    setKeptDataNotice(`تم تحويل طلب الشراء ${po.poNo} إلى فاتورة مشتريات — راجع الأسعار والكميات ثم اضغط حفظ.`);
+    setMode('create');
+  };
+
   const openQuickPartyModal = (prefillName = '', forceType?: PartyType) => {
     const isPurchase = invoiceType === 'purchase' || invoiceType === 'purchase_return';
     const nextType: PartyType = forceType ?? (isPurchase ? 'supplier' : 'customer');
@@ -1494,6 +1549,11 @@ export function InvoicesView({
           setPartyId(created.id);
           setPartyName(created.name);
           setPartyPhone(created.phone || getDefaultPhonePrefix(settings.whatsappCountryCode));
+          if (!isCashWalkInCustomer(created.id, created.name)) {
+            manualPaymentChosenRef.current = false;
+            setPaymentMethod('credit');
+            setPaidAmount('0');
+          }
         }
       }
       setQuickPartyOpen(false);
@@ -3943,6 +4003,13 @@ export function InvoicesView({
               <Download className="w-3.5 h-3.5 text-[#D9B23B]" />
               <span>تصدير CSV</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setMode('purchase_orders')}
+              className="h-9 px-3.5 text-xs font-bold bg-teal-700/90 hover:bg-teal-700 text-white border border-teal-500/40 rounded-xl flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <span>طلبات الشراء ({poCount})</span>
+            </button>
             {onCreateQuotation && (
               <button
                 type="button"
@@ -3965,7 +4032,47 @@ export function InvoicesView({
         </div>
       )}
 
-      {mode === 'quotations' && onCreateQuotation && onDeleteQuotation ? (
+      {mode === 'purchase_orders' ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h1 className="font-display text-xl font-bold text-teal-400">
+                طلبات الشراء من الموردين ({poCount})
+              </h1>
+              <p className="text-xs text-[#8B95A8] mt-0.5">
+                إعداد وإرسال طلبات الشراء للموردين وتحويلها إلى فاتورة مشتريات معتمدة عند الاستلام
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMode('list')}
+                className="px-3.5 py-2 text-xs font-semibold bg-[#161C28] border border-[#252E40] text-[#F3EFE6] rounded-lg hover:border-teal-400/50"
+              >
+                سجل الفواتير ({invoices.length})
+              </button>
+              <button
+                type="button"
+                data-amh-write="true"
+                onClick={() => startCreateInvoice('purchase')}
+                className="px-4 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-600 text-white rounded-lg flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>فاتورة مشتريات جديدة</span>
+              </button>
+            </div>
+          </div>
+          <PurchaseOrdersPanel
+            ownerKey={poOwnerKey}
+            products={products}
+            parties={parties}
+            settings={settings}
+            canDelete={canDelete}
+            onConvertToPurchaseInvoice={handleConvertPurchaseOrderToInvoice}
+            onCountChange={setPoCount}
+          />
+        </div>
+      ) : mode === 'quotations' && onCreateQuotation && onDeleteQuotation ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -4090,6 +4197,13 @@ export function InvoicesView({
             </div>
 
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMode('purchase_orders')}
+                className="px-2.5 py-1 text-[11px] font-bold rounded-md border bg-teal-900/50 text-teal-200 border-teal-400/40 hover:bg-teal-800/70 whitespace-nowrap"
+              >
+                طلبات الشراء ({poCount})
+              </button>
               {onCreateQuotation && (
                 <button
                   type="button"
@@ -4366,37 +4480,42 @@ export function InvoicesView({
                           : undefined
                       }
                     />
-                    {selectedParty &&
-                      selectedPartyCurrencyCreditSummary &&
-                      selectedPartyCurrencyCreditSummary.limit > 0 && (
+                    {selectedParty && selectedPartyCurrencyCreditSummary && (() => {
+                      const balVal = selectedPartyCurrencyCreditSummary.currentBalance;
+                      const limitVal = selectedPartyCurrencyCreditSummary.limit;
+                      const isOverLimit = limitVal > 0 && balVal > limitVal + 0.0001;
+                      const isOwedByParty = balVal > 0.005;
+                      const isOwedToParty = balVal < -0.005;
+                      const balLabel = isOwedByParty ? 'عليه' : isOwedToParty ? 'له' : 'متوازن';
+                      return (
                         <div
                           className={`mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold flex items-center justify-between gap-1 ${
-                            selectedPartyCurrencyCreditSummary.currentBalance >
-                            selectedPartyCurrencyCreditSummary.limit + 0.0001
+                            isOverLimit
                               ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                              : isOwedByParty
+                              ? 'bg-amber-500/15 text-amber-200 border border-amber-500/35'
+                              : isOwedToParty
+                              ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-500/35'
                               : 'bg-sky-500/10 text-sky-300 border border-sky-500/25'
                           }`}
                         >
                           <span>
-                            رصيد ({invoiceCurrency}):{' '}
+                            باقي الحساب ({invoiceCurrency}) — {balLabel}:{' '}
                             <span className="font-mono-num" dir="ltr">
-                              {formatMoney(
-                                selectedPartyCurrencyCreditSummary.currentBalance,
-                                invoiceCurrency
-                              )}
+                              {formatMoney(Math.abs(balVal), invoiceCurrency)}
                             </span>
                           </span>
-                          <span>
-                            السقف:{' '}
-                            <span className="font-mono-num" dir="ltr">
-                              {formatMoney(
-                                selectedPartyCurrencyCreditSummary.limit,
-                                invoiceCurrency
-                              )}
+                          {limitVal > 0 && (
+                            <span>
+                              السقف:{' '}
+                              <span className="font-mono-num" dir="ltr">
+                                {formatMoney(limitVal, invoiceCurrency)}
+                              </span>
                             </span>
-                          </span>
+                          )}
                         </div>
-                      )}
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -4560,26 +4679,32 @@ export function InvoicesView({
                       }}
                       className="w-full px-1.5 py-1 text-[11px] font-bold border-0 rounded-none"
                     >
+                      <optgroup label="حسابات النظام (الكل ما عدا الصناديق)">
+                        {accounts
+                          .filter(
+                            (a) =>
+                              !a.isGroup &&
+                              !getCashboxByAccountCode(a.code) &&
+                              a.code !== '1101' &&
+                              a.code !== '1102'
+                          )
+                          .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
+                          .map((a) => (
+                            <option key={`acc:${a.code}`} value={`acc:${a.code}`}>
+                              {a.code} — {a.name} ({formatMoney(a.balance || 0, settings.baseCurrency)})
+                            </option>
+                          ))}
+                      </optgroup>
+                      <optgroup label="تكاليف الصيانة (سريع)">
+                        <option value="acc:5210">5210 — تكاليف الصيانة</option>
+                        <option value="acc:5102">5102 — تكلفة قطع غيار الصيانة</option>
+                      </optgroup>
                       <optgroup label="الصناديق والمحافظ والبنوك">
                         {(Object.entries(CASHBOX_LABELS) as [CashboxType, string][]).map(([k, v]) => (
                           <option key={`cb:${k}`} value={`cb:${k}`}>
                             {v}
                           </option>
                         ))}
-                      </optgroup>
-                      <optgroup label="تكاليف الصيانة (سريع)">
-                        <option value="acc:5210">5210 — تكاليف الصيانة</option>
-                        <option value="acc:5102">5102 — تكلفة قطع غيار الصيانة</option>
-                      </optgroup>
-                      <optgroup label="جميع حسابات النظام (موردين / عملاء / مصاريف / موظفين...)">
-                        {accounts
-                          .filter((a) => !a.isGroup && a.code !== '5210' && a.code !== '5102')
-                          .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
-                          .map((a) => (
-                            <option key={`acc:${a.code}`} value={`acc:${a.code}`}>
-                              {a.code} — {a.name}
-                            </option>
-                          ))}
                       </optgroup>
                     </select>
                   ) : (
@@ -4887,26 +5012,32 @@ export function InvoicesView({
                         }}
                         className="w-full px-2 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-md"
                       >
+                        <optgroup label="حسابات النظام (الكل ما عدا الصناديق)">
+                          {accounts
+                            .filter(
+                              (a) =>
+                                !a.isGroup &&
+                                !getCashboxByAccountCode(a.code) &&
+                                a.code !== '1101' &&
+                                a.code !== '1102'
+                            )
+                            .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
+                            .map((a) => (
+                              <option key={`acc:${a.code}`} value={`acc:${a.code}`}>
+                                {a.code} — {a.name} ({formatMoney(a.balance || 0, settings.baseCurrency)})
+                              </option>
+                            ))}
+                        </optgroup>
+                        <optgroup label="تكاليف الصيانة (سريع)">
+                          <option value="acc:5210">5210 — تكاليف الصيانة</option>
+                          <option value="acc:5102">5102 — تكلفة قطع غيار الصيانة</option>
+                        </optgroup>
                         <optgroup label="الصناديق والمحافظ والبنوك">
                           {(Object.entries(CASHBOX_LABELS) as [CashboxType, string][]).map(([k, v]) => (
                             <option key={`cb:${k}`} value={`cb:${k}`}>
                               {v}
                             </option>
                           ))}
-                        </optgroup>
-                        <optgroup label="تكاليف الصيانة (سريع)">
-                          <option value="acc:5210">5210 — تكاليف الصيانة</option>
-                          <option value="acc:5102">5102 — تكلفة قطع غيار الصيانة</option>
-                        </optgroup>
-                        <optgroup label="جميع حسابات النظام (موردين / عملاء / مصاريف / موظفين...)">
-                          {accounts
-                            .filter((a) => !a.isGroup && a.code !== '5210' && a.code !== '5102')
-                            .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
-                            .map((a) => (
-                              <option key={`acc:${a.code}`} value={`acc:${a.code}`}>
-                                {a.code} — {a.name}
-                              </option>
-                            ))}
                         </optgroup>
                       </select>
                     ) : (

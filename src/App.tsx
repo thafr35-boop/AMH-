@@ -3400,6 +3400,8 @@ function AmhShell({
                   invoices={data.invoices}
                   repairs={data.repairs}
                   vouchers={data.vouchers}
+                  installments={data.installments}
+                  quotations={data.quotations}
                   settings={data.settings}
                   canDelete={activeStaffPermissions.canDelete}
                   isManager={currentStaff.role === 'manager'}

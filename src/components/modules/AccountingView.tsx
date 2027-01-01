@@ -4445,6 +4445,52 @@ export function AccountingView({
                               />
                             );
                           })()}
+                          {(() => {
+                            if (qEntryPartyId) {
+                              const p = parties.find((x) => x.id === qEntryPartyId);
+                              if (!p) return null;
+                              const remSummary = formatPartyMultiCurrencyRemainingSummary(
+                                p,
+                                invoices,
+                                vouchers,
+                                settings
+                              );
+                              return (
+                                <div className="mt-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] font-bold flex items-center justify-between gap-2">
+                                  <span>باقي حساب «{p.name}»:</span>
+                                  <span className="font-mono-num" dir="ltr">
+                                    {remSummary?.text || formatMoney(p.balance || 0, settings.baseCurrency)}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (qEntryAccountCode && qEntryAccountCode !== '1201' && qEntryAccountCode !== '2101') {
+                              const acc = accounts.find((a) => a.code === qEntryAccountCode);
+                              if (!acc) return null;
+                              const accMap = computeAccountMultiCurrencyBalances(
+                                acc,
+                                vouchers,
+                                invoices,
+                                settings,
+                                acc.code
+                              );
+                              const nonZero = ALL_CURRENCIES.map((c) => {
+                                const val = accMap[c]?.closingBalance || 0;
+                                return Math.abs(val) >= 0.01 ? formatMoney(val, c) : null;
+                              }).filter(Boolean);
+                              return (
+                                <div className="mt-1 px-2.5 py-1 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-[11px] font-bold flex items-center justify-between gap-2">
+                                  <span>رصيد حساب «{acc.name}»:</span>
+                                  <span className="font-mono-num" dir="ltr">
+                                    {nonZero.length > 0
+                                      ? nonZero.join(' | ')
+                                      : formatMoney(acc.balance || 0, acc.currency || settings.baseCurrency)}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return null;
+                          })()}
                         </div>
                         {onQuickCreateParty && (
                           <button

@@ -212,10 +212,10 @@ export function SettingsView({
     settings.supervisorAlertOnOpeningBalance ?? true
   );
   const [supervisorAlertToGroup, setSupervisorAlertToGroup] = useState(
-    settings.supervisorAlertToGroup ?? true
+    settings.supervisorAlertToGroup ?? false
   );
   const [autoMirrorOperationsToGroup, setAutoMirrorOperationsToGroup] = useState(
-    settings.autoMirrorOperationsToGroup ?? true
+    settings.autoMirrorOperationsToGroup ?? false
   );
 
   // Automatic Print-on-Save Settings (OFF by default unless explicitly enabled here)
@@ -326,8 +326,8 @@ export function SettingsView({
     setSupervisorAlertOnDelete(settings.supervisorAlertOnDelete ?? true);
     setSupervisorAlertOnBelowCost(settings.supervisorAlertOnBelowCost ?? true);
     setSupervisorAlertOnOpeningBalance(settings.supervisorAlertOnOpeningBalance ?? true);
-    setSupervisorAlertToGroup(settings.supervisorAlertToGroup ?? true);
-    setAutoMirrorOperationsToGroup(settings.autoMirrorOperationsToGroup ?? true);
+    setSupervisorAlertToGroup(settings.supervisorAlertToGroup ?? false);
+    setAutoMirrorOperationsToGroup(settings.autoMirrorOperationsToGroup ?? false);
     if (typeof settings.pinnedDateEnabled === 'boolean') {
       setPinnedDateEnabled(settings.pinnedDateEnabled);
     }
@@ -1816,7 +1816,7 @@ export function SettingsView({
                       className="w-4 h-4 accent-emerald-600 shrink-0"
                     />
                     <span>
-                      إرسال نسخة تلقائية فورية من كل عملية (فاتورة، سند، صيانة، تقسيط، تحويل، مصروف، إقفال وردية) إلى الحساب ومجموعة النظام في واتساب بالوقت الدقيق
+                      إرسال نسخة اختيارية من العمليات إلى مجموعة النظام في واتساب (معطّل افتراضياً — الرسائل تُرسل للعميل فقط)
                     </span>
                   </label>
                 </div>

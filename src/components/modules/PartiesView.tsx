@@ -54,11 +54,13 @@ import {
   DEFAULT_SUPPLIER_CATEGORIES,
   formatMoney,
   getEffectiveRates,
+  InstallmentContract,
   Invoice,
   Party,
   PartyType,
   PRICE_TIER_LABELS,
   PriceTier,
+  Quotation,
   RepairCard,
   resolveCurrencyCreditLimit,
   sanitizeCreditLimits,
@@ -77,6 +79,8 @@ interface Props {
   invoices: Invoice[];
   repairs: RepairCard[];
   vouchers: Voucher[];
+  installments?: InstallmentContract[];
+  quotations?: Quotation[];
   settings: WorkspaceSettings;
   quickOpenNewPartyNonce?: number;
   onCreateParty: (
@@ -92,7 +96,8 @@ interface Props {
     sourcePartyId?: string;
     sourcePartyName?: string;
     targetPartyId: string;
-  }) => Promise<{ ok: boolean; movedCount: number; message: string }>;
+    deleteSourceAfter?: boolean;
+  }) => Promise<{ ok: boolean; movedCount: number; sourceDeleted?: boolean; message: string }>;
   canDelete?: boolean;
   isManager?: boolean;
 }
@@ -102,6 +107,8 @@ export function PartiesView({
   invoices,
   repairs,
   vouchers,
+  installments = [],
+  quotations = [],
   settings,
   quickOpenNewPartyNonce = 0,
   onCreateParty,
@@ -141,6 +148,7 @@ export function PartiesView({
   const [transferSourceId, setTransferSourceId] = useState('');
   const [transferSourceNameText, setTransferSourceNameText] = useState('');
   const [transferTargetId, setTransferTargetId] = useState('');
+  const [transferDeleteSource, setTransferDeleteSource] = useState(false);
   const [transferBusy, setTransferBusy] = useState(false);
   const [transferResult, setTransferResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -774,12 +782,13 @@ export function PartiesView({
                 setTransferSourceId(oldParty?.id || '');
                 setTransferSourceNameText(oldParty ? '' : '');
                 setTransferTargetId(newParty?.id || '');
+                setTransferDeleteSource(false);
                 setTransferModalOpen(true);
               }}
               className="amh-header-btn px-3 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 whitespace-nowrap border-sky-500/35"
             >
               <ArrowLeftRight className="w-4 h-4 text-sky-400" />
-              <span>نقل فواتير</span>
+              <span>نقل حساب كامل</span>
             </button>
           )}
           {isManager && (
@@ -2136,15 +2145,55 @@ export function PartiesView({
         }}
       />
 
-      {/* Transfer Invoices Between Accounts Modal */}
-      {transferModalOpen && onTransferInvoicesToParty && (
+      {/* Transfer Complete Account (Manager Only) Modal */}
+      {isManager && transferModalOpen && onTransferInvoicesToParty && (() => {
+        const normAr = (raw?: string) =>
+          String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+            .replace(/[أإآٱ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .replace(/\s+/g, ' ');
+        const srcPartyObj = transferSourceId ? parties.find((p) => p.id === transferSourceId) : undefined;
+        const srcNorm = normAr(srcPartyObj?.name || transferSourceNameText);
+        const srcPhone = (srcPartyObj?.phone || '').replace(/\D/g, '');
+        const matchSrc = (pid?: string, nm?: string, ph?: string) => {
+          if (pid && pid === transferTargetId) return false;
+          if (transferSourceId && pid === transferSourceId) return true;
+          if (srcNorm && normAr(nm) === srcNorm) return true;
+          if (srcPhone.length >= 6 && String(ph || '').replace(/\D/g, '') === srcPhone) return true;
+          return false;
+        };
+        const previewInvoices = srcPartyObj || srcNorm
+          ? invoices.filter((inv) => inv && (inv as { isDeleted?: boolean }).isDeleted !== true && matchSrc(inv.partyId, inv.partyName, inv.partyPhone))
+          : [];
+        const previewVouchers = srcPartyObj || srcNorm
+          ? vouchers.filter((v) => {
+              if (!v || (v as { isDeleted?: boolean }).isDeleted === true) return false;
+              const vPid = (v as unknown as { partyId?: string }).partyId;
+              if (matchSrc(vPid, v.partyName, v.partyPhone)) return true;
+              return Array.isArray(v.lines) && v.lines.some((l) => l && matchSrc(l.partyId, l.partyName));
+            })
+          : [];
+        const previewRepairs = srcPartyObj || srcNorm
+          ? repairs.filter((r) => r && matchSrc(r.customerId, r.customerName, r.customerPhone))
+          : [];
+        const previewInstallments = srcPartyObj || srcNorm
+          ? installments.filter((c) => c && matchSrc(c.customerId, c.customerName, c.customerPhone))
+          : [];
+        const previewQuotations = srcPartyObj || srcNorm
+          ? quotations.filter((q) => q && matchSrc(q.partyId, q.partyName, q.partyPhone))
+          : [];
+        return (
         <div className="fixed inset-0 z-[70] bg-slate-900/55 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl my-auto">
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50 shrink-0">
               <div className="flex items-center gap-2">
                 <ArrowLeftRight className="w-4 h-4 text-sky-700" />
                 <h3 className="font-display text-base font-bold text-slate-900">
-                  نقل الفواتير بين الحسابات
+                  نقل حساب كامل (للمدير فقط)
                 </h3>
               </div>
               <button
@@ -2158,7 +2207,7 @@ export function PartiesView({
             </div>
             <div className="p-5 space-y-4 text-xs flex-1 overflow-y-auto">
               <p className="text-slate-600 leading-relaxed">
-                انقل جميع الفواتير والأسناد المحاسبية المرتبطة بها من حساب أو اسم فاتورة قديم إلى الحساب الهدف المعتمد مع تحديث أرصدة الحسابين فوراً.
+                انقل <span className="font-bold text-slate-900">كامل الحساب</span> (جميع الفواتير، الأسناد اليدوية والآلية، الصيانة، التقسيط، عروض الأسعار، والأرصدة الافتتاحية بجميع العملات) إلى الحساب الهدف مع تصفير الحساب القديم.
               </p>
 
               <div>
@@ -2189,9 +2238,16 @@ export function PartiesView({
                           inv.status !== 'cancelled' &&
                           (inv.partyId === p.id || inv.partyName?.trim() === p.name.trim())
                       ).length;
+                      const vchCount = vouchers.filter(
+                        (v) =>
+                          v &&
+                          (v as { isDeleted?: boolean }).isDeleted !== true &&
+                          (v.partyName?.trim() === p.name.trim() ||
+                            (Array.isArray(v.lines) && v.lines.some((l) => l.partyId === p.id || l.partyName?.trim() === p.name.trim())))
+                      ).length;
                       return (
                         <option key={p.id} value={p.id}>
-                          {p.name} ({invCount} فاتورة)
+                          {p.name} ({invCount} فاتورة · {vchCount} سند)
                         </option>
                       );
                     })}
@@ -2201,7 +2257,7 @@ export function PartiesView({
               {!transferSourceId && (
                 <div>
                   <label className="block font-bold text-slate-800 mb-1">
-                    أو اكتب اسم الطرف في الفواتير القديمة
+                    أو اكتب اسم الطرف في الفواتير والأسناد القديمة
                   </label>
                   <input
                     type="text"
@@ -2238,6 +2294,41 @@ export function PartiesView({
                     ))}
                 </select>
               </div>
+
+              {(srcPartyObj || srcNorm) && (
+                <div className="p-3 rounded-lg border border-sky-200 bg-sky-50/70 space-y-1.5">
+                  <div className="font-bold text-sky-900">معاينة السجلات التي ستُنقل:</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px] font-semibold text-slate-700">
+                    <span className="px-2 py-1 rounded bg-white border border-sky-100">الفواتير: {previewInvoices.length}</span>
+                    <span className="px-2 py-1 rounded bg-white border border-sky-100">الأسناد: {previewVouchers.length}</span>
+                    <span className="px-2 py-1 rounded bg-white border border-sky-100">الصيانة: {previewRepairs.length}</span>
+                    <span className="px-2 py-1 rounded bg-white border border-sky-100">التقسيط: {previewInstallments.length}</span>
+                    <span className="px-2 py-1 rounded bg-white border border-sky-100">عروض الأسعار: {previewQuotations.length}</span>
+                    {srcPartyObj && (
+                      <span className="px-2 py-1 rounded bg-white border border-sky-100">
+                        الرصيد: {formatMoney(srcPartyObj.balance, settings.baseCurrency)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {transferSourceId && (
+                <label className="flex items-start gap-2 p-3 rounded-lg border border-rose-200 bg-rose-50/70 cursor-pointer text-rose-900">
+                  <input
+                    type="checkbox"
+                    checked={transferDeleteSource}
+                    onChange={(e) => setTransferDeleteSource(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-rose-600 shrink-0"
+                  />
+                  <span>
+                    <span className="font-bold block">حذف الحساب القديم بعد اكتمال النقل</span>
+                    <span className="text-[11px] text-rose-700">
+                      سيُصفَّر الحساب القديم ثم يُنقل بأمان إلى سلة المحذوفات بعد التأكد من نقل جميع الفواتير والأسناد.
+                    </span>
+                  </span>
+                </label>
+              )}
 
               {transferResult && (
                 <div
@@ -2276,8 +2367,13 @@ export function PartiesView({
                       sourcePartyId: transferSourceId || undefined,
                       sourcePartyName: sourceParty?.name || transferSourceNameText.trim() || undefined,
                       targetPartyId: transferTargetId,
+                      deleteSourceAfter: Boolean(transferSourceId && transferDeleteSource),
                     });
                     setTransferResult({ ok: res.ok, message: res.message });
+                    if (res.ok && res.sourceDeleted) {
+                      setTransferSourceId('');
+                      setTransferDeleteSource(false);
+                    }
                   } finally {
                     setTransferBusy(false);
                   }
@@ -2289,12 +2385,13 @@ export function PartiesView({
                 ) : (
                   <ArrowLeftRight className="w-3.5 h-3.5" />
                 )}
-                <span>{transferBusy ? 'جارٍ النقل...' : 'تنفيذ نقل الفواتير'}</span>
+                <span>{transferBusy ? 'جارٍ النقل...' : 'تنفيذ النقل الكامل'}</span>
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

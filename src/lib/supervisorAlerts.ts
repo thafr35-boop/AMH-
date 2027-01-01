@@ -58,7 +58,7 @@ export function dispatchSupervisorWhatsAppAlert(params: {
     targetPhoneRaw,
     settings.whatsappCountryCode || '967'
   );
-  const sendToGroup = settings.supervisorAlertToGroup !== false;
+  const sendToGroup = settings.supervisorAlertToGroup === true;
 
   if (!cleanTarget && !sendToGroup) return;
 

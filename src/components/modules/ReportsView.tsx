@@ -2255,14 +2255,14 @@ export function ReportsView({
   };
 
   return (
-    <div className="space-y-6 print-only-container amh-report-scope">
-      {/* Official Crystal A4 Print Header (Shown ONLY when printing) */}
-      <div className="hidden print:block border-2 border-slate-900 p-1 mb-5">
-        <div className="border border-slate-400 p-4">
-          <div className="h-2 w-full bg-slate-900 mb-3" />
-          <div className="flex items-center justify-between gap-4 border-b-2 border-slate-900 pb-3.5">
+    <div className="space-y-6 print-only-container amh-report-scope amh-executive-reports">
+      {/* Executive Teal/Indigo A4 Print Header (Clearly distinct from Account Statement) */}
+      <div className="hidden print:block border-2 border-teal-800 rounded-lg overflow-hidden mb-5">
+        <div className="h-2.5 w-full bg-gradient-to-l from-teal-700 via-indigo-900 to-slate-900" />
+        <div className="p-4 bg-teal-50/40">
+          <div className="flex items-center justify-between gap-4 border-b-2 border-indigo-900 pb-3.5">
             <div>
-              <div className="font-display text-2xl font-extrabold text-slate-950">
+              <div className="font-display text-2xl font-extrabold text-indigo-950">
                 {settings.companyName}
               </div>
               {settings.companyAddress && (
@@ -2275,11 +2275,11 @@ export function ReportsView({
               )}
             </div>
             <div className="text-center">
-              <div className="font-display text-lg font-extrabold text-white px-5 py-1.5 border-2 border-slate-900 bg-slate-900 rounded">
+              <div className="font-display text-lg font-extrabold text-white px-5 py-1.5 bg-teal-800 border-2 border-indigo-950 rounded-md">
                 {activeReportTitle[reportTab]}
               </div>
-              <div className="text-xs text-slate-700 mt-1.5 font-mono-num font-bold">
-                تاريخ الطباعة: {todayISO()} · العملة الأساسية: {currency}
+              <div className="text-xs text-indigo-950 mt-1.5 font-mono-num font-bold">
+                تقرير تنفيذي مفصل · تاريخ الطباعة: {todayISO()} · العملة: {currency}
               </div>
             </div>
             {settings.companyLogo ? (
@@ -2289,24 +2289,24 @@ export function ReportsView({
                 className="h-16 w-auto object-contain"
               />
             ) : (
-              <div className="text-left text-xs font-bold text-slate-700 font-mono-num">
-                AMH ERP · Crystal
+              <div className="text-left text-xs font-bold text-teal-900 font-mono-num">
+                AMH Executive Reports
               </div>
             )}
           </div>
         </div>
       </div>
 
-      <div className="no-print flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-slate-200/80">
+      <div className="no-print rounded-2xl bg-gradient-to-l from-slate-900 via-indigo-950 to-teal-900 text-white p-5 shadow-md border border-teal-500/30 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="text-[11px] font-bold text-[#B3861B] tracking-wide mb-1">
-            منظومة التقارير التحليلية · {settings.companyName}
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-teal-500/20 border border-teal-400/30 text-[11px] font-bold text-teal-200 tracking-wide mb-2">
+            منظومة التقارير التنفيذية المفصلة · {settings.companyName}
           </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
-            تقارير كريستال المالية والمبيعات والمشتريات والأرباح
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+            التقارير المالية والمبيعات والمشتريات والأرباح
           </h1>
-          <p className="text-sm text-slate-500 mt-1">
-            تحليل صافي الفلتر للأصناف والعملاء، قوائم الأرباح متعددة العملات، ومطابقة الصندوق اليومي
+          <p className="text-sm text-indigo-100/85 mt-1">
+            عرض منظم ومفصل للفواتير والأصناف والأسناد بلون وتنسيق مستقل ومميز عن كشف الحساب
           </p>
         </div>
 
@@ -4042,6 +4042,7 @@ export function ReportsView({
                                           {row.invoices.map((inv) => {
                                             const invVouchers = getLinkedVouchers(inv.invoiceNo);
                                             return (
+                                              <Fragment key={inv.id}>
                                               <tr key={inv.id}>
                                                 <td className="py-1.5 px-3 font-mono-num text-sky-700 font-semibold">
                                                   <button
@@ -4061,8 +4062,18 @@ export function ReportsView({
                                                 <td className="py-1.5 px-3 text-slate-800">
                                                   {inv.partyName}
                                                 </td>
-                                                <td className="py-1.5 px-3 text-slate-600">
-                                                  {INVOICE_TYPE_LABELS[inv.invoiceType]}
+                                                <td className="py-1.5 px-3">
+                                                  <span
+                                                    className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                                      inv.invoiceType === 'sale'
+                                                        ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                                        : inv.invoiceType === 'purchase'
+                                                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                                        : 'bg-amber-50 text-amber-900 border-amber-300'
+                                                    }`}
+                                                  >
+                                                    {INVOICE_TYPE_LABELS[inv.invoiceType]}
+                                                  </span>
                                                 </td>
                                                 <td className="py-1.5 px-3 text-center">
                                                   <span
@@ -4099,7 +4110,7 @@ export function ReportsView({
                                                       onClick={() =>
                                                         setViewingDoc({ kind: 'invoice', invoice: inv })
                                                       }
-                                                      className="px-2 py-0.5 text-[10px] font-semibold bg-slate-900 hover:bg-slate-800 text-[#F4D87B] rounded inline-flex items-center gap-1 whitespace-nowrap"
+                                                      className="px-2 py-0.5 text-[10px] font-semibold bg-teal-800 hover:bg-teal-900 text-white rounded inline-flex items-center gap-1 whitespace-nowrap"
                                                     >
                                                       <FileText className="w-3 h-3" />
                                                       <span>فتح الفاتورة</span>
@@ -4113,7 +4124,7 @@ export function ReportsView({
                                                             voucher: invVouchers[0],
                                                           })
                                                         }
-                                                        className="px-2 py-0.5 text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded inline-flex items-center gap-1 whitespace-nowrap"
+                                                        className="px-2 py-0.5 text-[10px] font-semibold bg-indigo-700 hover:bg-indigo-800 text-white rounded inline-flex items-center gap-1 whitespace-nowrap"
                                                         title={`فتح السند المرتبط (${invVouchers[0].voucherNo})`}
                                                       >
                                                         <Receipt className="w-3 h-3" />
@@ -4123,6 +4134,48 @@ export function ReportsView({
                                                   </div>
                                                 </td>
                                               </tr>
+                                              {((inv.items && inv.items.length > 0) || invVouchers.length > 0) && (
+                                                <tr key={`${inv.id}-subdetail`} className="bg-teal-50/40">
+                                                  <td colSpan={9} className="px-4 py-2 border-b border-teal-100 space-y-1.5">
+                                                    {inv.items && inv.items.length > 0 && (
+                                                      <div className="flex flex-wrap gap-1.5 text-[10px]">
+                                                        <span className="font-bold text-teal-900">تفاصيل الأصناف:</span>
+                                                        {inv.items.map((it, i) => (
+                                                          <span
+                                                            key={`${inv.id}_it_${i}`}
+                                                            className="px-2 py-0.5 rounded bg-white border border-teal-200 text-slate-800 font-semibold"
+                                                          >
+                                                            {it.name}{' '}
+                                                            <span className="font-mono-num text-teal-700">
+                                                              × {it.qty}
+                                                            </span>{' '}
+                                                            <span className="font-mono-num text-slate-500" dir="ltr">
+                                                              ({formatMoney(it.total || it.qty * it.unitPrice, inv.currency)})
+                                                            </span>
+                                                          </span>
+                                                        ))}
+                                                      </div>
+                                                    )}
+                                                    {invVouchers.length > 0 && (
+                                                      <div className="flex flex-wrap gap-1.5 text-[10px]">
+                                                        <span className="font-bold text-indigo-900">الأسناد المرتبطة:</span>
+                                                        {invVouchers.map((v) => (
+                                                          <span
+                                                            key={v.id}
+                                                            className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-950 font-semibold"
+                                                          >
+                                                            #{v.voucherNo} — {v.description || v.voucherType}{' '}
+                                                            <span className="font-mono-num text-indigo-700" dir="ltr">
+                                                              ({formatMoney(v.totalAmount, v.currency || currency)})
+                                                            </span>
+                                                          </span>
+                                                        ))}
+                                                      </div>
+                                                    )}
+                                                  </td>
+                                                </tr>
+                                              )}
+                                            </Fragment>
                                             );
                                           })}
                                         </tbody>

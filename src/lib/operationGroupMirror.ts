@@ -106,7 +106,7 @@ export function mirrorOperationToSystemGroup(
   settings: WorkspaceSettings,
   payload: MirrorOperationPayload
 ): void {
-  if (settings.autoMirrorOperationsToGroup === false) return;
+  if (settings.autoMirrorOperationsToGroup !== true) return;
 
   const nowMs = Date.now();
   pruneFingerprints(nowMs);

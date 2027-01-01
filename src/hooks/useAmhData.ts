@@ -1791,8 +1791,8 @@ export function useAmhData(
         supervisorAlertOnDelete: raw.supervisorAlertOnDelete ?? true,
         supervisorAlertOnBelowCost: raw.supervisorAlertOnBelowCost ?? true,
         supervisorAlertOnOpeningBalance: raw.supervisorAlertOnOpeningBalance ?? true,
-        supervisorAlertToGroup: raw.supervisorAlertToGroup ?? true,
-        autoMirrorOperationsToGroup: raw.autoMirrorOperationsToGroup ?? true,
+        supervisorAlertToGroup: raw.supervisorAlertToGroup ?? false,
+        autoMirrorOperationsToGroup: raw.autoMirrorOperationsToGroup ?? false,
         lastSelfAuditDate: raw.lastSelfAuditDate || '',
         staffLoginEnabled: Boolean(raw.staffLoginEnabled),
         staffAccounts: normalizeStaffAccounts(raw.staffAccounts),
@@ -4413,8 +4413,9 @@ export function useAmhData(
           (isSessionFirstSync && (!persistedSyncStamp || !remoteStamp));
         const mismatchedCols = new Set<EmbeddedCollectionName>();
         const precheckedCounts = new Map<EmbeddedCollectionName, number>();
+        const countProbeIntervalMs = deviceRole === 'pc_primary' ? 15 * 60_000 : 10 * 60_000;
         const periodicCountProbeDue =
-          Date.now() - lastCountProbeMsRef.current >= 90_000;
+          Date.now() - lastCountProbeMsRef.current >= countProbeIntervalMs;
         if (
           !isFirestoreQuotaPaused() &&
           (Boolean(options?.force) || isSessionFirstSync || periodicCountProbeDue)
@@ -5577,15 +5578,35 @@ export function useAmhData(
     [uid, operatorLabel, editOperatorLabel, isPhoneOperator, activeOperatorRole]
   );
 
-  // Reusable: Transfer all invoices (and linked invoice auto-vouchers) from a source party/name to a target Party
+  // Reusable: Manager-only COMPLETE transfer of all invoices, vouchers, repairs, installments, quotations & balances from source party to target Party
   const transferInvoicesToParty = useCallback(
     async (params: {
       sourcePartyId?: string;
       sourcePartyName?: string;
       targetPartyId: string;
-    }): Promise<{ ok: boolean; movedCount: number; message: string }> => {
+      deleteSourceAfter?: boolean;
+    }): Promise<{
+      ok: boolean;
+      movedCount: number;
+      movedCounts?: {
+        invoices: number;
+        vouchers: number;
+        repairs: number;
+        installments: number;
+        quotations: number;
+      };
+      sourceDeleted?: boolean;
+      message: string;
+    }> => {
       if (!uid) {
         return { ok: false, movedCount: 0, message: 'يرجى تسجيل الدخول أولاً.' };
+      }
+      if (activeOperatorRole !== 'manager') {
+        return {
+          ok: false,
+          movedCount: 0,
+          message: 'عذراً — نقل الفواتير والأسناد بين الحسابات صلاحية حصرية للمدير فقط.',
+        };
       }
       const targetParty = parties.find((p) => p.id === params.targetPartyId);
       if (!targetParty) {
@@ -5607,19 +5628,40 @@ export function useAmhData(
       if (!srcId && !normSrcName) {
         return { ok: false, movedCount: 0, message: 'يرجى تحديد الحساب أو الاسم المنقول منه.' };
       }
-
-      const sourcePartyIdsByName = new Set(
-        normSrcName
-          ? parties
-              .filter(
-                (p) => p.id !== targetParty.id && normalizeArabicPartyName(p.name) === normSrcName
-              )
-              .map((p) => p.id)
-          : []
-      );
-      if (srcId && srcId !== targetParty.id) {
-        sourcePartyIdsByName.add(srcId);
+      if (srcId && srcId === targetParty.id) {
+        return { ok: false, movedCount: 0, message: 'لا يمكن النقل من الحساب إلى نفسه.' };
       }
+
+      const sourceParties = parties.filter((p) => {
+        if (!p || p.id === targetParty.id) return false;
+        if (srcId && p.id === srcId) return true;
+        if (normSrcName && normalizeArabicPartyName(p.name) === normSrcName) return true;
+        return false;
+      });
+      const sourcePartyIdsSet = new Set<string>(sourceParties.map((p) => p.id));
+      if (srcId && srcId !== targetParty.id) {
+        sourcePartyIdsSet.add(srcId);
+      }
+      const sourcePartyObj =
+        (srcId ? sourceParties.find((p) => p.id === srcId) : undefined) || sourceParties[0];
+      const sourcePhones = new Set(
+        sourceParties
+          .map((p) => String(p.phone || '').replace(/\D/g, ''))
+          .filter((ph) => ph.length >= 6)
+      );
+      const sourceNames = new Set(
+        [normSrcName, ...sourceParties.map((p) => normalizeArabicPartyName(p.name))].filter(Boolean)
+      );
+      const matchesSourceIdentity = (pid?: string, name?: string, phone?: string): boolean => {
+        const cleanPid = String(pid || '').trim();
+        if (cleanPid === targetParty.id) return false;
+        if (cleanPid && sourcePartyIdsSet.has(cleanPid)) return true;
+        const cleanName = normalizeArabicPartyName(name);
+        if (cleanName && sourceNames.has(cleanName)) return true;
+        const cleanPh = String(phone || '').replace(/\D/g, '');
+        if (cleanPh.length >= 6 && sourcePhones.has(cleanPh)) return true;
+        return false;
+      };
 
       const matchingInvoices = invoices.filter((inv) => {
         if (!inv) return false;
@@ -5627,17 +5669,65 @@ export function useAmhData(
         const invNormName = normalizeArabicPartyName(inv.partyName);
         if (invPid === targetParty.id && invNormName === normTargetName) return false;
         if (invPid && invPid === targetParty.id) return false;
-        if (srcId && invPid === srcId) return true;
-        if (invPid && sourcePartyIdsByName.has(invPid)) return true;
-        if (normSrcName && invNormName === normSrcName) return true;
+        return matchesSourceIdentity(inv.partyId, inv.partyName, inv.partyPhone);
+      });
+
+      const movedRefs = new Set<string>();
+      for (const inv of matchingInvoices) {
+        if (inv.id) movedRefs.add(String(inv.id).trim());
+        if (inv.invoiceNo) movedRefs.add(String(inv.invoiceNo).trim());
+        if (inv.originalNo) movedRefs.add(String(inv.originalNo).trim());
+      }
+
+      // Match ALL linked vouchers: auto invoice vouchers + manual receipt/payment/journal vouchers
+      const matchingVouchers = vouchers.filter((v) => {
+        if (!v) return false;
+        if (v.sourceModule === 'invoice') {
+          const ref = String(v.sourceRef || '').trim();
+          if (ref && movedRefs.has(ref)) return true;
+        }
+        const vRec = v as unknown as { partyId?: string };
+        if (matchesSourceIdentity(vRec.partyId, v.partyName, v.partyPhone)) return true;
+        if (
+          Array.isArray(v.lines) &&
+          v.lines.some((l) => l && matchesSourceIdentity(l.partyId, l.partyName))
+        ) {
+          return true;
+        }
         return false;
       });
 
-      if (matchingInvoices.length === 0) {
+      const matchingRepairs = repairs.filter(
+        (r) => r && matchesSourceIdentity(r.customerId, r.customerName, r.customerPhone)
+      );
+      const matchingInstallments = installments.filter(
+        (c) => c && matchesSourceIdentity(c.customerId, c.customerName, c.customerPhone)
+      );
+      const matchingQuotations = quotations.filter(
+        (q) => q && matchesSourceIdentity(q.partyId, q.partyName, q.partyPhone)
+      );
+
+      const totalSourceRecords =
+        matchingInvoices.length +
+        matchingVouchers.length +
+        matchingRepairs.length +
+        matchingInstallments.length +
+        matchingQuotations.length;
+      const hasSourceBalance = sourceParties.some(
+        (p) =>
+          Math.abs(Number(p.balance) || 0) >= 0.005 ||
+          Math.abs(Number(p.openingBalances?.YER) || 0) >= 0.005 ||
+          Math.abs(Number(p.openingBalances?.SAR) || 0) >= 0.005 ||
+          Math.abs(Number(p.openingBalances?.USD) || 0) >= 0.005
+      );
+
+      if (totalSourceRecords === 0 && !hasSourceBalance && !(params.deleteSourceAfter && sourceParties.length > 0)) {
         return {
           ok: true,
           movedCount: 0,
-          message: `لا توجد فواتير باسم «${params.sourcePartyName || srcId}» لنقلها.`,
+          movedCounts: { invoices: 0, vouchers: 0, repairs: 0, installments: 0, quotations: 0 },
+          sourceDeleted: false,
+          message: `لا توجد حركات أو فواتير أو أسناد باسم «${params.sourcePartyName || srcId}» لنقلها.`,
         };
       }
 
@@ -5657,77 +5747,173 @@ export function useAmhData(
         return 0;
       };
 
-      const partyDeltaById = new Map<string, number>();
-      let totalMovedDeltaToTarget = 0;
-      const movedRefs = new Set<string>();
-      const sourcePartyObj =
-        (srcId ? parties.find((p) => p.id === srcId) : undefined) ||
-        parties.find(
-          (p) => p.id !== targetParty.id && normalizeArabicPartyName(p.name) === normSrcName
+      const computeManualVoucherDelta = (v: Voucher): number => {
+        if (v.sourceModule === 'invoice') return 0;
+        const linesWithParty = (v.lines || []).filter((l) =>
+          matchesSourceIdentity(l?.partyId, l?.partyName)
         );
+        if (linesWithParty.length > 0) {
+          return Number(
+            linesWithParty
+              .reduce((s, l) => s + ((Number(l.debit) || 0) - (Number(l.credit) || 0)), 0)
+              .toFixed(2)
+          );
+        }
+        if (v.voucherType === 'receipt' || v.voucherType === 'payment') {
+          const totalDebitBase = Number(
+            (v.lines || []).reduce((s, l) => s + (Number(l.debit) || 0), 0).toFixed(2)
+          );
+          return v.voucherType === 'receipt' ? -totalDebitBase : totalDebitBase;
+        }
+        return 0;
+      };
 
       const ops: Array<(batch: ReturnType<typeof rawWriteBatch>) => void> = [];
       const now = serverTimestamp();
+      const targetNameClean = clampStr(targetParty.name, 120);
+      const targetPhoneClean = clampStr(targetParty.phone || '', 40);
 
+      // 1) Move all invoices
+      const partyDeltaById = new Map<string, number>();
+      let orphanTransferDelta = 0;
       for (const inv of matchingInvoices) {
-        if (inv.id) movedRefs.add(String(inv.id).trim());
-        if (inv.invoiceNo) movedRefs.add(String(inv.invoiceNo).trim());
-        if (inv.originalNo) movedRefs.add(String(inv.originalNo).trim());
-
-        const delta = computeInvNetPartyDelta(inv);
-        totalMovedDeltaToTarget += delta;
-        const oldPid = String(inv.partyId || '').trim() || sourcePartyObj?.id || '';
-        if (oldPid && oldPid !== targetParty.id && Math.abs(delta) >= 0.005) {
-          partyDeltaById.set(oldPid, (partyDeltaById.get(oldPid) || 0) - delta);
+        const oldPid = String(inv.partyId || '').trim();
+        const coveredBySourceDoc = oldPid ? sourcePartyIdsSet.has(oldPid) : sourceParties.length > 0;
+        if (!coveredBySourceDoc) {
+          const delta = computeInvNetPartyDelta(inv);
+          orphanTransferDelta += delta;
+          if (oldPid && oldPid !== targetParty.id && Math.abs(delta) >= 0.005) {
+            partyDeltaById.set(oldPid, (partyDeltaById.get(oldPid) || 0) - delta);
+          }
         }
-
         const nextPhone = clampStr(targetParty.phone || inv.partyPhone || '', 40);
         ops.push((b) =>
           b.update(doc(db, 'invoices', inv.id), {
             partyId: targetParty.id,
-            partyName: clampStr(targetParty.name, 120),
+            partyName: targetNameClean,
             ...(nextPhone ? { partyPhone: nextPhone } : {}),
             updatedAt: now,
           })
         );
       }
 
-      // Keep auto-generated invoice vouchers aligned cleanly with the new party identity
-      for (const v of vouchers) {
-        if (!v || v.sourceModule !== 'invoice') continue;
-        const ref = String(v.sourceRef || '').trim();
-        if (!ref || !movedRefs.has(ref)) continue;
+      // 2) Move ALL linked vouchers (auto + manual) and rewrite matching voucher lines
+      for (const v of matchingVouchers) {
+        const vRec = v as unknown as { partyId?: string };
+        const oldVpid = String(vRec.partyId || '').trim();
+        const coveredBySourceDoc = oldVpid ? sourcePartyIdsSet.has(oldVpid) : sourceParties.length > 0;
+        if (!coveredBySourceDoc) {
+          orphanTransferDelta += computeManualVoucherDelta(v);
+        }
         const nextVchLines = Array.isArray(v.lines)
           ? v.lines.map((l) => {
               const cleanLine = sanitizePlainValueForCloud(l) as VoucherLine;
-              if (
-                cleanLine.partyId ||
-                cleanLine.partyName ||
-                cleanLine.accountCode === '1201' ||
-                cleanLine.accountCode === '2101'
-              ) {
+              const lineMatchesSource =
+                (v.sourceModule === 'invoice' &&
+                  (cleanLine.partyId ||
+                    cleanLine.partyName ||
+                    cleanLine.accountCode === '1201' ||
+                    cleanLine.accountCode === '2101')) ||
+                matchesSourceIdentity(cleanLine.partyId, cleanLine.partyName);
+              if (lineMatchesSource) {
                 return {
                   ...cleanLine,
                   partyId: targetParty.id,
-                  partyName: clampStr(targetParty.name, 120),
+                  partyName: targetNameClean,
                 };
               }
               return cleanLine;
             })
           : [];
+        const topMatches =
+          v.sourceModule === 'invoice' || matchesSourceIdentity(vRec.partyId, v.partyName, v.partyPhone);
+        const vPatch: Record<string, unknown> = {
+          lines: nextVchLines,
+          updatedAt: now,
+        };
+        if (topMatches) {
+          vPatch.partyId = targetParty.id;
+          vPatch.partyName = targetNameClean;
+          if (targetPhoneClean) vPatch.partyPhone = targetPhoneClean;
+        }
+        ops.push((b) => b.update(doc(db, 'vouchers', v.id), vPatch));
+      }
+
+      // 3) Move repair cards
+      for (const r of matchingRepairs) {
+        const nextPhone = clampStr(targetParty.phone || r.customerPhone || '', 40);
         ops.push((b) =>
-          b.update(doc(db, 'vouchers', v.id), {
+          b.update(doc(db, 'repairs', r.id), {
+            customerId: targetParty.id,
+            customerName: targetNameClean,
+            ...(nextPhone ? { customerPhone: nextPhone } : {}),
+            updatedAt: now,
+          })
+        );
+      }
+
+      // 4) Move installment contracts
+      for (const c of matchingInstallments) {
+        const nextPhone = clampStr(targetParty.phone || c.customerPhone || '', 40);
+        ops.push((b) =>
+          b.update(doc(db, 'installments', c.id), {
+            customerId: targetParty.id,
+            customerName: targetNameClean,
+            ...(nextPhone ? { customerPhone: nextPhone } : {}),
+            updatedAt: now,
+          })
+        );
+      }
+
+      // 5) Move quotations
+      for (const q of matchingQuotations) {
+        const nextPhone = clampStr(targetParty.phone || q.partyPhone || '', 40);
+        ops.push((b) =>
+          b.update(doc(db, 'quotations', q.id), {
             partyId: targetParty.id,
-            partyName: clampStr(targetParty.name, 120),
-            ...(targetParty.phone ? { partyPhone: clampStr(targetParty.phone, 40) } : {}),
-            lines: nextVchLines,
+            partyName: targetNameClean,
+            ...(nextPhone ? { partyPhone: nextPhone } : {}),
+            updatedAt: now,
+          })
+        );
+      }
+
+      // 6) Exact balance & multi-currency openingBalances conservation
+      let sourceBalanceSum = 0;
+      const mergedOpening = {
+        YER: Number(targetParty.openingBalances?.YER) || 0,
+        SAR: Number(targetParty.openingBalances?.SAR) || 0,
+        USD: Number(targetParty.openingBalances?.USD) || 0,
+      };
+      let openingChanged = false;
+      for (const sp of sourceParties) {
+        sourceBalanceSum += Number(sp.balance) || 0;
+        const spOpen = sp.openingBalances;
+        if (spOpen) {
+          if (Number(spOpen.YER)) {
+            mergedOpening.YER = Number((mergedOpening.YER + Number(spOpen.YER)).toFixed(2));
+            openingChanged = true;
+          }
+          if (Number(spOpen.SAR)) {
+            mergedOpening.SAR = Number((mergedOpening.SAR + Number(spOpen.SAR)).toFixed(2));
+            openingChanged = true;
+          }
+          if (Number(spOpen.USD)) {
+            mergedOpening.USD = Number((mergedOpening.USD + Number(spOpen.USD)).toFixed(2));
+            openingChanged = true;
+          }
+        }
+        ops.push((b) =>
+          b.update(doc(db, 'parties', sp.id), {
+            balance: 0,
+            openingBalances: { YER: 0, SAR: 0, USD: 0 },
             updatedAt: now,
           })
         );
       }
 
       for (const [oldPid, delta] of partyDeltaById.entries()) {
-        if (Math.abs(delta) >= 0.005 && parties.some((p) => p.id === oldPid)) {
+        if (!sourcePartyIdsSet.has(oldPid) && Math.abs(delta) >= 0.005 && parties.some((p) => p.id === oldPid)) {
           ops.push((b) =>
             b.update(doc(db, 'parties', oldPid), {
               balance: atomicIncrement(delta),
@@ -5736,14 +5922,32 @@ export function useAmhData(
           );
         }
       }
+
+      const totalMovedDeltaToTarget = Number((sourceBalanceSum + orphanTransferDelta).toFixed(2));
+      const targetPartyPatch: Record<string, unknown> = { updatedAt: now };
       if (Math.abs(totalMovedDeltaToTarget) >= 0.005) {
-        ops.push((b) =>
-          b.update(doc(db, 'parties', targetParty.id), {
-            balance: atomicIncrement(totalMovedDeltaToTarget),
-            updatedAt: now,
-          })
-        );
+        targetPartyPatch.balance = atomicIncrement(totalMovedDeltaToTarget);
       }
+      if (openingChanged) {
+        targetPartyPatch.openingBalances = mergedOpening;
+      }
+      if (Math.abs(totalMovedDeltaToTarget) >= 0.005 || openingChanged) {
+        ops.push((b) => b.update(doc(db, 'parties', targetParty.id), targetPartyPatch));
+      }
+
+      const movedCounts = {
+        invoices: matchingInvoices.length,
+        vouchers: matchingVouchers.length,
+        repairs: matchingRepairs.length,
+        installments: matchingInstallments.length,
+        quotations: matchingQuotations.length,
+      };
+      const totalMoved =
+        movedCounts.invoices +
+        movedCounts.vouchers +
+        movedCounts.repairs +
+        movedCounts.installments +
+        movedCounts.quotations;
 
       try {
         for (let i = 0; i < ops.length; i += 350) {
@@ -5751,27 +5955,83 @@ export function useAmhData(
           ops.slice(i, i + 350).forEach((apply) => apply(b));
           await b.commit();
         }
+
+        let sourceDeleted = false;
+        if (params.deleteSourceAfter && sourceParties.length > 0) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString().slice(0, 19).replace('T', ' ');
+          const delBatch = writeBatch(db);
+          for (const sp of sourceParties) {
+            const trashId = `tr_party_${sp.id}`.slice(0, 120);
+            const cleanedPayload = stripUndefinedDeep(sp as unknown as Record<string, unknown>) as Record<string, unknown>;
+            delete cleanedPayload.createdAt;
+            delete cleanedPayload.updatedAt;
+            delBatch.set(doc(db, 'trashItems', trashId), {
+              ownerId: uid,
+              entityType: 'party',
+              originalId: clampStr(sp.id, 120),
+              title: clampStr(`${sp.partyType === 'supplier' ? 'مورد' : 'عميل'}: ${sp.name}`, 200),
+              subtitle: clampStr(`حُذف بعد نقل كامل الحساب إلى «${targetParty.name}»`, 240),
+              amountSummary: formatMoney(0, activeSettings.baseCurrency),
+              deletedBy: operatorLabel,
+              deletedAt: nowIso,
+              expiresAtMs: nowMs + 30 * 86400 * 1000,
+              payload: cleanedPayload,
+              createdAt: now,
+              updatedAt: now,
+            });
+            delBatch.delete(doc(db, 'parties', sp.id));
+          }
+          await delBatch.commit();
+          sourceDeleted = true;
+        }
+
+        await flushEmbeddedDbPersist();
+
+        const summaryParts: string[] = [];
+        if (movedCounts.invoices > 0) summaryParts.push(`${movedCounts.invoices} فاتورة`);
+        if (movedCounts.vouchers > 0) summaryParts.push(`${movedCounts.vouchers} سند`);
+        if (movedCounts.repairs > 0) summaryParts.push(`${movedCounts.repairs} صيانة`);
+        if (movedCounts.installments > 0) summaryParts.push(`${movedCounts.installments} تقسيط`);
+        if (movedCounts.quotations > 0) summaryParts.push(`${movedCounts.quotations} عرض سعر`);
+        if (sourceDeleted) summaryParts.push('وحُذف الحساب القديم');
+
+        const summaryText = summaryParts.length > 0 ? summaryParts.join('، ') : 'الأرصدة';
         recordAuditLog(
           'update',
           'العملاء والفواتير',
-          `نقل ${matchingInvoices.length} فاتورة من «${params.sourcePartyName || sourcePartyObj?.name || srcId}» إلى حساب «${targetParty.name}»`,
+          `نقل كامل (${summaryText}) من «${params.sourcePartyName || sourcePartyObj?.name || srcId}» إلى «${targetParty.name}»`,
           targetParty.name
         );
         return {
           ok: true,
-          movedCount: matchingInvoices.length,
-          message: `تم نقل ${matchingInvoices.length} فاتورة بنجاح إلى حساب «${targetParty.name}».`,
+          movedCount: totalMoved,
+          movedCounts,
+          sourceDeleted,
+          message: `تم النقل الكامل (${summaryText}) بنجاح إلى حساب «${targetParty.name}» مع الحفاظ على توازن الأرصدة.`,
         };
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `parties/${targetParty.id}/transfer_invoices`);
         return {
           ok: false,
           movedCount: 0,
-          message: 'تعذر إتمام نقل الفواتير — تأكد من الاتصال بالإنترنت ثم أعد المحاولة.',
+          message: 'تعذر إتمام نقل الحساب — تأكد من الاتصال بالإنترنت ثم أعد المحاولة.',
         };
       }
     },
-    [uid, parties, invoices, vouchers, recordAuditLog]
+    [
+      uid,
+      activeOperatorRole,
+      operatorLabel,
+      activeSettings.baseCurrency,
+      parties,
+      invoices,
+      vouchers,
+      repairs,
+      installments,
+      quotations,
+      recordAuditLog,
+    ]
   );
 
   // Requested one-time automatic transfer: all invoices for "عبدالقادر الاقرعي" -> "عبدالقادر الاقرعي جديد 2026"
@@ -8139,10 +8399,8 @@ export function useAmhData(
           const confirmedDeletes: string[] = [];
           const isAbsentOnServer = async (colName: string, docId: string): Promise<boolean> => {
             try {
-              const srvSnap = await getDocsFromServer(
-                query(collection(db, colName), where('ownerId', '==', uid))
-              );
-              return !srvSnap.docs.some((d) => d.id === docId);
+              const docSnap = await getDocFromServer(doc(db, colName, docId));
+              return !docSnap.exists();
             } catch {
               return false;
             }
@@ -11840,10 +12098,8 @@ export function useAmhData(
           let deletedConfirmed = vOutcome === 'synced';
           if (!deletedConfirmed && vOutcome === 'error') {
             try {
-              const srvSnap = await getDocsFromServer(
-                query(collection(db, 'vouchers'), where('ownerId', '==', uid))
-              );
-              deletedConfirmed = !srvSnap.docs.some((d) => d.id === voucher.id);
+              const docSnap = await getDocFromServer(doc(db, 'vouchers', voucher.id));
+              deletedConfirmed = !docSnap.exists();
             } catch {
               deletedConfirmed = false;
             }
@@ -13596,8 +13852,8 @@ export function useAmhData(
           supervisorAlertOnDelete: merged.supervisorAlertOnDelete ?? true,
           supervisorAlertOnBelowCost: merged.supervisorAlertOnBelowCost ?? true,
           supervisorAlertOnOpeningBalance: merged.supervisorAlertOnOpeningBalance ?? true,
-          supervisorAlertToGroup: merged.supervisorAlertToGroup ?? true,
-          autoMirrorOperationsToGroup: merged.autoMirrorOperationsToGroup ?? true,
+          supervisorAlertToGroup: merged.supervisorAlertToGroup ?? false,
+          autoMirrorOperationsToGroup: merged.autoMirrorOperationsToGroup ?? false,
           lastSelfAuditDate: clampStr(merged.lastSelfAuditDate, 32),
           lastBackupRestoreAt: clampStr(merged.lastBackupRestoreAt, 40),
           lastBackupRestoreBy: clampStr(merged.lastBackupRestoreBy, 80),

@@ -386,6 +386,7 @@ export function AccountStatementTabView({
   const [selectedTypes, setSelectedTypes] = useState<TxTypeChip[]>([]);
   const [selectedProductId, setSelectedProductId] = useState<string>('');
   const [productSearch, setProductSearch] = useState('');
+  const [itemsViewMode, setItemsViewMode] = useState<'detailed' | 'summary'>('detailed');
   const [datePreset, setDatePreset] = useState<DatePreset>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -1261,6 +1262,120 @@ export function AccountStatementTabView({
     return sortOrder === 'desc' ? [...list].reverse() : list;
   }, [rawScopedRows, selectedTypes, selectedProductId, products, paymentFilter, debouncedSearch, sortOrder]);
 
+  // Per-product Sold / Returned / Net summary (isolated by currency, deduplicated by invoice ID)
+  const itemMovementsSummary = useMemo(() => {
+    const seenInvIds = new Set<string>();
+    const map = new Map<
+      string,
+      {
+        key: string;
+        productId: string;
+        productName: string;
+        currency: CurrencyCode;
+        soldQty: number;
+        soldValue: number;
+        returnedQty: number;
+        returnedValue: number;
+        netQty: number;
+        netValue: number;
+        invoiceCount: number;
+        kind: 'sale' | 'purchase' | 'mixed';
+      }
+    >();
+    const prodFilterNorm = selectedProductId
+      ? normalizeArabicText(products.find((p) => p.id === selectedProductId)?.name || '')
+      : '';
+    const searchNorm = normalizeArabicText(productSearch);
+
+    for (const row of filteredRows) {
+      const inv = row.linkedInvoice;
+      if (!inv || inv.status === 'cancelled' || !Array.isArray(inv.items)) continue;
+      if (seenInvIds.has(inv.id)) continue;
+      seenInvIds.add(inv.id);
+
+      const isSaleSide = inv.invoiceType === 'sale' || inv.invoiceType === 'sale_return';
+      const isReturn = inv.invoiceType === 'sale_return' || inv.invoiceType === 'purchase_return';
+      const cur: CurrencyCode = inv.currency || row.currency || baseCur;
+
+      for (const it of inv.items) {
+        if (!it || !it.name) continue;
+        if (selectedProductId) {
+          const idMatch = it.productId && it.productId === selectedProductId;
+          const nmMatch = prodFilterNorm && normalizeArabicText(it.name).includes(prodFilterNorm);
+          if (!idMatch && !nmMatch) continue;
+        }
+        if (searchNorm && !normalizeArabicText(it.name).includes(searchNorm)) {
+          continue;
+        }
+        const nameKey = normalizeArabicText(it.name) || it.productId || it.name;
+        const mapKey = `${nameKey}::${cur}`;
+        const qty = Number(it.qty) || 0;
+        const val = Number(it.total) || Number(((Number(it.qty) || 0) * (Number(it.unitPrice) || 0)).toFixed(2));
+        const existing = map.get(mapKey);
+        if (!existing) {
+          map.set(mapKey, {
+            key: mapKey,
+            productId: it.productId || '',
+            productName: it.name,
+            currency: cur,
+            soldQty: isReturn ? 0 : qty,
+            soldValue: isReturn ? 0 : val,
+            returnedQty: isReturn ? qty : 0,
+            returnedValue: isReturn ? val : 0,
+            netQty: isReturn ? -qty : qty,
+            netValue: isReturn ? -val : val,
+            invoiceCount: 1,
+            kind: isSaleSide ? 'sale' : 'purchase',
+          });
+        } else {
+          if (isReturn) {
+            existing.returnedQty = roundDec(existing.returnedQty + qty);
+            existing.returnedValue = roundDec(existing.returnedValue + val);
+          } else {
+            existing.soldQty = roundDec(existing.soldQty + qty);
+            existing.soldValue = roundDec(existing.soldValue + val);
+          }
+          existing.netQty = roundDec(existing.soldQty - existing.returnedQty);
+          existing.netValue = roundDec(existing.soldValue - existing.returnedValue);
+          existing.invoiceCount += 1;
+          if (existing.kind !== (isSaleSide ? 'sale' : 'purchase')) {
+            existing.kind = 'mixed';
+          }
+        }
+      }
+    }
+
+    const rows = Array.from(map.values()).sort((a, b) => {
+      if (a.currency !== b.currency) return a.currency.localeCompare(b.currency);
+      return b.netValue - a.netValue;
+    });
+
+    const totalsByCurrency = new Map<
+      CurrencyCode,
+      { soldQty: number; soldValue: number; returnedQty: number; returnedValue: number; netQty: number; netValue: number }
+    >();
+    for (const r of rows) {
+      const t = totalsByCurrency.get(r.currency) || {
+        soldQty: 0,
+        soldValue: 0,
+        returnedQty: 0,
+        returnedValue: 0,
+        netQty: 0,
+        netValue: 0,
+      };
+      t.soldQty = roundDec(t.soldQty + r.soldQty);
+      t.soldValue = roundDec(t.soldValue + r.soldValue);
+      t.returnedQty = roundDec(t.returnedQty + r.returnedQty);
+      t.returnedValue = roundDec(t.returnedValue + r.returnedValue);
+      t.netQty = roundDec(t.netQty + r.netQty);
+      t.netValue = roundDec(t.netValue + r.netValue);
+      totalsByCurrency.set(r.currency, t);
+    }
+
+    const allPurchase = rows.length > 0 && rows.every((r) => r.kind === 'purchase');
+    return { rows, totalsByCurrency: Array.from(totalsByCurrency.entries()), allPurchase };
+  }, [filteredRows, selectedProductId, productSearch, products, baseCur]);
+
   // Live decimal-accurate summary cards per currency matching active filters
   const summaryCards = useMemo<CurrencyCardSummary[]>(() => {
     const hasDateFilter = Boolean(fromDate || toDate);
@@ -1986,9 +2101,39 @@ export function AccountStatementTabView({
               })}
             </div>
 
-            {/* Optional Specific Product Picker when Item Movements chip is selected */}
+            {/* Optional Specific Product Picker + Summary/Detail Toggle when Item Movements chip is selected */}
             {selectedTypes.includes('items') && (
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="space-y-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-bold text-slate-700">
+                    طريقة عرض حركات الأصناف:
+                  </div>
+                  <div className="inline-flex bg-slate-200/80 rounded-lg p-0.5 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setItemsViewMode('detailed')}
+                      className={`px-3 py-1 rounded-md transition-colors ${
+                        itemsViewMode === 'detailed'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      تفصيلي
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setItemsViewMode('summary')}
+                      className={`px-3 py-1 rounded-md transition-colors ${
+                        itemsViewMode === 'summary'
+                          ? 'bg-indigo-700 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      إجمالي لكل صنف (مبيوع / مرتجع / صافي)
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                 <div className="sm:col-span-4 relative">
                   <Package className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -2021,6 +2166,7 @@ export function AccountStatementTabView({
                       يُعرض أول 200 صنف من أصل {products.length.toLocaleString('en-US')} — اكتب اسم الصنف في مربع البحث للوصول السريع.
                     </div>
                   )}
+                </div>
                 </div>
               </div>
             )}
@@ -2278,6 +2424,130 @@ export function AccountStatementTabView({
           })
         )}
       </div>
+
+      {/* Item Movements Summary Table (Sold / Returned / Net per Product, isolated by currency) */}
+      {selectedTypes.includes('items') && itemsViewMode === 'summary' && (
+        <div className="bg-white border-2 border-indigo-200 rounded-2xl overflow-hidden shadow-xs">
+          <div className="px-4 py-3 bg-indigo-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="font-bold flex items-center gap-2">
+              <Package className="w-4 h-4 text-indigo-300" />
+              <span>
+                تقرير إجمالي حركات الأصناف ({itemMovementsSummary.allPurchase ? 'المشترى / المرتجع / الصافي' : 'المبيوع / المرتجع / الصافي'})
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-indigo-700 text-indigo-100 text-[10px] font-mono-num">
+                {itemMovementsSummary.rows.length} صنف
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void downloadTableReportPdf(
+                  {
+                    title: `تقرير إجمالي حركات الأصناف — ${activeParty?.name || activeAccount?.name || 'جميع الحسابات'}`,
+                    subtitle: `${itemMovementsSummary.allPurchase ? 'المشترى / المرتجع / الصافي' : 'المبيوع / المرتجع / الصافي'} (معزول حسب العملة)`,
+                    filename: `item_summary_${todayISO()}.pdf`,
+                    columns: [
+                      { label: 'الصنف', align: 'right' },
+                      { label: 'العملة', align: 'center' },
+                      { label: itemMovementsSummary.allPurchase ? 'المشترى (كمية)' : 'المبيوع (كمية)', align: 'center' },
+                      { label: itemMovementsSummary.allPurchase ? 'المشترى (قيمة)' : 'المبيوع (قيمة)', align: 'left' },
+                      { label: 'المرتجع (كمية)', align: 'center' },
+                      { label: 'المرتجع (قيمة)', align: 'left' },
+                      { label: 'الصافي (كمية)', align: 'center' },
+                      { label: 'الصافي (قيمة)', align: 'left' },
+                    ],
+                    rows: itemMovementsSummary.rows.map((r) => [
+                      r.productName,
+                      r.currency,
+                      String(r.soldQty),
+                      formatMoney(r.soldValue, r.currency),
+                      String(r.returnedQty),
+                      formatMoney(r.returnedValue, r.currency),
+                      String(r.netQty),
+                      formatMoney(r.netValue, r.currency),
+                    ]),
+                  },
+                  settings
+                );
+              }}
+              className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold inline-flex items-center gap-1"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>طباعة / PDF</span>
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            {itemMovementsSummary.rows.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                لا توجد حركات أصناف مطابقة للفلاتر الحالية.
+              </div>
+            ) : (
+              <table className="w-full text-xs text-right border-collapse min-w-[780px]">
+                <thead>
+                  <tr className="bg-indigo-50 text-indigo-950 border-b border-indigo-200">
+                    <th className="py-2.5 px-3 font-bold">#</th>
+                    <th className="py-2.5 px-3 font-bold">اسم الصنف</th>
+                    <th className="py-2.5 px-2 text-center font-bold">العملة</th>
+                    <th className="py-2.5 px-2 text-center font-bold text-emerald-800">
+                      {itemMovementsSummary.allPurchase ? 'المشترى (كمية)' : 'المبيوع (كمية)'}
+                    </th>
+                    <th className="py-2.5 px-3 text-left font-bold text-emerald-800">
+                      {itemMovementsSummary.allPurchase ? 'قيمة المشترى' : 'قيمة المبيوع'}
+                    </th>
+                    <th className="py-2.5 px-2 text-center font-bold text-rose-800">المرتجع (كمية)</th>
+                    <th className="py-2.5 px-3 text-left font-bold text-rose-800">قيمة المرتجع</th>
+                    <th className="py-2.5 px-2 text-center font-bold text-indigo-900">الصافي (كمية)</th>
+                    <th className="py-2.5 px-3 text-left font-bold text-indigo-900">قيمة الصافي</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {itemMovementsSummary.rows.map((r, idx) => (
+                    <tr key={r.key} className="hover:bg-indigo-50/40">
+                      <td className="py-2 px-3 font-mono-num text-slate-500">{idx + 1}</td>
+                      <td className="py-2 px-3 font-bold text-slate-900">{r.productName}</td>
+                      <td className="py-2 px-2 text-center font-bold text-slate-700">{r.currency}</td>
+                      <td className="py-2 px-2 text-center font-mono-num font-bold text-emerald-700">{r.soldQty}</td>
+                      <td className="py-2 px-3 text-left font-mono-num font-semibold text-emerald-800" dir="ltr">
+                        {formatMoney(r.soldValue, r.currency)}
+                      </td>
+                      <td className="py-2 px-2 text-center font-mono-num font-bold text-rose-700">{r.returnedQty}</td>
+                      <td className="py-2 px-3 text-left font-mono-num font-semibold text-rose-800" dir="ltr">
+                        {formatMoney(r.returnedValue, r.currency)}
+                      </td>
+                      <td className="py-2 px-2 text-center font-mono-num font-extrabold text-indigo-900">{r.netQty}</td>
+                      <td className="py-2 px-3 text-left font-mono-num font-extrabold text-indigo-900" dir="ltr">
+                        {formatMoney(r.netValue, r.currency)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot className="bg-indigo-50/90 border-t-2 border-indigo-200 font-extrabold">
+                  {itemMovementsSummary.totalsByCurrency.map(([cur, t]) => (
+                    <tr key={`tot_${cur}`}>
+                      <td colSpan={2} className="py-2.5 px-3 text-indigo-950">
+                        إجمالي عملة ({CURRENCY_NAMES[cur]})
+                      </td>
+                      <td className="py-2.5 px-2 text-center text-indigo-900">{cur}</td>
+                      <td className="py-2.5 px-2 text-center font-mono-num text-emerald-800">{t.soldQty}</td>
+                      <td className="py-2.5 px-3 text-left font-mono-num text-emerald-900" dir="ltr">
+                        {formatMoney(t.soldValue, cur)}
+                      </td>
+                      <td className="py-2.5 px-2 text-center font-mono-num text-rose-800">{t.returnedQty}</td>
+                      <td className="py-2.5 px-3 text-left font-mono-num text-rose-900" dir="ltr">
+                        {formatMoney(t.returnedValue, cur)}
+                      </td>
+                      <td className="py-2.5 px-2 text-center font-mono-num text-indigo-950">{t.netQty}</td>
+                      <td className="py-2.5 px-3 text-left font-mono-num text-indigo-950" dir="ltr">
+                        {formatMoney(t.netValue, cur)}
+                      </td>
+                    </tr>
+                  ))}
+                </tfoot>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Detailed Chronological Statement Table */}
       <div className="bg-white border border-slate-200/90 rounded-2xl overflow-hidden">

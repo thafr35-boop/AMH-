@@ -2408,6 +2408,24 @@ html.theme-classic .amh-skeleton {
     padding: 0.85rem 0.9rem !important;
   }
 
+  /* Distinct Executive Theme for ReportsView (Indigo/Teal palette — clearly distinct from Account Statement) */
+  .amh-executive-reports table thead th {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #0f766e 100%) !important;
+    color: #f8fafc !important;
+    border-color: rgba(20, 184, 166, 0.3) !important;
+  }
+  .amh-executive-reports table tbody tr:nth-child(even) {
+    background-color: rgba(240, 253, 250, 0.65);
+  }
+  .amh-executive-reports table tbody tr:hover {
+    background-color: rgba(20, 184, 166, 0.1) !important;
+  }
+  .amh-executive-reports table tfoot td {
+    background-color: #ecfeff !important;
+    color: #0f172a !important;
+    border-top: 2px solid #0f766e !important;
+  }
+
   /* Enlarged, crisp Account Statement A4 preview typography */
   .print-scroll-body.amh-statement-print-sheet .text-\[10px\] {
     font-size: 12.5px !important;

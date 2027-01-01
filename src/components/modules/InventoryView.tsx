@@ -7,12 +7,16 @@ import {
 } from '../../lib/productSearch';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Barcode,
   Camera,
   Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   Edit3,
   FileUp,
@@ -126,6 +130,9 @@ export function InventoryView({
   const [deletingProduct, setDeletingProduct] = useState(false);
   const [filterTab, setFilterTab] = useState<'all' | 'low_stock' | ProductCategory>('all');
   const [warehouseFilter, setWarehouseFilter] = useState<'all' | WarehouseCode>('all');
+  const [sortBy, setSortBy] = useState<'default' | 'qty' | 'retail_price' | 'cost_price' | 'name' | 'category'>('default');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [dupModalOpen, setDupModalOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
@@ -201,10 +208,10 @@ export function InventoryView({
 
   useEffect(() => {
     setVisibleProductsCount(initialProductPageSize);
-  }, [debouncedSearch, filterTab, warehouseFilter, initialProductPageSize]);
+  }, [debouncedSearch, filterTab, warehouseFilter, sortBy, sortDir, initialProductPageSize]);
 
   const filtered = useMemo(() => {
-    return products.filter((p) => {
+    const base = products.filter((p) => {
       if (filterTab === 'low_stock' && p.stockQty > p.minStock) return false;
       if (filterTab !== 'all' && filterTab !== 'low_stock' && p.category !== filterTab) return false;
       if (warehouseFilter !== 'all' && p.warehouse !== warehouseFilter) return false;
@@ -218,7 +225,83 @@ export function InventoryView({
         p.supplierName
       );
     });
-  }, [products, filterTab, warehouseFilter, debouncedSearch]);
+    if (sortBy === 'default') return base;
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...base].sort((a, b) => {
+      if (sortBy === 'qty') {
+        const diff = (Number(a.stockQty) || 0) - (Number(b.stockQty) || 0);
+        return diff !== 0 ? diff * dir : a.name.localeCompare(b.name, 'ar');
+      }
+      if (sortBy === 'retail_price') {
+        const diff = (Number(a.retailPrice) || 0) - (Number(b.retailPrice) || 0);
+        return diff !== 0 ? diff * dir : a.name.localeCompare(b.name, 'ar');
+      }
+      if (sortBy === 'cost_price') {
+        const diff = (Number(a.costPrice) || 0) - (Number(b.costPrice) || 0);
+        return diff !== 0 ? diff * dir : a.name.localeCompare(b.name, 'ar');
+      }
+      if (sortBy === 'category') {
+        const catA = `${CATEGORY_LABELS[a.category] || a.category} ${a.brand || ''}`.trim();
+        const catB = `${CATEGORY_LABELS[b.category] || b.category} ${b.brand || ''}`.trim();
+        const cmp = catA.localeCompare(catB, 'ar');
+        return cmp !== 0 ? cmp * dir : a.name.localeCompare(b.name, 'ar');
+      }
+      return a.name.localeCompare(b.name, 'ar') * dir;
+    });
+  }, [products, filterTab, warehouseFilter, debouncedSearch, sortBy, sortDir]);
+
+  const duplicateGroups = useMemo(() => {
+    const normalizeKey = (raw?: string) =>
+      String(raw || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+        .replace(/[أإآٱ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/\s+/g, ' ');
+
+    const groups: Array<{
+      id: string;
+      reason: 'اسم مكرر' | 'باركود مكرر' | 'كود SKU مكرر';
+      keyLabel: string;
+      items: Product[];
+    }> = [];
+
+    const buckets: Array<{
+      reason: 'اسم مكرر' | 'باركود مكرر' | 'كود SKU مكرر';
+      map: Map<string, Product[]>;
+      extract: (p: Product) => string;
+    }> = [
+      { reason: 'اسم مكرر', map: new Map(), extract: (p) => normalizeKey(p.name) },
+      { reason: 'باركود مكرر', map: new Map(), extract: (p) => String(p.barcode || '').trim().toLowerCase() },
+      { reason: 'كود SKU مكرر', map: new Map(), extract: (p) => String(p.sku || '').trim().toLowerCase() },
+    ];
+
+    for (const p of products) {
+      for (const b of buckets) {
+        const k = b.extract(p);
+        if (!k || k.length < 2) continue;
+        const arr = b.map.get(k);
+        if (arr) arr.push(p);
+        else b.map.set(k, [p]);
+      }
+    }
+
+    for (const b of buckets) {
+      for (const [k, items] of b.map.entries()) {
+        if (items.length > 1) {
+          groups.push({
+            id: `${b.reason}:${k}`,
+            reason: b.reason,
+            keyLabel: b.reason === 'اسم مكرر' ? items[0].name : k,
+            items,
+          });
+        }
+      }
+    }
+    return groups;
+  }, [products]);
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const virtualProducts = useVirtualWindow({
@@ -784,6 +867,56 @@ export function InventoryView({
                 </option>
               ))}
             </select>
+
+            <div className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg px-1 py-0.5">
+              <ArrowUpDown className="w-3.5 h-3.5 text-slate-500 mr-1" />
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  const v = e.target.value as typeof sortBy;
+                  setSortBy(v);
+                  setSortDir(v === 'name' || v === 'category' ? 'asc' : 'desc');
+                }}
+                aria-label="الفرز حسب"
+                className="py-1 px-1 text-xs bg-transparent font-medium text-slate-800 focus:outline-none"
+              >
+                <option value="default">فرز: الافتراضي</option>
+                <option value="qty">فرز: الكمية / العدد</option>
+                <option value="retail_price">فرز: سعر البيع</option>
+                {canViewCost && <option value="cost_price">فرز: سعر الشراء</option>}
+                <option value="name">فرز: اسم الصنف (أ-ي)</option>
+                <option value="category">فرز: الكتالوج / الفئة</option>
+              </select>
+              {sortBy !== 'default' && (
+                <button
+                  type="button"
+                  onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                  title={sortDir === 'asc' ? 'تصاعدي — اضغط للتنازلي' : 'تنازلي — اضغط للتصاعدي'}
+                  className="p-1 rounded hover:bg-slate-200 text-slate-700"
+                >
+                  {sortDir === 'asc' ? (
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setDupModalOpen(true)}
+              className={`px-2.5 py-1.5 text-xs font-bold rounded-lg border inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                duplicateGroups.length > 0
+                  ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+              }`}
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>
+                فحص المكرر{duplicateGroups.length > 0 ? ` (${duplicateGroups.length})` : ''}
+              </span>
+            </button>
 
             <div className="relative w-56 sm:w-64">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
@@ -1535,6 +1668,99 @@ export function InventoryView({
           onDetect={handleInventoryCameraDetect}
           onClose={() => setCameraScannerTarget(null)}
         />
+      )}
+
+      {/* Read-only Duplicate Products Check Modal */}
+      {dupModalOpen && (
+        <div className="fixed inset-0 z-[75] bg-slate-900/60 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl my-auto">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Copy className="w-4 h-4 text-amber-600" />
+                <h3 className="font-display text-base font-bold text-slate-900">
+                  تقرير فحص الأصناف المكررة (قراءة فقط — لا يعدّل المخزون)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDupModalOpen(false)}
+                aria-label="إغلاق"
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {duplicateGroups.length === 0 ? (
+                <div className="py-10 text-center space-y-2">
+                  <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
+                  <div className="text-sm font-bold text-emerald-900">
+                    ممتاز! لا توجد أصناف مكررة بالاسم أو الباركود أو الكود (SKU).
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="p-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-950 font-semibold">
+                    تم اكتشاف <span className="font-extrabold">{duplicateGroups.length}</span> مجموعة تكرار. هذا الفحص للعرض والمراجعة فقط ولا يقوم بدمج أو حذف أي صنف تلقائياً لحماية الأرصدة والمخزون.
+                  </div>
+                  <div className="space-y-3">
+                    {duplicateGroups.map((g) => (
+                      <div key={g.id} className="rounded-xl border border-slate-200 overflow-hidden">
+                        <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{g.keyLabel}</span>
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-200/70 text-amber-950">
+                            {g.reason} · {g.items.length} أصناف
+                          </span>
+                        </div>
+                        <div className="divide-y divide-slate-100">
+                          {g.items.map((item) => (
+                            <div key={item.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50">
+                              <div>
+                                <div className="font-bold text-slate-900">{item.name}</div>
+                                <div className="text-[11px] text-slate-500 font-mono-num">
+                                  SKU: {item.sku || '—'} · Barcode: {item.barcode || '—'} · {WAREHOUSE_LABELS[item.warehouse] || item.warehouse} · {CATEGORY_LABELS[item.category] || item.category}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-3">
+                                <span className="font-mono-num font-bold text-slate-800">
+                                  الكمية: {item.stockQty}
+                                </span>
+                                <span className="font-mono-num text-emerald-800 font-semibold">
+                                  البيع: {formatMoney(item.retailPrice, settings.baseCurrency)}
+                                </span>
+                                {(staffPermissions?.canEditPosted ?? true) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDupModalOpen(false);
+                                      openEditModal(item);
+                                    }}
+                                    className="px-2 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 font-semibold"
+                                  >
+                                    مراجعة
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setDupModalOpen(false)}
+                className="px-4 py-2 text-xs font-bold bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+              >
+                إغلاق التقرير
+              </button>
+            </div>
+          </div>
+        </div>
       )}
         </>
       )}

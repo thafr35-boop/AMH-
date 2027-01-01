@@ -7,7 +7,7 @@ import {
 import type { FullBackupPayload } from '../types/amh';
 import { isPhoneReadOnlyMode, PHONE_READ_ONLY_MESSAGE } from './appMode';
 
-export const AMH_DRIVE_FOLDER_NAME = 'نسخ محاسب AMH الجديدة';
+export const AMH_DRIVE_FOLDER_NAME = 'AMH';
 const DRIVE_META_STORAGE_PREFIX = 'amh_drive_backup_meta_v1_';
 let cachedDriveFolderId: string | null = null;
 let ensureFolderInFlight: Promise<string> | null = null;
