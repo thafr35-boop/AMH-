@@ -3728,6 +3728,7 @@ export function InvoicesView({
   const filteredInvoices = useMemo(() => {
     const q = debouncedSearchTerm.trim().toLowerCase();
     return invoices.filter((inv) => {
+      if (!inv || (inv as { isDeleted?: boolean }).isDeleted === true) return false;
       if (filterType !== 'all' && inv.invoiceType !== filterType) return false;
       if (!q) return true;
       return (
@@ -8156,13 +8157,16 @@ export function InvoicesView({
                 />
               </div>
               <div className="flex items-center gap-1">
-                {(
-                  [
-                    ['all', `الكل (${parties.length})`],
-                    ['customer', `العملاء (${parties.filter((p) => p.partyType !== 'supplier').length})`],
-                    ['supplier', `الموردون (${parties.filter((p) => p.partyType !== 'customer').length})`],
-                  ] as const
-                ).map(([k, lbl]) => (
+                {(() => {
+                  const activePartyList = parties.filter((p) => p && (p as { isDeleted?: boolean }).isDeleted !== true);
+                  return (
+                    [
+                      ['all', `الكل (${activePartyList.length})`],
+                      ['customer', `العملاء (${activePartyList.filter((p) => p.partyType !== 'supplier').length})`],
+                      ['supplier', `الموردون (${activePartyList.filter((p) => p.partyType !== 'customer').length})`],
+                    ] as const
+                  );
+                })().map(([k, lbl]) => (
                   <button
                     key={k}
                     type="button"
@@ -8183,6 +8187,7 @@ export function InvoicesView({
               {(() => {
                 const q = partyManagerSearch.trim().toLowerCase();
                 const list = parties.filter((p) => {
+                  if (!p || (p as { isDeleted?: boolean }).isDeleted === true) return false;
                   if (partyManagerFilter === 'customer' && p.partyType === 'supplier') return false;
                   if (partyManagerFilter === 'supplier' && p.partyType === 'customer') return false;
                   if (!q) return true;

@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Copy, Minus, Square, X } from 'lucide-react';
 
-function isLocalhostOrigin(): boolean {
+function isEmbeddedDesktopWindowHost(): boolean {
   if (typeof window === 'undefined') return false;
   const host = (window.location.hostname || '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (!isLocal) return false;
+  if (window.location.port === '45731') return true;
+  if (typeof (window as { chrome?: { webview?: unknown } }).chrome?.webview !== 'undefined') {
+    return true;
+  }
+  try {
+    if (new URLSearchParams(window.location.search).get('embedded') === '1') return true;
+    return window.sessionStorage.getItem('amh_embedded_exe_v1') === '1';
+  } catch {
+    return false;
+  }
 }
 
 interface WindowControlState {
@@ -22,7 +33,7 @@ const DEFAULT_STATE: WindowControlState = {
 let cachedProbe: Promise<WindowControlState> | null = null;
 
 function probeDesktopWindowState(): Promise<WindowControlState> {
-  if (typeof window === 'undefined' || !isLocalhostOrigin()) {
+  if (typeof window === 'undefined' || !isEmbeddedDesktopWindowHost()) {
     return Promise.resolve(DEFAULT_STATE);
   }
   if (!cachedProbe) {
@@ -64,7 +75,7 @@ function probeDesktopWindowState(): Promise<WindowControlState> {
  */
 export function startDesktopWindowDrag(e: React.MouseEvent<HTMLElement>): void {
   if (e.button !== 0) return;
-  if (typeof window === 'undefined' || !isLocalhostOrigin()) return;
+  if (typeof window === 'undefined' || !isEmbeddedDesktopWindowHost()) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]')) {
     return;
@@ -80,7 +91,7 @@ function emitWindowMaximized(maximized: boolean): void {
 }
 
 export function toggleDesktopWindowMaximize(): void {
-  if (typeof window === 'undefined' || !isLocalhostOrigin()) return;
+  if (typeof window === 'undefined' || !isEmbeddedDesktopWindowHost()) return;
   void fetch('/__amh_window/maximize', { method: 'POST', cache: 'no-store' })
     .then(async (res) => {
       if (!res.ok) return;
@@ -108,7 +119,7 @@ function measureChromiumCaptionPx(): number {
 }
 
 function syncChromiumTitlebarCrop(noSnap = false, force = false): void {
-  if (typeof window === 'undefined' || !isLocalhostOrigin()) return;
+  if (typeof window === 'undefined' || !isEmbeddedDesktopWindowHost()) return;
   const cropPx = measureChromiumCaptionPx();
   const dpr = window.devicePixelRatio || 1;
   const scr = window.screen as Screen & { availLeft?: number; availTop?: number };

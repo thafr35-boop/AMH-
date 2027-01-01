@@ -201,14 +201,15 @@ std::string ReadSmallUtf8File(const std::wstring& p) {
 
 std::string ReadCloudOriginFromConfig(const std::wstring& cfgPath) {
 #ifndef AMH_DEFAULT_CLOUD_ORIGIN
-#define AMH_DEFAULT_CLOUD_ORIGIN "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app"
+#define AMH_DEFAULT_CLOUD_ORIGIN "https://amh-studio.ai.studio"
 #endif
   static const char* kProdOrigin = AMH_DEFAULT_CLOUD_ORIGIN;
   std::string raw = ReadSmallUtf8File(cfgPath);
   std::string needle = "\"cloudOrigin\"";
   size_t pos = raw.find(needle);
   if (pos != std::string::npos) {
-    size_t q1 = raw.find('"', raw.find(':', pos) + 1);
+    size_t colonPos = raw.find(':', pos + needle.size());
+    size_t q1 = (colonPos != std::string::npos) ? raw.find('"', colonPos + 1) : std::string::npos;
     size_t q2 = (q1 != std::string::npos) ? raw.find('"', q1 + 1) : std::string::npos;
     if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
       std::string url = raw.substr(q1 + 1, q2 - q1 - 1);

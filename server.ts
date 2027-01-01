@@ -4169,6 +4169,41 @@ ${voiceHintText ? `- نص مساعد أولي من المتصفح: "${voiceHintT
     res.status(404).json({ error: 'مسار الخدمة غير موجود على الخادم.' });
   });
 
+  // Global Express JSON error handler (prevents HTML stack-trace leaks on bad JSON or >2MB payloads)
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; type?: string; message?: string } | null,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!err || res.headersSent) {
+        next(err);
+        return;
+      }
+      const status =
+        err.type === 'entity.too.large'
+          ? 413
+          : err.type === 'entity.parse.failed'
+          ? 400
+          : typeof err.status === 'number'
+          ? err.status
+          : typeof err.statusCode === 'number'
+          ? err.statusCode
+          : 500;
+      const message =
+        status === 413
+          ? 'حجم الطلب أكبر من الحد المسموح به على الخادم.'
+          : status === 400
+          ? 'صيغة JSON في الطلب غير صالحة.'
+          : 'حدث خطأ داخلي في الخادم.';
+      if (status >= 500) {
+        console.error('[AMH Express Error]:', req.method, req.path, err.message || err);
+      }
+      res.status(status).json({ ok: false, error: message });
+    }
+  );
+
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
