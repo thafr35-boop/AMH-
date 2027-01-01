@@ -25,6 +25,7 @@ import {
   INVOICE_TYPE_LABELS,
   InvoiceItem,
   InvoiceType,
+  Party,
   PAYMENT_METHOD_LABELS,
   PaymentMethod,
   RepairCard,
@@ -37,6 +38,7 @@ import {
   WarehouseCode,
   WorkspaceSettings,
 } from '../../types/amh';
+import { ImeSafeInput } from '../ImeSafeControls';
 import { printHtmlDocument } from '../../lib/htmlPrint';
 import { downloadTableReportPdf } from '../../lib/universalTablePdf';
 import { useMobileBackHandler } from '../../lib/mobileBackRegistry';
@@ -49,6 +51,7 @@ export type StatementOpenedRecord =
 interface Props {
   target: StatementOpenedRecord | null;
   accounts: Account[];
+  parties?: Party[];
   settings: WorkspaceSettings;
   onClose: () => void;
   onUpdateInvoice?: (
@@ -141,6 +144,7 @@ function roundDec(n: number): number {
 export function StatementRecordModal({
   target,
   accounts,
+  parties = [],
   settings,
   onClose,
   onUpdateInvoice,
@@ -162,6 +166,7 @@ export function StatementRecordModal({
   const [errMsg, setErrMsg] = useState('');
 
   // Invoice edit state
+  const [invPartyName, setInvPartyName] = useState('');
   const [invDate, setInvDate] = useState('');
   const [invPayment, setInvPayment] = useState<PaymentMethod>('cash');
   const [invPaid, setInvPaid] = useState('0');
@@ -195,6 +200,7 @@ export function StatementRecordModal({
     if (!target) return;
     if (target.kind === 'invoice') {
       const inv = target.record;
+      setInvPartyName(inv.partyName || '');
       setInvDate(inv.date || todayISO());
       setInvPayment(inv.paymentMethod || 'cash');
       setInvPaid(String(inv.paidAmount ?? 0));
@@ -459,13 +465,33 @@ export function StatementRecordModal({
         });
         const paidNum = Math.max(0, Number(invPaid) || 0);
         const discNum = Math.max(0, Number(invDiscount) || 0);
+        const trimmedPartyName = invPartyName.trim() || inv.partyName;
+        const preferredType =
+          inv.invoiceType === 'purchase' || inv.invoiceType === 'purchase_return'
+            ? 'supplier'
+            : 'customer';
+        const matchedParty =
+          parties.find(
+            (p) =>
+              p &&
+              (p as { isDeleted?: boolean }).isDeleted !== true &&
+              (p.name || '').trim() === trimmedPartyName &&
+              p.partyType === preferredType
+          ) ||
+          parties.find(
+            (p) =>
+              p &&
+              (p as { isDeleted?: boolean }).isDeleted !== true &&
+              (p.name || '').trim() === trimmedPartyName
+          );
+        const unchangedName = trimmedPartyName === (inv.partyName || '').trim();
         await onUpdateInvoice(inv, {
           invoiceType: inv.invoiceType,
           paymentMethod: invPayment,
-          partyId: inv.partyId,
-          partyName: inv.partyName,
-          partyPhone: inv.partyPhone,
-          partyEmail: inv.partyEmail,
+          partyId: matchedParty ? matchedParty.id : unchangedName ? inv.partyId : undefined,
+          partyName: trimmedPartyName,
+          partyPhone: matchedParty ? matchedParty.phone || '' : unchangedName ? inv.partyPhone : '',
+          partyEmail: matchedParty ? matchedParty.email || '' : unchangedName ? inv.partyEmail : '',
           warehouse: inv.warehouse,
           cashbox: inv.cashbox,
           currency: inv.currency,
@@ -679,7 +705,28 @@ export function StatementRecordModal({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                     <div className="text-slate-400 text-[10px]">العميل / المورد</div>
-                    <div className="font-bold text-slate-900 mt-0.5 truncate">{inv.partyName}</div>
+                    {editing ? (
+                      <>
+                        <ImeSafeInput
+                          type="text"
+                          dir="rtl"
+                          list={`amh-stmt-parties-${inv.id}`}
+                          value={invPartyName}
+                          onChange={(e) => setInvPartyName(e.target.value)}
+                          placeholder="اسم العميل أو المورد..."
+                          className="w-full mt-0.5 px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-white text-slate-900"
+                        />
+                        <datalist id={`amh-stmt-parties-${inv.id}`}>
+                          {parties
+                            .filter((p) => p && (p as { isDeleted?: boolean }).isDeleted !== true)
+                            .map((p) => (
+                              <option key={p.id} value={p.name} />
+                            ))}
+                        </datalist>
+                      </>
+                    ) : (
+                      <div className="font-bold text-slate-900 mt-0.5 truncate">{inv.partyName}</div>
+                    )}
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                     <div className="text-slate-400 text-[10px]">التاريخ</div>

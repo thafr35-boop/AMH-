@@ -2527,6 +2527,7 @@ export function AccountStatementTabView({
       <StatementRecordModal
         target={openedRecord}
         accounts={accounts}
+        parties={parties}
         settings={settings}
         onClose={closeOpenedModal}
         onUpdateInvoice={readOnly ? undefined : onUpdateInvoice}
