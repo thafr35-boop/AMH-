@@ -2675,7 +2675,8 @@ export function useAmhData(
         );
         changedCount = mergeDelRes.removed;
       } else if (ev.data) {
-        let shouldIgnoreLocalDelete = deviceRole === 'pc_primary' && isPcPeerEvent;
+        let shouldIgnoreLocalDelete =
+          ev.collection !== 'parties' || (deviceRole === 'pc_primary' && isPcPeerEvent);
         if (ev.collection === 'parties' && !ev.data.isDeleted) {
           const snapChk = readEmbeddedWorkspaceData(targetUid);
           const isExplicitlyTrashed = (snapChk.trashItems || []).some(
@@ -3858,7 +3859,7 @@ export function useAmhData(
                   forceCloudAuthoritative: true,
                   skipWatermarkUpdate: true,
                   enqueueMergedForCloud: false,
-                  ignoreLocallyDeleted: false,
+                  ignoreLocallyDeleted: true,
                 }
               );
               appliedCount += mergeRes.upserted;
@@ -4642,6 +4643,7 @@ export function useAmhData(
                   deviceRole,
                   pcPrimaryAuthority: activeSafetyPrefs.pcPrimaryAuthority,
                   forceCloudAuthoritative: !flushTimedOut,
+                  ignoreLocallyDeleted: true,
                 }
               );
               authoritativeFirestoreCols.add(colName);
@@ -4683,6 +4685,7 @@ export function useAmhData(
                     timestampConflictGuard: activeSafetyPrefs.timestampConflictGuard,
                     deviceRole,
                     pcPrimaryAuthority: activeSafetyPrefs.pcPrimaryAuthority,
+                    ignoreLocallyDeleted: true,
                   }
                 );
                 applyMergeTelemetry(colName, mergeRes);
@@ -4739,6 +4742,7 @@ export function useAmhData(
                       deviceRole,
                       pcPrimaryAuthority: activeSafetyPrefs.pcPrimaryAuthority,
                       forceCloudAuthoritative: true,
+                      ignoreLocallyDeleted: true,
                     }
                   );
                   authoritativeFirestoreCols.add(colName);
@@ -5976,13 +5980,22 @@ export function useAmhData(
           ...latestProductsRef.current.filter((p) => p.id !== id),
           createdProd,
         ];
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'create',
+          operationLabel: 'إضافة صنف جديد',
+          docRef: createdProd.sku || id,
+          amount: createdProd.retailPrice,
+          currency: activeSettings.baseCurrency,
+          details: `الصنف: ${createdProd.name} | الكمية: ${createdProd.stockQty}`,
+          recordedBy: operatorLabel,
+        });
         return createdProd;
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `products/${id}`);
         return null;
       }
     },
-    [uid]
+    [uid, activeSettings, operatorLabel]
   );
 
   const updateProduct = useCallback(
@@ -6061,15 +6074,27 @@ export function useAmhData(
       }
 
       try {
+        const existingProd =
+          latestProductsRef.current.find((p) => p.id === id) ||
+          products.find((p) => p.id === id);
         latestProductsRef.current = latestProductsRef.current.map((p) =>
           p.id === id ? { ...p, ...localPatch } : p
         );
         await updateDoc(doc(db, 'products', id), clean);
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'update',
+          operationLabel: 'تعديل صنف',
+          docRef: (localPatch.sku || existingProd?.sku || id) as string,
+          amount: (localPatch.retailPrice ?? existingProd?.retailPrice) as number | undefined,
+          currency: activeSettings.baseCurrency,
+          details: `تعديل الصنف «${localPatch.name || existingProd?.name || id}»`,
+          recordedBy: operatorLabel,
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `products/${id}`);
       }
     },
-    [uid]
+    [uid, products, activeSettings, operatorLabel]
   );
 
   const deleteProduct = useCallback(
@@ -6079,7 +6104,7 @@ export function useAmhData(
           latestProductsRef.current.find((p) => p.id === id) ||
           products.find((p) => p.id === id);
         if (target) {
-          void saveTrashSnapshot({
+          await saveTrashSnapshot({
             entityType: 'product',
             originalId: target.id,
             title: `صنف: ${target.name}`,
@@ -6102,9 +6127,19 @@ export function useAmhData(
               `سعر البيع: ${target.retailPrice}`,
             ],
           });
+          mirrorOperationToSystemGroup(activeSettings, {
+            action: 'delete',
+            operationLabel: 'حذف صنف',
+            docRef: target.sku || target.id,
+            amount: target.retailPrice,
+            currency: activeSettings.baseCurrency,
+            details: `تم حذف الصنف «${target.name}» (الكمية: ${target.stockQty}) ونقله إلى سلة المحذوفات`,
+            recordedBy: operatorLabel,
+          });
         }
         latestProductsRef.current = latestProductsRef.current.filter((p) => p.id !== id);
         await deleteDoc(doc(db, 'products', id));
+        await flushEmbeddedDbPersist();
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `products/${id}`);
       }
@@ -8143,8 +8178,7 @@ export function useAmhData(
           }
         }
 
-        await flushEmbeddedDbPersist();
-        void saveTrashSnapshot({
+        await saveTrashSnapshot({
           entityType: 'invoice',
           originalId: invoice.id,
           title: `فاتورة ${INVOICE_TYPE_LABELS[invoice.invoiceType]} رقم ${invoice.invoiceNo}`,
@@ -8152,6 +8186,7 @@ export function useAmhData(
           amountSummary: formatMoney(safeNum(invoice.total, 0), invoice.currency),
           payload: invoice as unknown as Record<string, unknown>,
         });
+        await flushEmbeddedDbPersist();
         dispatchSupervisorWhatsAppAlert({
           settings: activeSettings,
           kind: 'delete',
@@ -9456,7 +9491,7 @@ export function useAmhData(
           latestProductsRef.current = applyRepairReturnPatch(latestProductsRef.current);
           setProducts((prev) => applyRepairReturnPatch(prev));
         }
-        void saveTrashSnapshot({
+        await saveTrashSnapshot({
           entityType: 'repair',
           originalId: repair.id,
           title: `بطاقة صيانة ${repair.ticketNo} — ${repair.deviceModel}`,
@@ -9464,6 +9499,7 @@ export function useAmhData(
           amountSummary: formatMoney(repair.totalCost, repair.currency || activeSettings.baseCurrency),
           payload: repair as unknown as Record<string, unknown>,
         });
+        await flushEmbeddedDbPersist();
         dispatchSupervisorWhatsAppAlert({
           settings: activeSettings,
           kind: 'delete',
@@ -9499,7 +9535,19 @@ export function useAmhData(
         handleFirestoreError(err, OperationType.DELETE, `repairs/${repair.id}`);
       }
     },
-    [uid, products, imeis, parties, vouchers, findAccountByCode, recordAuditLog]
+    [
+      uid,
+      products,
+      imeis,
+      parties,
+      vouchers,
+      findAccountByCode,
+      recordAuditLog,
+      saveTrashSnapshot,
+      activeSettings,
+      operatorLabel,
+      activeOperatorRole,
+    ]
   );
 
   // ---------------------------------------------------------------------------
@@ -9852,13 +9900,24 @@ export function useAmhData(
       try {
         await setDoc(doc(db, 'parties', id), payload);
         setSyncError(null);
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'create',
+          operationLabel: payload.partyType === 'supplier' ? 'إضافة مورد جديد' : 'إضافة عميل جديد',
+          docRef: payload.name,
+          partyName: payload.name,
+          partyPhone: payload.phone,
+          amount: payload.balance,
+          currency: activeSettings.baseCurrency,
+          details: `التصنيف: ${payload.category || 'عام'}`,
+          recordedBy: operatorLabel,
+        });
         return { id, ...payload };
       } catch (err) {
         setSyncError('تعذر حفظ بطاقة العميل/المورد في السحابة. تأكد من الاتصال بالإنترنت وحساب Google ثم أعد المحاولة.');
         handleFirestoreError(err, OperationType.CREATE, `parties/${id}`);
       }
     },
-    [uid, activeSettings, activeOperatorRole]
+    [uid, activeSettings, activeOperatorRole, operatorLabel]
   );
 
   const updateParty = useCallback(
@@ -9981,6 +10040,24 @@ export function useAmhData(
             ],
           });
         }
+        if (!isReminderOnlyPatch) {
+          const targetParty = parties.find((p) => p.id === id);
+          mirrorOperationToSystemGroup(activeSettings, {
+            action: 'update',
+            operationLabel:
+              (patch.partyType || targetParty?.partyType) === 'supplier'
+                ? 'تعديل بيانات مورد'
+                : 'تعديل بيانات عميل',
+            docRef: String(patch.name || targetParty?.name || id),
+            partyName: String(patch.name || targetParty?.name || ''),
+            partyPhone: String(patch.phone ?? targetParty?.phone ?? ''),
+            details:
+              patch.openingBalances !== undefined || patch.balance !== undefined
+                ? 'تم تعديل بيانات الحساب والرصيد الافتتاحي'
+                : 'تم تعديل بيانات الحساب',
+            recordedBy: operatorLabel,
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `parties/${id}`);
       }
@@ -10055,7 +10132,7 @@ export function useAmhData(
       }
 
       try {
-        void saveTrashSnapshot({
+        await saveTrashSnapshot({
           entityType: 'party',
           originalId: target.id,
           title: `${target.partyType === 'supplier' ? 'مورد' : 'عميل'}: ${target.name}`,
@@ -10076,7 +10153,19 @@ export function useAmhData(
             `التصنيف: ${target.category || 'عام'}`,
           ],
         });
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'delete',
+          operationLabel: target.partyType === 'supplier' ? 'حذف مورد' : 'حذف عميل',
+          docRef: target.name,
+          partyName: target.name,
+          partyPhone: target.phone,
+          amount: target.balance,
+          currency: activeSettings.baseCurrency,
+          details: `تم حذف الحساب ونقله إلى سلة المحذوفات`,
+          recordedBy: operatorLabel,
+        });
         await deleteDoc(doc(db, 'parties', id));
+        await flushEmbeddedDbPersist();
         return { ok: true };
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `parties/${id}`);
@@ -10151,11 +10240,20 @@ export function useAmhData(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'create',
+          operationLabel: 'إضافة حساب محاسبي',
+          docRef: safeCode,
+          amount: computedBase,
+          currency: baseCur,
+          details: `الحساب: ${clampStr(input.name, 120)}`,
+          recordedBy: operatorLabel,
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `accounts/${id}`);
       }
     },
-    [uid, activeSettings, activeOperatorRole]
+    [uid, activeSettings, activeOperatorRole, operatorLabel]
   );
 
   const updateAccount = useCallback(
@@ -10447,7 +10545,7 @@ export function useAmhData(
       }
 
       try {
-        void saveTrashSnapshot({
+        await saveTrashSnapshot({
           entityType: 'account',
           originalId: target.id,
           title: `حساب محاسبي: ${target.code} - ${target.name}`,
@@ -10464,7 +10562,17 @@ export function useAmhData(
           docRef: target.code,
           details: [`الكود: ${target.code}`, `الاسم: ${target.name}`],
         });
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'delete',
+          operationLabel: 'حذف حساب محاسبي',
+          docRef: target.code,
+          amount: target.balance,
+          currency: activeSettings.baseCurrency,
+          details: `تم حذف الحساب «${target.name}» ونقله إلى سلة المحذوفات`,
+          recordedBy: operatorLabel,
+        });
         await deleteDoc(doc(db, 'accounts', id));
+        await flushEmbeddedDbPersist();
         return { ok: true };
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `accounts/${id}`);
@@ -11721,7 +11829,31 @@ export function useAmhData(
 
       try {
         await batch.commit();
-        void saveTrashSnapshot({
+        // Guarantee voucher delete reaches Firestore immediately even if an unrelated balance update deferred
+        const voucherDocPath = `vouchers/${voucher.id}`;
+        const pendingPaths = new Set(getPendingCloudOps(uid).map((op) => op.path));
+        if (canPushDirectToCloud() && pendingPaths.has(voucherDocPath)) {
+          const vOutcome = await runCloudWriteWithTimeout(
+            rawDeleteDoc(doc(db, 'vouchers', voucher.id)),
+            4500
+          );
+          let deletedConfirmed = vOutcome === 'synced';
+          if (!deletedConfirmed && vOutcome === 'error') {
+            try {
+              const srvSnap = await getDocsFromServer(
+                query(collection(db, 'vouchers'), where('ownerId', '==', uid))
+              );
+              deletedConfirmed = !srvSnap.docs.some((d) => d.id === voucher.id);
+            } catch {
+              deletedConfirmed = false;
+            }
+          }
+          if (deletedConfirmed) {
+            clearPendingCloudOps(uid, [voucherDocPath]);
+            scheduleCloudSyncStampBump(uid, [voucherDocPath], true);
+          }
+        }
+        await saveTrashSnapshot({
           entityType: 'voucher',
           originalId: voucher.id,
           title: `سند ${voucher.voucherNo} (${voucher.description})`,
@@ -11729,6 +11861,7 @@ export function useAmhData(
           amountSummary: formatMoney(voucher.totalAmount, voucher.currency),
           payload: voucher as unknown as Record<string, unknown>,
         });
+        await flushEmbeddedDbPersist();
         dispatchSupervisorWhatsAppAlert({
           settings: activeSettings,
           kind: 'delete',
@@ -12617,6 +12750,18 @@ export function useAmhData(
 
       try {
         await setDoc(doc(db, 'quotations', qId), payload);
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'create',
+          operationLabel: 'عرض سعر جديد',
+          docRef: quotationNo,
+          date,
+          partyName: payload.partyName,
+          partyPhone: payload.partyPhone,
+          amount: total,
+          currency,
+          details: `${cleanItems.length} صنف`,
+          recordedBy: operatorLabel,
+        });
         recordAuditLog(
           'quotation',
           'عروض الأسعار',
@@ -12643,18 +12788,31 @@ export function useAmhData(
             : {}),
           updatedAt: serverTimestamp(),
         });
+        const existingQ = quotations.find((q) => q.id === id);
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'update',
+          operationLabel: 'تحديث عرض سعر',
+          docRef: existingQ?.quotationNo || id,
+          partyName: existingQ?.partyName,
+          amount: existingQ?.total,
+          currency: existingQ?.currency,
+          details: convertedInvoiceNo
+            ? `الحالة: ${status} | حُوّل إلى فاتورة #${convertedInvoiceNo}`
+            : `الحالة: ${status}`,
+          recordedBy: operatorLabel,
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `quotations/${id}`);
       }
     },
-    [uid]
+    [uid, quotations, activeSettings, operatorLabel]
   );
 
   const deleteQuotation = useCallback(
     async (quotation: Quotation): Promise<void> => {
       if (!uid) return;
       try {
-        void saveTrashSnapshot({
+        await saveTrashSnapshot({
           entityType: 'quotation',
           originalId: quotation.id,
           title: `عرض سعر ${quotation.quotationNo} — ${quotation.partyName}`,
@@ -12675,7 +12833,19 @@ export function useAmhData(
             `المبلغ: ${formatMoney(quotation.total, quotation.currency)}`,
           ],
         });
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'delete',
+          operationLabel: 'حذف عرض سعر',
+          docRef: quotation.quotationNo,
+          date: quotation.date,
+          partyName: quotation.partyName,
+          amount: quotation.total,
+          currency: quotation.currency,
+          details: 'تم حذف عرض السعر ونقله إلى سلة المحذوفات',
+          recordedBy: operatorLabel,
+        });
         await deleteDoc(doc(db, 'quotations', quotation.id));
+        await flushEmbeddedDbPersist();
         recordAuditLog(
           'delete',
           'عروض الأسعار',
@@ -12722,8 +12892,18 @@ export function useAmhData(
       if (!targetCol) return false;
 
       try {
-        await setDoc(doc(db, targetCol, item.originalId), restoredDoc);
+        // Explicit user restore: lift tombstone and remove from Trash Bin BEFORE writing restored doc
+        clearDeletedTombstone(uid, targetCol as EmbeddedCollectionName, item.originalId);
         await deleteDoc(doc(db, 'trashItems', item.id));
+        await setDoc(doc(db, targetCol, item.originalId), restoredDoc);
+        await flushEmbeddedDbPersist();
+        mirrorOperationToSystemGroup(activeSettings, {
+          action: 'create',
+          operationLabel: 'استعادة من سلة المحذوفات',
+          docRef: item.originalId,
+          details: `تمت استعادة: ${item.title}`,
+          recordedBy: operatorLabel,
+        });
         recordAuditLog(
           'create',
           'سلة المحذوفات',
@@ -12736,34 +12916,54 @@ export function useAmhData(
         return false;
       }
     },
-    [uid, recordAuditLog]
+    [uid, recordAuditLog, activeSettings, operatorLabel]
   );
 
   const permanentlyDeleteTrashItem = useCallback(
     async (trashId: string): Promise<void> => {
       if (!uid || !trashId) return;
+      const item = trashItems.find((t) => t.id === trashId);
       try {
         await deleteDoc(doc(db, 'trashItems', trashId));
+        await flushEmbeddedDbPersist();
+        if (item) {
+          mirrorOperationToSystemGroup(activeSettings, {
+            action: 'delete',
+            operationLabel: 'حذف نهائي من سلة المحذوفات',
+            docRef: item.originalId || trashId,
+            details: `تم الحذف النهائي الدائم: ${item.title}`,
+            recordedBy: operatorLabel,
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `trashItems/${trashId}`);
       }
     },
-    [uid]
+    [uid, trashItems, activeSettings, operatorLabel]
   );
 
   const emptyTrashBin = useCallback(async (): Promise<void> => {
     if (!uid || trashItems.length === 0) return;
+    const count = trashItems.length;
     const batch = writeBatch(db);
     for (const item of trashItems) {
       batch.delete(doc(db, 'trashItems', item.id));
     }
     try {
       await batch.commit();
-      recordAuditLog('delete', 'سلة المحذوفات', `إفراغ سلة المحذوفات (${trashItems.length} عنصر)`);
+      await flushEmbeddedDbPersist();
+      mirrorOperationToSystemGroup(activeSettings, {
+        action: 'delete',
+        operationLabel: 'إفراغ سلة المحذوفات',
+        docRef: `TRASH-${count}`,
+        details: `تم حذف ${count} عنصر نهائياً من سلة المحذوفات`,
+        recordedBy: operatorLabel,
+      });
+      recordAuditLog('delete', 'سلة المحذوفات', `إفراغ سلة المحذوفات (${count} عنصر)`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, 'trashItems');
     }
-  }, [uid, trashItems, recordAuditLog]);
+  }, [uid, trashItems, recordAuditLog, activeSettings, operatorLabel]);
 
   const autoFixSelfAuditFindings = useCallback(
     async (findings: SelfAuditFinding[]): Promise<number> => {

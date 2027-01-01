@@ -983,6 +983,42 @@ export function getDeletedTombstonesList(uid: string): DeletedTombstoneEntry[] {
   );
 }
 
+const TRASH_ENTITY_TO_COL: Record<string, EmbeddedCollectionName> = {
+  invoice: 'invoices',
+  voucher: 'vouchers',
+  party: 'parties',
+  product: 'products',
+  repair: 'repairs',
+  installment: 'installments',
+  account: 'accounts',
+  quotation: 'quotations',
+};
+
+/**
+ * Returns true if the given document currently exists inside the user's Trash Bin (`trashItems`).
+ * Any trashed record MUST NEVER reappear in active lists, statements, or sync merges until
+ * the user explicitly clicks Restore (`restoreTrashItem`).
+ */
+export function isDocInTrashBin(
+  uid: string,
+  col: EmbeddedCollectionName,
+  id: string
+): boolean {
+  if (!uid || !id || col === 'trashItems' || !TOMBSTONE_TRACKED_COLS.has(col)) return false;
+  const trashBucket = memoryDb.collections.trashItems;
+  if (!trashBucket) return false;
+  for (const t of Object.values(trashBucket)) {
+    if (!t) continue;
+    const tOwner = String(t.ownerId || '').trim();
+    if (tOwner && tOwner !== uid) continue;
+    const mappedCol = TRASH_ENTITY_TO_COL[String(t.entityType || '')];
+    if (mappedCol === col && String(t.originalId || '').trim() === id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isDocLocallyDeleted(
   uid: string,
   col: EmbeddedCollectionName,
@@ -990,12 +1026,14 @@ export function isDocLocallyDeleted(
   incomingUpdatedAtMs = 0
 ): boolean {
   if (!uid || !id || !TOMBSTONE_TRACKED_COLS.has(col)) return false;
+  // Absolute Trash Bin lock: trashed records can NEVER be resurrected by clock skew or remote snapshots
+  if (isDocInTrashBin(uid, col, id)) return true;
   const bucket = memoryDb.collections[col];
   if (bucket && bucket[id]) return false;
   const entry = memoryDb.deletedTombstones?.[uid]?.[`${col}/${id}`];
   if (!entry) return false;
-  // Treat as intentionally deleted unless incoming doc was created/updated strictly after tombstone (+5s)
-  if (incomingUpdatedAtMs > 0 && incomingUpdatedAtMs > entry.deletedAtMs + 5000) {
+  // Tolerate up to 2 minutes of PC/phone clock skew or Firestore serverTimestamp lag
+  if (incomingUpdatedAtMs > 0 && incomingUpdatedAtMs > entry.deletedAtMs + 120_000) {
     return false;
   }
   return true;
@@ -1007,12 +1045,18 @@ function mutateSingleOp(op: EmbeddedBatchOp): void {
   const bucket = memoryDb.collections[parsed.collection];
   if (op.type === 'delete') {
     const prevDoc = bucket[parsed.id];
-    const resolvedUid = String(prevDoc?.ownerId || activeLocalModeUid || '').trim();
+    const resolvedUid = String(
+      prevDoc?.ownerId || activeLocalModeUid || Object.keys(memoryDb.deletedTombstones || {})[0] || ''
+    ).trim();
     if (resolvedUid && TOMBSTONE_TRACKED_COLS.has(parsed.collection)) {
       recordTombstoneInternal(resolvedUid, parsed.collection, parsed.id, Date.now());
     }
     delete bucket[parsed.id];
     bumpCollectionVersion(parsed.collection);
+    if (parsed.collection === 'trashItems' && prevDoc) {
+      const targetCol = TRASH_ENTITY_TO_COL[String(prevDoc.entityType || '')];
+      if (targetCol) bumpCollectionVersion(targetCol);
+    }
     return;
   }
   if (op.type === 'set') {
@@ -1027,6 +1071,16 @@ function mutateSingleOp(op: EmbeddedBatchOp): void {
       bucket[parsed.id] = { ...sanitized, id: parsed.id };
     }
     bumpCollectionVersion(parsed.collection);
+    if (parsed.collection === 'trashItems') {
+      const targetCol = TRASH_ENTITY_TO_COL[String(sanitized.entityType || '')];
+      const origId = String(sanitized.originalId || '').trim();
+      if (targetCol) {
+        bumpCollectionVersion(targetCol);
+        if (resolvedUid && origId) {
+          recordTombstoneInternal(resolvedUid, targetCol, origId, Date.now());
+        }
+      }
+    }
     return;
   }
   if (op.type === 'update') {
@@ -1319,7 +1373,9 @@ export async function mergeRemoteCollectionIntoPrimaryDb(
           deviceRole === 'pc_primary' &&
           existingDoc &&
           existingDoc.deleted !== true &&
-          existingDoc.isDeleted !== true
+          existingDoc.isDeleted !== true &&
+          !isDocInTrashBin(uid, col, docId) &&
+          !isDocLocallyDeleted(uid, col, docId)
         ) {
           preservedNewerLocal += 1;
           const docPath = `${col}/${docId}`;
@@ -1339,7 +1395,9 @@ export async function mergeRemoteCollectionIntoPrimaryDb(
           timestampConflictGuard &&
           isCoreFinancialCol &&
           !allowIntentionalDelete &&
-          existingDoc
+          existingDoc &&
+          !isDocInTrashBin(uid, col, docId) &&
+          !isDocLocallyDeleted(uid, col, docId)
         ) {
           const localTs = Math.max(
             extractTimestampMs(existingDoc.updatedAt),
@@ -1400,6 +1458,17 @@ export async function mergeRemoteCollectionIntoPrimaryDb(
           delete memoryDb.pendingSyncQueue[uid][docPath];
         }
       }
+      continue;
+    }
+
+    // UNCONDITIONAL Trash Bin lock: never resurrect any record currently in trashItems
+    if (isDocInTrashBin(uid, col, item.id)) {
+      if (bucket[item.id]) {
+        delete bucket[item.id];
+        removed += 1;
+        removedPaths.push(docPath);
+      }
+      ignoredDeletedPaths.push(docPath);
       continue;
     }
 
@@ -2449,7 +2518,7 @@ export function readEmbeddedWorkspaceData(
     const skipSoftDeleted = col !== 'trashItems' && col !== 'auditLogs';
     for (const [id, doc] of Object.entries(bucket)) {
       if (!doc || typeof doc !== 'object') continue;
-      if (skipSoftDeleted && (doc.isDeleted === true || doc.deleted === true)) continue;
+      if (skipSoftDeleted && (doc.isDeleted === true || doc.deleted === true || isDocInTrashBin(uid, col, id))) continue;
       const rec = { ...doc, id } as unknown as T;
       allDocs.push(rec);
       if (

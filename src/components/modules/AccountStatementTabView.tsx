@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Trash2,
   Users,
   Wallet,
   Wrench,
@@ -196,6 +197,9 @@ interface Props {
       currency: CurrencyCode;
     }>
   ) => Promise<void>;
+  onDeleteInvoice?: (invoice: Invoice) => Promise<void>;
+  onDeleteVoucher?: (voucher: Voucher) => Promise<void>;
+  onDeleteRepair?: (repair: RepairCard) => Promise<void>;
   onOpenInvoiceInModule?: (invoice: Invoice) => void;
   onPreviewInvoice?: (invoice: Invoice) => void;
   onOpenVoucherInModule?: (voucher: Voucher) => void;
@@ -363,6 +367,9 @@ export function AccountStatementTabView({
   onUpdateInvoice,
   onUpdateVoucher,
   onUpdateRepair,
+  onDeleteInvoice,
+  onDeleteVoucher,
+  onDeleteRepair,
   onOpenInvoiceInModule,
   onPreviewInvoice,
   onOpenVoucherInModule,
@@ -393,6 +400,8 @@ export function AccountStatementTabView({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [busyAction, setBusyAction] = useState<'pdf' | 'print_a4' | 'print_thermal' | 'whatsapp' | 'table_pdf' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [pendingDeleteRow, setPendingDeleteRow] = useState<StatementDisplayRow | null>(null);
+  const [deletingRow, setDeletingRow] = useState(false);
 
   // In-place opened record ref — store { kind, id } so saving immediately reflects live data!
   const [openedRef, setOpenedRef] = useState<{ kind: 'invoice' | 'voucher' | 'repair'; id: string } | null>(null);
@@ -2337,19 +2346,35 @@ export function AccountStatementTabView({
                         {row.docTypeLabel}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        {canOpen ? (
-                          <button
-                            type="button"
-                            onClick={() => openRowInPlace(row)}
-                            className="font-mono-num font-bold text-sky-700 hover:text-sky-900 hover:underline inline-flex items-center gap-1.5 whitespace-nowrap"
-                            title="فتح ومعاينة/تعديل المستند"
-                          >
-                            <span>{row.docNo || 'فتح'}</span>
-                            <Eye className="w-3.5 h-3.5 shrink-0" />
-                          </button>
-                        ) : (
-                          <span className="font-mono-num text-slate-600">{row.docNo || '—'}</span>
-                        )}
+                        <div className="inline-flex items-center gap-2">
+                          {canOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => openRowInPlace(row)}
+                              className="font-mono-num font-bold text-sky-700 hover:text-sky-900 hover:underline inline-flex items-center gap-1.5 whitespace-nowrap"
+                              title="فتح ومعاينة/تعديل المستند"
+                            >
+                              <span>{row.docNo || 'فتح'}</span>
+                              <Eye className="w-3.5 h-3.5 shrink-0" />
+                            </button>
+                          ) : (
+                            <span className="font-mono-num text-slate-600">{row.docNo || '—'}</span>
+                          )}
+                          {!readOnly &&
+                            ((row.linkedInvoice && onDeleteInvoice) ||
+                              (row.linkedVoucher && onDeleteVoucher) ||
+                              (row.linkedRepair && onDeleteRepair)) && (
+                              <button
+                                type="button"
+                                onClick={() => setPendingDeleteRow(row)}
+                                className="p-1 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+                                title="حذف العملية من النظام ونقلها إلى سلة المحذوفات"
+                                aria-label={`حذف العملية ${row.docNo || ''}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 font-semibold text-slate-800 max-w-[190px] truncate" title={row.accountLabel}>
                         {row.accountLabel}
@@ -2415,6 +2440,89 @@ export function AccountStatementTabView({
         )}
       </div>
 
+      {/* Inline Delete Confirmation Dialog for Statement Rows */}
+      {pendingDeleteRow && (
+        <div
+          className="fixed inset-0 z-[130] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingRow) setPendingDeleteRow(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-md bg-white border border-rose-200 rounded-2xl shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-black text-slate-900">حذف العملية من النظام</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  سيتم حذف <strong>{pendingDeleteRow.docTypeLabel}</strong> رقم{' '}
+                  <strong className="font-mono-num">{pendingDeleteRow.docNo || '—'}</strong> (
+                  {pendingDeleteRow.accountLabel}) وعكس أثرها على الأرصدة والمخزون، ونقلها إلى{' '}
+                  <strong>سلة المحذوفات</strong> وإرسال إشعار لمجموعة النظام. لن تعود للظهور إلا عند الاستعادة.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingRow}
+                onClick={() => setPendingDeleteRow(null)}
+                className="px-4 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={deletingRow}
+                onClick={async () => {
+                  const row = pendingDeleteRow;
+                  if (!row || deletingRow) return;
+                  setDeletingRow(true);
+                  try {
+                    if (row.linkedInvoice && onDeleteInvoice) {
+                      await onDeleteInvoice(row.linkedInvoice);
+                      setFeedback({
+                        kind: 'ok',
+                        text: `تم حذف الفاتورة ${row.linkedInvoice.invoiceNo} نهائياً ونقلها إلى سلة المحذوفات ✓`,
+                      });
+                    } else if (row.linkedVoucher && onDeleteVoucher) {
+                      await onDeleteVoucher(row.linkedVoucher);
+                      setFeedback({
+                        kind: 'ok',
+                        text: `تم حذف السند ${row.linkedVoucher.voucherNo} نهائياً ونقله إلى سلة المحذوفات ✓`,
+                      });
+                    } else if (row.linkedRepair && onDeleteRepair) {
+                      await onDeleteRepair(row.linkedRepair);
+                      setFeedback({
+                        kind: 'ok',
+                        text: `تم حذف بطاقة الصيانة ${row.linkedRepair.ticketNo} نهائياً ونقلها إلى سلة المحذوفات ✓`,
+                      });
+                    }
+                    setPendingDeleteRow(null);
+                  } catch (err) {
+                    setFeedback({
+                      kind: 'err',
+                      text: err instanceof Error ? err.message : 'تعذر حذف العملية من النظام.',
+                    });
+                  } finally {
+                    setDeletingRow(false);
+                  }
+                }}
+                className="px-4 py-2 text-xs font-extrabold bg-rose-600 hover:bg-rose-700 text-white rounded-xl disabled:opacity-50"
+              >
+                {deletingRow ? 'جارٍ الحذف...' : 'نعم، احذف من النظام'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* In-place Invoice / Voucher / Repair View & Edit Modal (Preserves filters & scroll!) */}
       <StatementRecordModal
         target={openedRecord}
@@ -2424,6 +2532,9 @@ export function AccountStatementTabView({
         onUpdateInvoice={readOnly ? undefined : onUpdateInvoice}
         onUpdateVoucher={readOnly ? undefined : onUpdateVoucher}
         onUpdateRepair={readOnly ? undefined : onUpdateRepair}
+        onDeleteInvoice={readOnly ? undefined : onDeleteInvoice}
+        onDeleteVoucher={readOnly ? undefined : onDeleteVoucher}
+        onDeleteRepair={readOnly ? undefined : onDeleteRepair}
         onPreviewInvoice={onPreviewInvoice}
         onOpenInvoiceInModule={readOnly ? undefined : onOpenInvoiceInModule}
         onOpenVoucherInModule={readOnly ? undefined : onOpenVoucherInModule}

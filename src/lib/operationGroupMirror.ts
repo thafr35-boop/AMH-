@@ -110,9 +110,9 @@ export function mirrorOperationToSystemGroup(
 
   const nowMs = Date.now();
   pruneFingerprints(nowMs);
-  const fingerprint = `${payload.action}|${payload.operationLabel}|${payload.docRef}|${Math.round(
+  const fingerprint = `${payload.action}|${payload.operationLabel}|${payload.docRef}|${payload.partyName || ''}|${Math.round(
     (payload.amount || 0) * 100
-  )}`;
+  )}|${(payload.details || '').slice(0, 60)}`;
   const prevAt = recentFingerprints.get(fingerprint);
   if (prevAt && nowMs - prevAt < DEDUP_WINDOW_MS) {
     return;

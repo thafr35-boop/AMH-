@@ -7,6 +7,7 @@ import {
   Printer,
   ReceiptText,
   Save,
+  Trash2,
   Wrench,
   X,
   FileText,
@@ -105,6 +106,9 @@ interface Props {
       currency: CurrencyCode;
     }>
   ) => Promise<void>;
+  onDeleteInvoice?: (invoice: Invoice) => Promise<void>;
+  onDeleteVoucher?: (voucher: Voucher) => Promise<void>;
+  onDeleteRepair?: (repair: RepairCard) => Promise<void>;
   onPreviewInvoice?: (invoice: Invoice) => void;
   onOpenInvoiceInModule?: (invoice: Invoice) => void;
   onOpenVoucherInModule?: (voucher: Voucher) => void;
@@ -142,6 +146,9 @@ export function StatementRecordModal({
   onUpdateInvoice,
   onUpdateVoucher,
   onUpdateRepair,
+  onDeleteInvoice,
+  onDeleteVoucher,
+  onDeleteRepair,
   onPreviewInvoice,
   onOpenInvoiceInModule,
   onOpenVoucherInModule,
@@ -150,6 +157,8 @@ export function StatementRecordModal({
 }: Props) {
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [errMsg, setErrMsg] = useState('');
 
   // Invoice edit state
@@ -211,6 +220,8 @@ export function StatementRecordModal({
       setRepWarranty(String(r.warrantyDays ?? 0));
       setRepNotes(r.notes || '');
     }
+    setConfirmDelete(false);
+    setDeleting(false);
   }, [target]);
 
   useEffect(() => {
@@ -571,6 +582,37 @@ export function StatementRecordModal({
     (target.kind === 'invoice' && Boolean(onUpdateInvoice)) ||
     (target.kind === 'voucher' && Boolean(onUpdateVoucher) && target.record.status !== 'reversed') ||
     (target.kind === 'repair' && Boolean(onUpdateRepair));
+
+  const canDelete =
+    (target.kind === 'invoice' && Boolean(onDeleteInvoice)) ||
+    (target.kind === 'voucher' && Boolean(onDeleteVoucher)) ||
+    (target.kind === 'repair' && Boolean(onDeleteRepair));
+
+  const handleConfirmDelete = async () => {
+    if (!canDelete || deleting) return;
+    setDeleting(true);
+    setErrMsg('');
+    try {
+      let label = '';
+      if (target.kind === 'invoice' && onDeleteInvoice) {
+        label = `تم حذف الفاتورة ${target.record.invoiceNo} نهائياً ونقلها إلى سلة المحذوفات ✓`;
+        await onDeleteInvoice(target.record);
+      } else if (target.kind === 'voucher' && onDeleteVoucher) {
+        label = `تم حذف السند ${target.record.voucherNo} نهائياً ونقله إلى سلة المحذوفات ✓`;
+        await onDeleteVoucher(target.record);
+      } else if (target.kind === 'repair' && onDeleteRepair) {
+        label = `تم حذف بطاقة الصيانة ${target.record.ticketNo} نهائياً ونقلها إلى سلة المحذوفات ✓`;
+        await onDeleteRepair(target.record);
+      }
+      setConfirmDelete(false);
+      onSavedNotice?.(label);
+      onClose();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'تعذر حذف العملية من النظام.');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <div
@@ -1189,7 +1231,7 @@ export function StatementRecordModal({
               </>
             ) : (
               <>
-                {canEdit && (
+                {canEdit && !confirmDelete && (
                   <button
                     type="button"
                     onClick={() => setEditing(true)}
@@ -1198,6 +1240,38 @@ export function StatementRecordModal({
                     <Pencil className="w-3.5 h-3.5" />
                     <span>تعديل</span>
                   </button>
+                )}
+                {canDelete && !confirmDelete && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="px-3 py-2 text-xs font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap"
+                    title="حذف العملية من النظام ونقلها إلى سلة المحذوفات"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>حذف من النظام</span>
+                  </button>
+                )}
+                {canDelete && confirmDelete && (
+                  <div className="flex flex-wrap items-center gap-1.5 bg-rose-50 border border-rose-300 rounded-xl px-2.5 py-1.5">
+                    <span className="text-[11px] font-bold text-rose-800">تأكيد الحذف والنقل لسلة المحذوفات؟</span>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => void handleConfirmDelete()}
+                      className="px-2.5 py-1 text-[11px] font-extrabold bg-rose-600 hover:bg-rose-700 text-white rounded-lg disabled:opacity-50"
+                    >
+                      {deleting ? 'جارٍ الحذف...' : 'نعم، احذف نهائياً'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-2.5 py-1 text-[11px] font-bold bg-white border border-slate-300 text-slate-700 rounded-lg"
+                    >
+                      تراجع
+                    </button>
+                  </div>
                 )}
                 {((target.kind === 'invoice' && onOpenInvoiceInModule) ||
                   (target.kind === 'voucher' && onOpenVoucherInModule) ||

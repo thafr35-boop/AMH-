@@ -3490,6 +3490,9 @@ function AmhShell({
                       onUpdateInvoice={phoneReadOnly ? undefined : data.updateInvoiceWithPosting}
                       onUpdateVoucher={phoneReadOnly ? undefined : data.updateManualVoucher}
                       onUpdateRepair={phoneReadOnly ? undefined : data.updateRepairCard}
+                      onDeleteInvoice={phoneReadOnly ? undefined : data.deleteInvoiceWithReversal}
+                      onDeleteVoucher={phoneReadOnly ? undefined : data.deleteVoucherWithReversal}
+                      onDeleteRepair={phoneReadOnly ? undefined : data.deleteRepairCard}
                       onOpenInvoiceInModule={
                         phoneReadOnly
                           ? undefined
