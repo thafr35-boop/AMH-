@@ -435,6 +435,38 @@ async function getFreshIdToken(expectedUid: string): Promise<string | null> {
   }
 }
 
+const RELAY_PULL_TIMEOUT_MS = 10_000;
+const RELAY_PUSH_TIMEOUT_MS = 15_000;
+const RELAY_SNAPSHOT_TIMEOUT_MS = 25_000;
+
+async function fetchRelayWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    if (controller) {
+      timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }, timeoutMs);
+    }
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export async function flushRelayOutboxDetailed(
   uid: string,
   platform?: string
@@ -455,6 +487,18 @@ export async function flushRelayOutboxDetailed(
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return { ok: false, pushedCount: 0, skippedCount: 0, conflictSkippedCount: 0, latestSeq: getStoredRelaySeq(uid), error: 'الجهاز غير متصل بالإنترنت' };
+    }
+
+    const originCheck = await resolveRelayStreamOrigin();
+    if (isDesktopExeLocalOrigin() && isPreviewAuthGateOrigin(originCheck)) {
+      return {
+        ok: false,
+        pushedCount: 0,
+        skippedCount: 0,
+        conflictSkippedCount: 0,
+        latestSeq: getStoredRelaySeq(uid),
+        error: 'خادم المزامنة الإضافي غير منشور بعد (رابط المعاينة محمي)',
+      };
     }
 
     const idToken = await getFreshIdToken(uid);
@@ -485,14 +529,18 @@ export async function flushRelayOutboxDetailed(
           ops: opsPayload,
         });
         const primaryUrl = await resolveRelayHttpUrl('/api/sync/push');
-        let res = await fetch(primaryUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
+        let res = await fetchRelayWithTimeout(
+          primaryUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: bodyPayload,
           },
-          body: bodyPayload,
-        }).catch(() => null);
+          RELAY_PUSH_TIMEOUT_MS
+        );
 
         let json = await parseVerifiedRelayJson<{
           ok?: boolean;
@@ -506,7 +554,11 @@ export async function flushRelayOutboxDetailed(
         if (!json) {
           const streamOrigin = await resolveRelayStreamOrigin();
           const candidates: string[] = [];
-          if (streamOrigin && primaryUrl !== `${streamOrigin}/api/sync/push`) {
+          if (
+            streamOrigin &&
+            !isPreviewAuthGateOrigin(streamOrigin) &&
+            primaryUrl !== `${streamOrigin}/api/sync/push`
+          ) {
             candidates.push(`${streamOrigin}/api/sync/push`);
           }
           if (isDesktopExeLocalOrigin()) {
@@ -514,21 +566,25 @@ export async function flushRelayOutboxDetailed(
             candidates.push('/api/relay/push');
           }
           for (const fallbackUrl of candidates) {
-            res = await fetch(fallbackUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
+            res = await fetchRelayWithTimeout(
+              fallbackUrl,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: bodyPayload,
               },
-              body: bodyPayload,
-            }).catch(() => null);
+              RELAY_PUSH_TIMEOUT_MS
+            );
             json = await parseVerifiedRelayJson(res);
             if (json) break;
           }
         }
 
         if (!json) {
-          lastError = res ? `HTTP ${res.status}` : 'تعذر الوصول إلى خادم المزامنة';
+          lastError = res ? `HTTP ${res.status}` : 'انتهت مهلة الوصول إلى خادم المزامنة';
           break;
         }
 
@@ -622,6 +678,17 @@ export async function pushRelaySnapshotChunked(
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { ok: false, pushedCount: 0, skippedCount: 0, conflictSkippedCount: 0, latestSeq: getStoredRelaySeq(uid), error: 'الجهاز غير متصل بالإنترنت' };
   }
+  const originCheck = await resolveRelayStreamOrigin();
+  if (isDesktopExeLocalOrigin() && isPreviewAuthGateOrigin(originCheck)) {
+    return {
+      ok: false,
+      pushedCount: 0,
+      skippedCount: 0,
+      conflictSkippedCount: 0,
+      latestSeq: getStoredRelaySeq(uid),
+      error: 'خادم المزامنة الإضافي غير منشور بعد (رابط المعاينة محمي)',
+    };
+  }
   const idToken = await getFreshIdToken(uid);
   if (!idToken) {
     return { ok: false, pushedCount: 0, skippedCount: 0, conflictSkippedCount: 0, latestSeq: getStoredRelaySeq(uid), error: 'الجلسة غير موثّقة سحابياً' };
@@ -664,14 +731,18 @@ export async function pushRelaySnapshotChunked(
     const hasGzipEncoding = encoded.headers['Content-Encoding'] === 'gzip';
     try {
       const primaryUrl = await resolveRelayHttpUrl('/api/relay/push');
-      let res = await fetch(primaryUrl, {
-        method: 'POST',
-        headers: {
-          ...encoded.headers,
-          Authorization: `Bearer ${idToken}`,
+      let res = await fetchRelayWithTimeout(
+        primaryUrl,
+        {
+          method: 'POST',
+          headers: {
+            ...encoded.headers,
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: encoded.body,
         },
-        body: encoded.body,
-      }).catch(() => null);
+        RELAY_SNAPSHOT_TIMEOUT_MS
+      );
 
       let json = await parseVerifiedRelayJson<{
         ok?: boolean;
@@ -684,21 +755,25 @@ export async function pushRelaySnapshotChunked(
       }>(res);
 
       if (!json && hasGzipEncoding) {
-        res = await fetch(primaryUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
+        res = await fetchRelayWithTimeout(
+          primaryUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: bodyPayload,
           },
-          body: bodyPayload,
-        }).catch(() => null);
+          RELAY_SNAPSHOT_TIMEOUT_MS
+        );
         json = await parseVerifiedRelayJson(res);
       }
 
       if (!json) {
         const streamOrigin = await resolveRelayStreamOrigin();
         const fallbackTargets: Array<{ url: string; useGzip: boolean }> = [];
-        if (streamOrigin) {
+        if (streamOrigin && !isPreviewAuthGateOrigin(streamOrigin)) {
           if (primaryUrl !== `${streamOrigin}/api/relay/push`) {
             fallbackTargets.push({ url: `${streamOrigin}/api/relay/push`, useGzip: false });
           }
@@ -711,21 +786,25 @@ export async function pushRelaySnapshotChunked(
           fallbackTargets.push({ url: '/api/sync/push', useGzip: false });
         }
         for (const target of fallbackTargets) {
-          res = await fetch(target.url, {
-            method: 'POST',
-            headers: {
-              ...(target.useGzip ? encoded.headers : { 'Content-Type': 'application/json' }),
-              Authorization: `Bearer ${idToken}`,
+          res = await fetchRelayWithTimeout(
+            target.url,
+            {
+              method: 'POST',
+              headers: {
+                ...(target.useGzip ? encoded.headers : { 'Content-Type': 'application/json' }),
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: target.useGzip ? encoded.body : bodyPayload,
             },
-            body: target.useGzip ? encoded.body : bodyPayload,
-          }).catch(() => null);
+            RELAY_SNAPSHOT_TIMEOUT_MS
+          );
           json = await parseVerifiedRelayJson(res);
           if (json) break;
         }
       }
 
       if (!json) {
-        lastError = res ? `HTTP ${res.status}` : 'تعذر الوصول إلى خادم المزامنة';
+        lastError = res ? `HTTP ${res.status}` : 'انتهت مهلة الوصول إلى خادم المزامنة';
         break;
       }
       if (typeof json.latestSeq === 'number' && json.latestSeq > latestSeq) {
@@ -830,19 +909,33 @@ export async function pushRelayAuthoritativeSnapshot(
     };
   }
 
-  const endpointUrl = await resolveRelayHttpUrl('/api/relay/replace-snapshot');
   const streamOrigin = await resolveRelayStreamOrigin();
+  if (isDesktopExeLocalOrigin() && isPreviewAuthGateOrigin(streamOrigin)) {
+    return {
+      ok: false,
+      pushedCount: 0,
+      skippedCount: 0,
+      conflictSkippedCount: 0,
+      latestSeq: getStoredRelaySeq(uid),
+      error: 'خادم المزامنة الإضافي غير منشور بعد (رابط المعاينة محمي)',
+    };
+  }
+  const endpointUrl = await resolveRelayHttpUrl('/api/relay/replace-snapshot');
   const exeLocalProxyAvailable = isDesktopExeLocalOrigin();
   const sendPhase = async (payloadObj: Record<string, unknown>) => {
     const rawJson = JSON.stringify(payloadObj);
     const encoded = await encodeJsonBodyWithOptionalGzip(rawJson);
     const hasGzipEncoding = encoded.headers['Content-Encoding'] === 'gzip';
     const postAttempt = async (url: string, headers: Record<string, string>, body: BodyInit) => {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { ...headers, Authorization: `Bearer ${idToken}` },
-        body,
-      }).catch(() => null);
+      const res = await fetchRelayWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { ...headers, Authorization: `Bearer ${idToken}` },
+          body,
+        },
+        RELAY_SNAPSHOT_TIMEOUT_MS
+      );
       if (res && res.status === 404) {
         return { notFound: true as const, res, json: null };
       }
@@ -1004,6 +1097,10 @@ export async function pullRelaySince(
 ): Promise<SyncRelayPullResponse | null> {
   if (!uid) return null;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  const originCheck = await resolveRelayStreamOrigin();
+  if (isDesktopExeLocalOrigin() && isPreviewAuthGateOrigin(originCheck)) {
+    return null;
+  }
   const idToken = await getFreshIdToken(uid);
   if (!idToken) return null;
 
@@ -1024,13 +1121,17 @@ export async function pullRelaySince(
   )}&deviceName=${encodeURIComponent(identity.deviceName)}${ackParam}${snapParam}${restoreParam}`;
 
   const tryFetch = async (url: string): Promise<SyncRelayPullResponse | null> => {
-    const res = await fetch(url, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
+    const res = await fetchRelayWithTimeout(
+      url,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
       },
-    });
+      forceSnapshot ? RELAY_SNAPSHOT_TIMEOUT_MS : RELAY_PULL_TIMEOUT_MS
+    );
     return await parseVerifiedRelayJson<SyncRelayPullResponse>(res);
   };
 
@@ -1059,7 +1160,7 @@ export async function pullRelaySince(
 
   try {
     const streamOrigin = await resolveRelayStreamOrigin();
-    if (streamOrigin) {
+    if (streamOrigin && !isPreviewAuthGateOrigin(streamOrigin)) {
       const directData = await tryUniqueFetch(`${streamOrigin}/api/relay/delta${query}`);
       if (directData?.ok) return directData;
     }

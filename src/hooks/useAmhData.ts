@@ -2096,11 +2096,12 @@ export function useAmhData(
 
   // Flush locally queued IndexedDB mutations to Relay immediately AND Firestore when online & quota is available
   // Protected by flushInFlightRef so two flushes can never race each other.
-  const flushPendingLocalQueueToCloud = useCallback(async (targetUid: string): Promise<number> => {
+  const flushPendingLocalQueueToCloud = useCallback(async (targetUid: string, deadlineMs?: number): Promise<number> => {
     if (isPhoneReadOnlyMode()) return 0;
     if (flushInFlightRef.current) {
       return flushInFlightRef.current;
     }
+    const isPastDeadline = () => typeof deadlineMs === 'number' && deadlineMs > 0 && Date.now() >= deadlineMs;
     const runner = (async (): Promise<number> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return 0;
@@ -2109,7 +2110,7 @@ export function useAmhData(
 
     const pending = getPendingCloudOps(targetUid);
     lastRelayFlushCountRef.current = 0;
-    if (pending.length > 0) {
+    if (pending.length > 0 && !isPastDeadline()) {
       // Force-enqueue to Relay even when background auto-sync is paused so manual/hourly sync ALWAYS uploads new records!
       pushPathsToRelay(
         targetUid,
@@ -2127,7 +2128,7 @@ export function useAmhData(
       }
     }
 
-    if (isFirestoreQuotaPaused() || pending.length === 0) {
+    if (isFirestoreQuotaPaused() || pending.length === 0 || isPastDeadline()) {
       if (pending.length === 0) {
         lastPendingFailureRef.current = { count: 0, reason: '' };
         setPendingFailures([]);
@@ -2142,7 +2143,7 @@ export function useAmhData(
 
     // 1. Always push DELETE ops FIRST in isolation so no upsert schema error can ever block a delete!
     for (let i = 0; i < deleteOps.length; i += MAX_OPS) {
-      if (isFirestoreQuotaPaused()) return pushedCount;
+      if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
       const chunk = deleteOps.slice(i, i + MAX_OPS);
       const batch = rawWriteBatch(db);
       const syncedPaths: string[] = [];
@@ -2172,7 +2173,7 @@ export function useAmhData(
       // Per-op delete fallback if chunk failed (including docs never pushed to cloud or already deleted)
       const serverIdsCache = new Map<string, Set<string>>();
       for (const op of chunk) {
-        if (isFirestoreQuotaPaused()) return pushedCount;
+        if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
         const parts = op.path.split('/');
         if (parts.length < 2) continue;
         const colName = parts[0];
@@ -2278,7 +2279,7 @@ export function useAmhData(
       localDoc: Record<string, unknown>,
       prefetchedMap?: Map<string, Record<string, unknown>> | null
     ): Promise<number> => {
-      if (isFirestoreQuotaPaused()) return 0;
+      if (isFirestoreQuotaPaused() || isPastDeadline()) return 0;
       const docRef = doc(db, colName, docId);
       const recordTimeoutFailure = (stage: string) => {
         const friendlyReason = `انتهت مهلة تأكيد الرفع للسحابة (${stage}) — لم يُؤكَّد حفظ السجل على الخادم وسيُعاد رفعه`;
@@ -2462,7 +2463,7 @@ export function useAmhData(
     }
 
     for (const [colName, colItems] of groupedByCol.entries()) {
-      if (isFirestoreQuotaPaused()) return pushedCount;
+      if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
       let prefetchedMap: Map<string, Record<string, unknown>> | null = null;
       // Only fetch the entire collection when there are >= 25 pending docs in it;
       // otherwise targeted per-doc reads save thousands of Firestore read units!
@@ -2493,7 +2494,7 @@ export function useAmhData(
 
         // Batch creates for high-speed Phone -> Cloud bulk uploads
         for (let i = 0; i < toCreate.length; i += 250) {
-          if (isFirestoreQuotaPaused()) return pushedCount;
+          if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
           const chunk = toCreate.slice(i, i + 250);
           const batch = rawWriteBatch(db);
           for (const item of chunk) {
@@ -2524,7 +2525,7 @@ export function useAmhData(
           } else {
             // Isolate any single invalid document so remaining docs upload cleanly
             for (const item of chunk) {
-              if (isFirestoreQuotaPaused()) return pushedCount;
+              if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
               pushedCount += await pushSingleUpsertOp(
                 item.colName,
                 item.docId,
@@ -2538,7 +2539,7 @@ export function useAmhData(
 
         // Parallelize updates in bounded chunks of 6
         for (let i = 0; i < toUpdate.length; i += 6) {
-          if (isFirestoreQuotaPaused()) return pushedCount;
+          if (isFirestoreQuotaPaused() || isPastDeadline()) return pushedCount;
           const slice = toUpdate.slice(i, i + 6);
           const counts = await Promise.all(
             slice.map((item) =>
@@ -4243,7 +4244,7 @@ export function useAmhData(
         // cellular upload can NEVER starve pulling missing customers/invoices/vouchers from Cloud!
         let pushedLocalCount = 0;
         let flushTimedOut = false;
-        const flushPromise = flushPendingLocalQueueToCloud(uid);
+        const flushPromise = flushPendingLocalQueueToCloud(uid, Date.now() + 15_000);
         try {
           pushedLocalCount = await Promise.race([
             flushPromise,
@@ -4412,13 +4413,10 @@ export function useAmhData(
         const mismatchedCols = new Set<EmbeddedCollectionName>();
         const precheckedCounts = new Map<EmbeddedCollectionName, number>();
         const periodicCountProbeDue =
-          deviceRole === 'pc_primary' &&
           Date.now() - lastCountProbeMsRef.current >= 90_000;
         if (
           !isFirestoreQuotaPaused() &&
-          (Boolean(options?.force) ||
-            (isSessionFirstSync && deviceRole === 'pc_primary') ||
-            periodicCountProbeDue)
+          (Boolean(options?.force) || isSessionFirstSync || periodicCountProbeDue)
         ) {
           lastCountProbeMsRef.current = Date.now();
           const probeCols: EmbeddedCollectionName[] = [
@@ -4797,12 +4795,16 @@ export function useAmhData(
             snapAfterRelay.vouchers,
             normalizeWorkspaceSettings(snapAfterRelay.settings || null, uid)
           );
+          // Never skip Firestore if:
+          // - user explicitly triggered manual sync and PC is not currently live on Relay
+          // - Firestore count probe already detected missing accounts/parties/invoices/vouchers
+          // - Relay checksum still differs from local checksum
+          const pcLiveOnRelay = Boolean(preMobileRelayRes.peerSummary?.pcOnlineNow);
           if (
-            Boolean(options?.force && !options?.fastDelta) &&
-            remoteRelayChk &&
-            chkAfterRelay &&
-            remoteRelayChk !== chkAfterRelay &&
-            !isFirestoreQuotaPaused()
+            !isFirestoreQuotaPaused() &&
+            ((Boolean(options?.force) && !pcLiveOnRelay) ||
+              mismatchedCols.size > 0 ||
+              (remoteRelayChk && chkAfterRelay && remoteRelayChk !== chkAfterRelay))
           ) {
             return false;
           }
@@ -5008,20 +5010,24 @@ export function useAmhData(
             });
           }
           broadcastCrossTabSyncSignal(uid, 'sync_complete');
-          const nextSyncStamp = remoteStamp || nowStamp;
-          lastRemoteSettingsStampRef.current = nextSyncStamp;
-          try {
-            window.localStorage.setItem(syncStampStorageKey, nextSyncStamp);
-            window.localStorage.setItem(epochStorageKey, SYNC_RECONCILE_EPOCH);
-          } catch {
-            // Ignore storage quota errors
-          }
-          if (remoteDeleteStamp) {
-            lastRemoteDeleteStampRef.current = remoteDeleteStamp;
+          // CRITICAL: never advance persisted sync stamps when any collection failed or timed out,
+          // otherwise the next sync assumes Mobile/PC is already up-to-date and permanently misses records!
+          if (failedCollections.length === 0 && !flushTimedOut) {
+            const nextSyncStamp = remoteStamp || nowStamp;
+            lastRemoteSettingsStampRef.current = nextSyncStamp;
             try {
-              window.localStorage.setItem(deleteStampStorageKey, remoteDeleteStamp);
+              window.localStorage.setItem(syncStampStorageKey, nextSyncStamp);
+              window.localStorage.setItem(epochStorageKey, SYNC_RECONCILE_EPOCH);
             } catch {
               // Ignore storage quota errors
+            }
+            if (remoteDeleteStamp) {
+              lastRemoteDeleteStampRef.current = remoteDeleteStamp;
+              try {
+                window.localStorage.setItem(deleteStampStorageKey, remoteDeleteStamp);
+              } catch {
+                // Ignore storage quota errors
+              }
             }
           }
           // If we pushed local offline edits or deletions, bump lastCloudSyncAt so other devices wake up instantaneously
@@ -13668,8 +13674,12 @@ export function useAmhData(
 
         let serverMap = new Map<string, Record<string, unknown>>();
         try {
-          const srvSnap = await getDocsFromServer(
-            query(collection(db, colName), where('ownerId', '==', uid))
+          const srvSnap = await readWithTimeout(
+            getDocsFromServer(
+              query(collection(db, colName), where('ownerId', '==', uid))
+            ),
+            15_000,
+            `push-scan:${colName}`
           );
           serverMap = new Map(
             srvSnap.docs.map((d) => [d.id, (d.data() || {}) as Record<string, unknown>])
@@ -13680,6 +13690,8 @@ export function useAmhData(
             hitQuotaDuringScan = true;
             break;
           }
+          // Skip this collection if server read timed out instead of hanging the entire upload loop
+          continue;
         }
 
         for (const item of localList) {
@@ -13703,7 +13715,7 @@ export function useAmhData(
         enqueuePendingCloudOps(uid, toEnqueue);
       }
 
-      const firestorePushed = await flushPendingLocalQueueToCloud(uid);
+      const firestorePushed = await flushPendingLocalQueueToCloud(uid, Date.now() + 45_000);
       let relayPushed = lastRelayFlushCountRef.current || 0;
 
       // On PC primary, ALWAYS atomically replace Relay with the full local snapshot (including edits,

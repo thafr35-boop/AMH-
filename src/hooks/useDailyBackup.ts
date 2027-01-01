@@ -1030,7 +1030,7 @@ export function useDailyBackup(
             : isQuotaExceededError(fErr)
             ? 'تم بلوغ الحصة اليومية لـ Firestore'
             : fErr instanceof Error && /^FIRESTORE_BATCH_TIMEOUT_/.test(fErr.message)
-            ? 'انتهت مهلة إحدى دفعات Firestore'
+            ? 'انتهت مهلة إحدى دفعات Firestore — تأكد من اكتمال المزامنة واستقرار الإنترنت ثم أعد المحاولة'
             : formatBackupErrorArabic(fErr, 'تعذر الرفع إلى Firestore');
         steps = updateStepList(steps, 'firestore', relayManifest ? 'skipped' : 'error', fMsg);
       }
