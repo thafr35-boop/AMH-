@@ -12691,9 +12691,12 @@ export function useAmhData(
       if (!uid || !item || !item.originalId) return false;
       const rawPayload = stripUndefinedDeep(item.payload || {}) as Record<string, unknown>;
       delete rawPayload.id;
+      delete rawPayload.deleted;
+      delete rawPayload.deletedAt;
       const now = serverTimestamp();
       const restoredDoc = {
         ...rawPayload,
+        isDeleted: false,
         ownerId: uid,
         createdAt: now,
         updatedAt: now,

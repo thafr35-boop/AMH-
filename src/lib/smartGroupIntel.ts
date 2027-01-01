@@ -187,8 +187,12 @@ export function buildSmartGroupIntelSnapshot(params: {
   const baseCurrency = settings.baseCurrency || 'YER';
   const rates = getEffectiveRates(settings);
 
-  const postedInvoices = invoices.filter((inv) => inv.status === 'posted');
-  const postedVouchers = vouchers.filter((v) => v.status === 'posted');
+  const postedInvoices = invoices.filter(
+    (inv) => inv && inv.status === 'posted' && (inv as { isDeleted?: boolean }).isDeleted !== true
+  );
+  const postedVouchers = vouchers.filter(
+    (v) => v && v.status === 'posted' && (v as { isDeleted?: boolean }).isDeleted !== true
+  );
 
   // 1. Multi-currency cashboxes (strictly unmixed)
   const totalCashByCur = emptyCurMap();

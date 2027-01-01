@@ -206,7 +206,10 @@ export async function findAmhDriveFolderId(): Promise<string | null> {
         const meta = (await checkRes.json()) as { id?: string; trashed?: boolean };
         if (meta.id && !meta.trashed) return meta.id;
       }
-    } catch {
+    } catch (err) {
+      if ((err as { needsAuth?: boolean } | null)?.needsAuth) {
+        throw err;
+      }
       // fall through to search
     }
     cachedDriveFolderId = null;
@@ -330,7 +333,7 @@ export async function uploadDataSnapshotToGoogleDrive(params: {
           fn();
         };
         xhr.open(method, url, true);
-        xhr.timeout = 90_000;
+        xhr.timeout = 180_000;
         xhr.setRequestHeader('Authorization', `Bearer ${bearer}`);
         Object.entries(headers).forEach(([k, v]) => {
           xhr.setRequestHeader(k, v);
@@ -360,7 +363,10 @@ export async function uploadDataSnapshotToGoogleDrive(params: {
       });
 
     let res = await sendOnce(token);
-    if (res.status === 401) {
+    if (
+      res.status === 401 ||
+      (res.status === 403 && !/storageQuotaExceeded/i.test(res.text))
+    ) {
       const refreshed = await requestSilentDriveTokenRefresh();
       if (refreshed) {
         res = await sendOnce(refreshed);
@@ -477,7 +483,7 @@ export async function uploadDataSnapshotToGoogleDrive(params: {
     );
   }
 
-  const saved = JSON.parse(uploadOutcome.text || '{}') as {
+  let saved: {
     id?: string;
     name?: string;
     createdTime?: string;
@@ -485,6 +491,13 @@ export async function uploadDataSnapshotToGoogleDrive(params: {
     size?: string;
     mimeType?: string;
   };
+  try {
+    saved = JSON.parse(uploadOutcome.text || '{}') as typeof saved;
+  } catch {
+    throw new Error(
+      `استجاب Google Drive برد غير صالح بعد الرفع (${uploadOutcome.status}) — يرجى إعادة المحاولة.`
+    );
+  }
   if (!saved.id || typeof saved.id !== 'string' || !saved.id.trim()) {
     throw new Error(
       `لم يُرجع Google Drive معرّفاً (file.id) للملف المرفوع داخل مجلد «${AMH_DRIVE_FOLDER_NAME}».`
@@ -646,7 +659,7 @@ async function listGoogleDriveBackupsInternal(
     }
     pageToken = String(json.nextPageToken || '');
     loops += 1;
-  } while (pageToken && collected.length < 500 && loops < 5);
+  } while (pageToken && collected.length < 1000 && loops < 10);
   return collected;
 }
 

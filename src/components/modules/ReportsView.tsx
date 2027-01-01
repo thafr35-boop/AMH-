@@ -1883,19 +1883,26 @@ export function ReportsView({
           'الإجمالي بعملة الفاتورة',
           `المعادل بالعملة الأساسية (${currency})`,
         ],
-        invoices.map((inv) => {
-          const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
-          return [
-            inv.invoiceNo,
-            inv.date,
-            INVOICE_TYPE_LABELS[inv.invoiceType],
-            inv.partyName,
-            inv.currency,
-            fx,
-            inv.total,
-            convertToBase(inv.total, fx),
-          ];
-        })
+        invoices
+          .filter(
+            (inv) =>
+              inv &&
+              (inv as { isDeleted?: boolean }).isDeleted !== true &&
+              inv.status !== 'cancelled'
+          )
+          .map((inv) => {
+            const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
+            return [
+              inv.invoiceNo,
+              inv.date,
+              INVOICE_TYPE_LABELS[inv.invoiceType],
+              inv.partyName,
+              inv.currency,
+              fx,
+              inv.total,
+              convertToBase(inv.total, fx),
+            ];
+          })
       );
       return;
     }
@@ -2151,19 +2158,26 @@ export function ReportsView({
               { label: 'المبلغ الأصلي', width: 1.2, align: 'left', mono: true },
               { label: `المعادل (${currency})`, width: 1.2, align: 'left', mono: true, tone: 'bold' },
             ],
-            rows: invoices.map((inv) => {
-              const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
-              return [
-                inv.invoiceNo,
-                inv.date,
-                INVOICE_TYPE_LABELS[inv.invoiceType],
-                inv.partyName,
-                inv.currency,
-                fx,
-                formatMoney(inv.total, inv.currency),
-                formatMoney(convertToBase(inv.total, fx), currency),
-              ];
-            }),
+            rows: invoices
+              .filter(
+                (inv) =>
+                  inv &&
+                  (inv as { isDeleted?: boolean }).isDeleted !== true &&
+                  inv.status !== 'cancelled'
+              )
+              .map((inv) => {
+                const fx = inv.exchangeRate && inv.exchangeRate > 0 ? inv.exchangeRate : 1;
+                return [
+                  inv.invoiceNo,
+                  inv.date,
+                  INVOICE_TYPE_LABELS[inv.invoiceType],
+                  inv.partyName,
+                  inv.currency,
+                  fx,
+                  formatMoney(inv.total, inv.currency),
+                  formatMoney(convertToBase(inv.total, fx), currency),
+                ];
+              }),
           },
           settings
         );
@@ -5272,8 +5286,10 @@ export function ReportsView({
                 const sourceInv = v.sourceRef
                   ? invoices.find(
                       (i) =>
+                        i &&
+                        (i as { isDeleted?: boolean }).isDeleted !== true &&
                         String(i.invoiceNo || '').trim().toUpperCase() ===
-                        String(v.sourceRef || '').trim().toUpperCase()
+                          String(v.sourceRef || '').trim().toUpperCase()
                     )
                   : undefined;
                 return (

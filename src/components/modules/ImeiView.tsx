@@ -154,6 +154,8 @@ export function ImeiView({
     const recImeiLower = String(rec?.imei || '').trim().toLowerCase();
     const linkedInvoices = invoices.filter(
       (inv) =>
+        inv &&
+        (inv as { isDeleted?: boolean }).isDeleted !== true &&
         inv.status !== 'cancelled' &&
         (inv.items || []).some(
           (it) =>
@@ -166,8 +168,10 @@ export function ImeiView({
 
     const linkedRepairs = repairs.filter(
       (rep) =>
-        String(rep?.imei || '').trim().toLowerCase() === q ||
-        (recImeiLower && String(rep?.imei || '').trim().toLowerCase() === recImeiLower)
+        rep &&
+        (rep as { isDeleted?: boolean }).isDeleted !== true &&
+        (String(rep?.imei || '').trim().toLowerCase() === q ||
+          (recImeiLower && String(rep?.imei || '').trim().toLowerCase() === recImeiLower))
     );
 
     if (!rec && linkedInvoices.length === 0 && linkedRepairs.length === 0) {

@@ -707,6 +707,15 @@ export function pushSyncRelayOps(
       Boolean(rawOp.data && (rawOp.data as Record<string, unknown>).isDeleted === true);
 
     if (incomingSoftDeleted) {
+      // Ignore stale duplicate delete replays so they never regress updatedAtMs or churn seq
+      if (
+        existing &&
+        (existing.op === 'delete' || existing.isDeleted) &&
+        incomingMs < existing.updatedAtMs
+      ) {
+        skippedCount += 1;
+        continue;
+      }
       // Mobile writes are already hard-blocked above; PC primary deletions are authoritative.
       state.latestSeq += 1;
       state.rev = state.latestSeq;
@@ -801,6 +810,16 @@ export function pushSyncRelayOps(
         continue;
       }
     } else if (existing) {
+      // STRICT TOMBSTONE PRECEDENCE: never resurrect a deleted record (even from same device!)
+      // unless the incoming upsert carries a strictly newer timestamp (e.g., explicit Trash Bin restore).
+      if (
+        (existing.op === 'delete' || existing.isDeleted === true) &&
+        incomingMs <= existing.updatedAtMs
+      ) {
+        skippedCount += 1;
+        conflictSkippedCount += 1;
+        continue;
+      }
       const sameSourceDevice = existing.sourceDeviceId === cleanDeviceId;
       // Mobile writes are hard-blocked above; apply standard stale-clock-skew guard for cross-device PC updates.
       const genuinelyStaleByClockSkewTolerance =
@@ -1112,6 +1131,21 @@ export function upsertMobileVoucherRelayOp(params: {
     Number.isFinite(Number(params.updatedAtMs)) && Number(params.updatedAtMs) > 0
       ? Number(params.updatedAtMs)
       : now;
+
+  // Never allow a Mobile edit/retry to resurrect a voucher deleted on the PC.
+  if (existing && (existing.op === 'delete' || existing.isDeleted === true)) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'voucher_deleted_on_pc',
+      message: 'تم حذف هذا السند من الكمبيوتر — حدّث البيانات لإزالته من الهاتف.',
+      latestSeq: state.latestSeq,
+      rev: state.rev || state.latestSeq,
+      serverRev: state.rev || state.latestSeq,
+      docId,
+      peerSummary: buildPeerSummary(params.uid),
+    };
+  }
 
   // Reject stale overwrite if PC already edited this exact voucher more recently
   if (

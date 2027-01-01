@@ -1392,14 +1392,20 @@ export function AccountStatementTabView({
   const openedRecord = useMemo<StatementOpenedRecord | null>(() => {
     if (!openedRef) return null;
     if (openedRef.kind === 'invoice') {
-      const inv = invoices.find((i) => i.id === openedRef.id);
+      const inv = invoices.find(
+        (i) => i && i.id === openedRef.id && (i as { isDeleted?: boolean }).isDeleted !== true
+      );
       return inv ? { kind: 'invoice', record: inv } : null;
     }
     if (openedRef.kind === 'voucher') {
-      const v = vouchers.find((x) => x.id === openedRef.id);
+      const v = vouchers.find(
+        (x) => x && x.id === openedRef.id && (x as { isDeleted?: boolean }).isDeleted !== true
+      );
       return v ? { kind: 'voucher', record: v } : null;
     }
-    const r = repairs.find((x) => x.id === openedRef.id);
+    const r = repairs.find(
+      (x) => x && x.id === openedRef.id && (x as { isDeleted?: boolean }).isDeleted !== true
+    );
     return r ? { kind: 'repair', record: r } : null;
   }, [openedRef, invoices, vouchers, repairs]);
 

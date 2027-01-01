@@ -250,6 +250,8 @@ export function CommandPaletteModal({
       const matchedInvoices = invoices
         .filter(
           (inv) =>
+            inv &&
+            (inv as { isDeleted?: boolean }).isDeleted !== true &&
             inv.status !== 'cancelled' &&
             ((inv.invoiceNo || '').toLowerCase().includes(q) ||
               (inv.partyName || '').toLowerCase().includes(q))
@@ -273,9 +275,12 @@ export function CommandPaletteModal({
       const matchedVouchers = vouchers
         .filter(
           (v) =>
-            (v.voucherNo || '').toLowerCase().includes(q) ||
-            (v.partyName || '').toLowerCase().includes(q) ||
-            (v.description || '').toLowerCase().includes(q)
+            v &&
+            (v as { isDeleted?: boolean }).isDeleted !== true &&
+            v.status !== 'reversed' &&
+            ((v.voucherNo || '').toLowerCase().includes(q) ||
+              (v.partyName || '').toLowerCase().includes(q) ||
+              (v.description || '').toLowerCase().includes(q))
         )
         .slice(0, 6);
       for (const v of matchedVouchers) {

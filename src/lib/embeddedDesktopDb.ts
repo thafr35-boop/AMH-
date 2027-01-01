@@ -2446,8 +2446,10 @@ export function readEmbeddedWorkspaceData(
     const bucket = memoryDb.collections[col] || {};
     const allDocs: T[] = [];
     const exactDocs: T[] = [];
+    const skipSoftDeleted = col !== 'trashItems' && col !== 'auditLogs';
     for (const [id, doc] of Object.entries(bucket)) {
       if (!doc || typeof doc !== 'object') continue;
+      if (skipSoftDeleted && (doc.isDeleted === true || doc.deleted === true)) continue;
       const rec = { ...doc, id } as unknown as T;
       allDocs.push(rec);
       if (

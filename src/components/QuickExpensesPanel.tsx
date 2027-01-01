@@ -186,6 +186,8 @@ export function QuickExpensesPanel({
   const expenseVouchers = useMemo(() => {
     return vouchers.filter(
       (v) =>
+        v &&
+        (v as { isDeleted?: boolean }).isDeleted !== true &&
         v.status !== 'reversed' &&
         (v.sourceRef?.startsWith('EXP:') ||
           v.sourceRef?.startsWith('AUTO:') ||
@@ -201,7 +203,11 @@ export function QuickExpensesPanel({
       const safeId = r.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28) || 'auto_rule';
       const ref = `AUTO:${safeId}:${today}`.slice(0, 64);
       const match = vouchers.find(
-        (v) => v.status !== 'reversed' && (v.sourceRef === ref || (v.date === today && v.sourceRef?.startsWith(`AUTO:${safeId}:`)))
+        (v) =>
+          v &&
+          (v as { isDeleted?: boolean }).isDeleted !== true &&
+          v.status !== 'reversed' &&
+          (v.sourceRef === ref || (v.date === today && v.sourceRef?.startsWith(`AUTO:${safeId}:`)))
       );
       if (match) map.set(r.id, match);
     }

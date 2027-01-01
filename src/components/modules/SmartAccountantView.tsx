@@ -674,6 +674,9 @@ export function SmartAccountantView({
     const productSalesAgg = new Map<string, { name: string; qty: number; revenueBase: number; profitBase: number }>();
 
     for (const inv of invoices) {
+      if (!inv || (inv as { isDeleted?: boolean }).isDeleted === true || inv.status === 'cancelled') {
+        continue;
+      }
       const totalBase = convertToBase(inv.total, inv.exchangeRate);
       if (inv.invoiceType === 'sale') {
         if (inv.date === today) {
@@ -713,7 +716,9 @@ export function SmartAccountantView({
     let todayPaymentsBase = 0;
     let monthExpensesBase = 0;
     for (const v of vouchers) {
-      if (v.status === 'reversed') continue;
+      if (!v || (v as { isDeleted?: boolean }).isDeleted === true || v.status === 'reversed') {
+        continue;
+      }
       if (v.date === today) {
         if (v.voucherType === 'receipt') todayReceiptsBase += v.totalAmount;
         if (v.voucherType === 'payment') todayPaymentsBase += v.totalAmount;
@@ -929,29 +934,39 @@ export function SmartAccountantView({
           nextDueDate: c.nextDueDate || '',
           monthly: c.monthlyAmount,
         })),
-      recentInvoices: invoices.slice(0, 15).map((i) => ({
-        no: i.invoiceNo,
-        type: i.invoiceType,
-        party: i.partyName,
-        total: i.total,
-        paid: i.paidAmount,
-        currency: i.currency,
-        date: i.date,
-      })),
-      recentVouchers: vouchers.slice(0, 15).map((v) => {
-        const lineNative = (v.lines || []).find(
-          (l) => typeof l.nativeAmount === 'number' && l.nativeAmount > 0
-        )?.nativeAmount;
-        return {
-          no: v.voucherNo,
-          type: v.voucherType,
-          party: v.partyName || '',
-          amount: lineNative ?? v.totalAmount,
-          currency: v.currency || settings.baseCurrency,
-          desc: v.description,
-          date: v.date,
-        };
-      }),
+      recentInvoices: invoices
+        .filter(
+          (i) => i && (i as { isDeleted?: boolean }).isDeleted !== true && i.status !== 'cancelled'
+        )
+        .slice(0, 15)
+        .map((i) => ({
+          no: i.invoiceNo,
+          type: i.invoiceType,
+          party: i.partyName,
+          total: i.total,
+          paid: i.paidAmount,
+          currency: i.currency,
+          date: i.date,
+        })),
+      recentVouchers: vouchers
+        .filter(
+          (v) => v && (v as { isDeleted?: boolean }).isDeleted !== true && v.status !== 'reversed'
+        )
+        .slice(0, 15)
+        .map((v) => {
+          const lineNative = (v.lines || []).find(
+            (l) => typeof l.nativeAmount === 'number' && l.nativeAmount > 0
+          )?.nativeAmount;
+          return {
+            no: v.voucherNo,
+            type: v.voucherType,
+            party: v.partyName || '',
+            amount: lineNative ?? v.totalAmount,
+            currency: v.currency || settings.baseCurrency,
+            desc: v.description,
+            date: v.date,
+          };
+        }),
     };
   };
 

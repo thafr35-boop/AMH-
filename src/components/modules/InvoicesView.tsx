@@ -1160,6 +1160,8 @@ export function InvoicesView({
       );
       const linkedVch = vouchers.find(
         (v) =>
+          v &&
+          (v as { isDeleted?: boolean }).isDeleted !== true &&
           v.status !== 'reversed' &&
           v.sourceModule === 'invoice' &&
           invRefSet.has(String(v.sourceRef || '').trim())

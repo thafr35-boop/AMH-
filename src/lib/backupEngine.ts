@@ -160,13 +160,17 @@ export function stripUndefinedDeep<T>(value: T): T {
   return out as T;
 }
 
-function cleanRecordsForBackup<T extends { createdAt?: unknown; updatedAt?: unknown }>(items: T[]): T[] {
-  return items.map((item) => {
-    const clone = { ...item };
-    delete clone.createdAt;
-    delete clone.updatedAt;
-    return stripUndefinedDeep(clone);
-  });
+function cleanRecordsForBackup<
+  T extends { createdAt?: unknown; updatedAt?: unknown; isDeleted?: unknown; deleted?: unknown }
+>(items: T[]): T[] {
+  return items
+    .filter((item) => item && item.isDeleted !== true && item.deleted !== true)
+    .map((item) => {
+      const clone = { ...item };
+      delete clone.createdAt;
+      delete clone.updatedAt;
+      return stripUndefinedDeep(clone);
+    });
 }
 
 export function computeBackupCounts(data: {

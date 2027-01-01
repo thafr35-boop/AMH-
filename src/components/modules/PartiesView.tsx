@@ -2175,10 +2175,19 @@ export function PartiesView({
                 >
                   <option value="">-- اختر حساباً أو اكتب الاسم يدوياً بالأسفل --</option>
                   {parties
-                    .filter((p) => p.id !== transferTargetId)
+                    .filter(
+                      (p) =>
+                        p &&
+                        (p as { isDeleted?: boolean }).isDeleted !== true &&
+                        p.id !== transferTargetId
+                    )
                     .map((p) => {
                       const invCount = invoices.filter(
-                        (inv) => inv.partyId === p.id || inv.partyName?.trim() === p.name.trim()
+                        (inv) =>
+                          inv &&
+                          (inv as { isDeleted?: boolean }).isDeleted !== true &&
+                          inv.status !== 'cancelled' &&
+                          (inv.partyId === p.id || inv.partyName?.trim() === p.name.trim())
                       ).length;
                       return (
                         <option key={p.id} value={p.id}>
