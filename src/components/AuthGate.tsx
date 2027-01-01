@@ -9,12 +9,15 @@ import {
   FileText,
   KeyRound,
   Loader2,
+  Moon,
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Sun,
   WifiOff,
   Wrench,
 } from 'lucide-react';
+import { applyThemeMode, getSavedThemeMode, type AmhThemeMode } from '../lib/themeMode';
 import {
   formatGoogleAuthErrorArabic,
   isDesktopLocalExe,
@@ -120,6 +123,12 @@ export function AuthGate({ bridgeAuthError }: Props) {
   );
   const [mobileCloudUrlMsg, setMobileCloudUrlMsg] = useState<string | null>(null);
   const [mobileCloudUrlTone, setMobileCloudUrlTone] = useState<'success' | 'warning' | 'error'>('success');
+  const [themeMode, setThemeMode] = useState<AmhThemeMode>(() => getSavedThemeMode());
+  const toggleAuthTheme = () => {
+    const next: AmhThemeMode = themeMode === 'classic' ? 'dark-gold' : 'classic';
+    applyThemeMode(next);
+    setThemeMode(next);
+  };
   const completingRelayRef = useRef(false);
   const authPopupRef = useRef<Window | null>(null);
   const relaunchGuardRef = useRef(0);
@@ -548,7 +557,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     {
       icon: FileText,
       title: 'فوترة آلية وسندات وتحويل بين الصناديق',
-      desc: 'إصدار الفواتير وسندات القبض والصرف والتحويل المباشر بين الصناديق والمحافظ مع الطباعة الحرارية و\u2066A4\u2069.',
+      desc: 'إصدار الفواتير وسندات القبض والصرف والتحويل المباشر بين الصناديق والمحافظ مع الطباعة الحرارية وورق A4.',
     },
     {
       icon: Smartphone,
@@ -581,16 +590,17 @@ export function AuthGate({ bridgeAuthError }: Props) {
         }}
         className="border-b border-white/[0.08] bg-[#12161F]/95 backdrop-blur-md"
       >
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-lg btn-gold flex items-center justify-center font-mono font-extrabold text-sm tracking-tight shrink-0">
               AMH
             </div>
             <div className="min-w-0">
               <span className="font-display text-sm sm:text-lg font-bold text-[#F0CF65] block leading-tight truncate">
-                AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها
+                <span className="sm:hidden">AMH للمحاسبة</span>
+                <span className="hidden sm:inline">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</span>
               </span>
-              <span className="text-[11px] text-[#9BA2B0] block truncate">
+              <span className="hidden sm:block text-[11px] text-[#9BA2B0] truncate">
                 النظام المحاسبي السحابي المتكامل
               </span>
             </div>
@@ -598,9 +608,18 @@ export function AuthGate({ bridgeAuthError }: Props) {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={toggleAuthTheme}
+              aria-label={themeMode === 'classic' ? 'التبديل إلى الوضع الداكن' : 'التبديل إلى الوضع الفاتح'}
+              title={themeMode === 'classic' ? 'الوضع الداكن الذهبي' : 'الوضع الفاتح الكلاسيكي'}
+              className="min-h-[42px] w-[42px] rounded-xl bg-[#171C28] hover:bg-[#1E2434] border border-white/[0.1] text-[#E5C158] flex items-center justify-center transition-colors shrink-0"
+            >
+              {themeMode === 'classic' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
               onClick={() => handlePrimaryLogin(false)}
               disabled={busy || pairingBusy || !isOnline}
-              className="btn-gold px-4 py-2 text-xs sm:text-sm rounded-xl transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="btn-gold min-h-[42px] px-3.5 sm:px-4 py-2 text-xs sm:text-sm rounded-xl transition-all disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               {busy ? 'جارٍ الدخول...' : 'دخول Google السحابي'}
             </button>
@@ -621,7 +640,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                 <h2 className="font-display text-lg sm:text-xl font-bold text-[#F8F9FA] leading-tight">
                   {isMobileApp
                     ? 'الدخول السحابي — تطبيق الهاتف'
-                    : isEmbeddedDesktop
+                    : isSetupDesktop
                     ? 'الدخول السحابي — نسخة الكمبيوتر'
                     : 'تسجيل الدخول السحابي إلى AMH'}
                 </h2>

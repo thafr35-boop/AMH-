@@ -1,3 +1,5 @@
+import { dispatchSystemBarNotification } from './systemNotifications';
+
 export type PermissionStateValue = 'granted' | 'prompt' | 'denied' | 'unsupported';
 
 export interface DevicePermissionsSnapshot {
@@ -338,9 +340,7 @@ export function bootstrapSilentDevicePermissions(): void {
  */
 export function sendLocalDeviceNotification(title: string, body: string): boolean {
   try {
-    void import('./systemNotifications').then(({ dispatchSystemBarNotification }) => {
-      dispatchSystemBarNotification(title, body, { kind: 'reminder' });
-    });
+    dispatchSystemBarNotification(title, body, { kind: 'reminder' });
     return true;
   } catch {
     return false;

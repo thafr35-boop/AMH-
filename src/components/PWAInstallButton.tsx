@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Download, Laptop, Smartphone, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
+import { dispatchSystemBarNotification } from '../lib/systemNotifications';
 
 interface Props {
   compact?: boolean;
@@ -118,22 +119,18 @@ export function OfflineIndicator({
   useEffect(() => {
     if (!isOnline && !notifiedOffline) {
       setNotifiedOffline(true);
-      void import('../lib/systemNotifications').then(({ dispatchSystemBarNotification }) => {
-        dispatchSystemBarNotification(
-          'وضع العمل بدون إنترنت — AMH',
-          'يتم حفظ جميع الحركات محلياً على الجهاز وستُرفع تلقائياً فور عودة الشبكة.',
-          { kind: 'warning', tag: 'amh-offline-status' }
-        );
-      });
+      dispatchSystemBarNotification(
+        'وضع العمل بدون إنترنت — AMH',
+        'يتم حفظ جميع الحركات محلياً على الجهاز وستُرفع تلقائياً فور عودة الشبكة.',
+        { kind: 'warning', tag: 'amh-offline-status' }
+      );
     } else if (isOnline && notifiedOffline) {
       setNotifiedOffline(false);
-      void import('../lib/systemNotifications').then(({ dispatchSystemBarNotification }) => {
-        dispatchSystemBarNotification(
-          'عاد الاتصال بالإنترنت — AMH',
-          'تم استعادة الاتصال وجارٍ مزامنة البيانات تلقائياً.',
-          { kind: 'success', tag: 'amh-offline-status' }
-        );
-      });
+      dispatchSystemBarNotification(
+        'عاد الاتصال بالإنترنت — AMH',
+        'تم استعادة الاتصال وجارٍ مزامنة البيانات تلقائياً.',
+        { kind: 'success', tag: 'amh-offline-status' }
+      );
     }
   }, [isOnline, notifiedOffline]);
 

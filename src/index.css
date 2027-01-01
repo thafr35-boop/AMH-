@@ -832,6 +832,58 @@
     color: #181A1E !important;
   }
 
+  html.theme-classic .bg-\[\#0B0D11\] {
+    background-color: #F4F5F7 !important;
+    color: #0F172A !important;
+  }
+
+  html.theme-classic .bg-\[\#12161F\],
+  html.theme-classic .bg-\[\#12161F\]\/95 {
+    background-color: #FFFFFF !important;
+    color: #0F172A !important;
+  }
+
+  html.theme-classic .bg-\[\#171C28\] {
+    background-color: #F8FAFC !important;
+    color: #0F172A !important;
+  }
+
+  html.theme-classic .text-\[\#F8F9FA\],
+  html.theme-classic .text-\[\#F3EFE6\] {
+    color: #0F172A !important;
+  }
+
+  html.theme-classic .text-\[\#D5D9E2\] {
+    color: #334155 !important;
+  }
+
+  html.theme-classic .text-\[\#9BA2B0\] {
+    color: #475569 !important;
+  }
+
+  html.theme-classic .text-\[\#E5C158\],
+  html.theme-classic .text-\[\#F0CF65\] {
+    color: #8A6508 !important;
+  }
+
+  html.theme-classic .border-white\/\[0\.08\],
+  html.theme-classic .border-white\/\[0\.07\],
+  html.theme-classic .border-white\/\[0\.1\] {
+    border-color: rgba(15, 23, 42, 0.12) !important;
+  }
+
+  html.theme-classic .bg-rose-500\/10.text-rose-200 {
+    background-color: #FEF2F2 !important;
+    color: #991B1B !important;
+    border-color: #FECACA !important;
+  }
+
+  html.theme-classic .bg-amber-500\/10.text-amber-200 {
+    background-color: #FFFBEB !important;
+    color: #92400E !important;
+    border-color: #FDE68A !important;
+  }
+
   html.theme-classic .bg-\[\#0C0F17\] {
     background-color: #23262D !important;
     color: #F8F9FA !important;

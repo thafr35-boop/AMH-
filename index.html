@@ -36,6 +36,10 @@
     <script>
       (function () {
         try {
+          var qTheme = new URLSearchParams(window.location.search).get('theme');
+          if (qTheme === 'classic' || qTheme === 'dark-gold') {
+            localStorage.setItem('amh_theme_mode', qTheme);
+          }
           var mode = localStorage.getItem('amh_theme_mode') === 'classic' ? 'classic' : 'dark-gold';
           document.documentElement.classList.add(mode === 'classic' ? 'theme-classic' : 'theme-dark-gold');
           document.documentElement.style.backgroundColor = mode === 'classic' ? '#F1F2F4' : '#0B0D11';

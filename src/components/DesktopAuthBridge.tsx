@@ -542,6 +542,20 @@ export function DesktopAuthBridge() {
           </div>
         ) : (
           <div className="space-y-2.5">
+            {!isValidReturn && !error && (
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 leading-relaxed space-y-2">
+                <p>
+                  تم فتح صفحة الربط مباشرة بدون طلب تسجيل دخول نشط من برنامج الكمبيوتر أو تطبيق الهاتف، لذلك أزرار الدخول معطّلة مؤقتاً.
+                </p>
+                <a
+                  href="/"
+                  className="inline-flex items-center gap-1 font-bold text-[#E5C158] hover:underline"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>فتح الواجهة الرئيسية لنظام AMH</span>
+                </a>
+              </div>
+            )}
             <button
               type="button"
               disabled={busy || !isValidReturn}
@@ -557,7 +571,7 @@ export function DesktopAuthBridge() {
               type="button"
               disabled={busy || !isValidReturn}
               onClick={() => void handleConfirmLogin(true)}
-              className="w-full py-2.5 px-4 bg-[#171C28] hover:bg-[#1E2434] disabled:opacity-60 text-[#D5D9E2] border border-white/[0.08] text-xs font-semibold rounded-xl transition-colors"
+              className="w-full min-h-[42px] py-2.5 px-4 bg-[#171C28] hover:bg-[#1E2434] disabled:opacity-60 text-[#D5D9E2] border border-white/[0.08] text-xs font-semibold rounded-xl transition-colors"
             >
               اختيار حساب Google آخر
             </button>

@@ -361,6 +361,18 @@ async function fetchLoopbackWithPnaFallback(
  * Strictly verifies that a REAL physical printer exists (rejects virtual PDF/XPS/OneNote/Fax printers
  * so clicks NEVER silently disappear into "Microsoft Print to PDF"!).
  */
+const BRIDGE_OPT_IN_KEY = 'amh_bixolon_bridge_enabled';
+
+function shouldAutoProbeLocalBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isRunningOnLocalEmbeddedDesktop()) return true;
+  try {
+    return window.localStorage.getItem(BRIDGE_OPT_IN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export async function probeLocalRawBridgeNow(timeoutMs = 950): Promise<boolean> {
   if (typeof window === 'undefined') return false;
   if (activeBridgeProbePromise) return activeBridgeProbePromise;
@@ -461,6 +473,11 @@ export async function probeLocalRawBridgeNow(timeoutMs = 950): Promise<boolean> 
       const results = await Promise.all(probeTasks);
       if (results.some(Boolean)) {
         lastBridgeProbeAt = Date.now();
+        try {
+          window.localStorage.setItem(BRIDGE_OPT_IN_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
         return true;
       }
 
@@ -493,37 +510,39 @@ export function warmUpBixolonTransports(): void {
   if (typeof window === 'undefined' || localRawBridgeWarmupStarted) return;
   localRawBridgeWarmupStarted = true;
 
-  // 1. Background check for local Windows Raw Spooler Bridge (127.0.0.1:45732 / localhost:45732)
-  // Retries quickly at 0s, 2.5s, 6s, 12s to catch PowerShell Add-Type startup time
-  const attemptProbe = () => {
-    if (localRawBridgeStatus === 'available') return;
-    void probeLocalRawBridgeNow(600);
-  };
-  attemptProbe();
-  window.setTimeout(attemptProbe, 2500);
-  window.setTimeout(attemptProbe, 6000);
-  window.setTimeout(attemptProbe, 12000);
+  // 1. Only auto-probe localhost printer bridges inside the embedded desktop EXE or when previously enabled
+  // so standard web browsers are never flooded with loopback CORS/PNA errors.
+  if (shouldAutoProbeLocalBridge()) {
+    const attemptProbe = () => {
+      if (localRawBridgeStatus === 'available') return;
+      void probeLocalRawBridgeNow(600);
+    };
+    attemptProbe();
+    window.setTimeout(attemptProbe, 2500);
+    window.setTimeout(attemptProbe, 6000);
+    window.setTimeout(attemptProbe, 12000);
 
-  // Lightweight 4s poll ONLY while disconnected and tab is visible so double-clicking AMH-Direct-Print.bat flips badge to Ready automatically
-  window.setInterval(() => {
-    if (
-      localRawBridgeStatus !== 'available' &&
-      typeof document !== 'undefined' &&
-      document.visibilityState === 'visible'
-    ) {
-      void probeLocalRawBridgeNow(450);
-    }
-  }, 4000);
+    // Lightweight 4s poll ONLY while disconnected and tab is visible so double-clicking AMH-Direct-Print.bat flips badge to Ready automatically
+    window.setInterval(() => {
+      if (
+        localRawBridgeStatus !== 'available' &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        void probeLocalRawBridgeNow(450);
+      }
+    }, 4000);
 
-  // Re-check whenever user switches back to the app
-  window.addEventListener('focus', () => {
-    if (localRawBridgeStatus !== 'available') {
-      void probeLocalRawBridgeNow(500);
-    }
-  });
+    // Re-check whenever user switches back to the app
+    window.addEventListener('focus', () => {
+      if (localRawBridgeStatus !== 'available') {
+        void probeLocalRawBridgeNow(500);
+      }
+    });
+  }
 
   // 2. Background check for already-paired WebUSB / WebSerial printers
-  void detectConnectedBixolonPrinter().catch(() => {
+  void detectConnectedBixolonPrinter({ skipBridgeProbe: !shouldAutoProbeLocalBridge() }).catch(() => {
     // ignore
   });
 }
@@ -536,7 +555,9 @@ if (typeof window !== 'undefined') {
  * Checks Local Windows Raw Spooler Bridge, already-authorized WebUSB / WebSerial devices
  * to inspect true silent zero-dialog BIXOLON thermal readiness.
  */
-export async function detectConnectedBixolonPrinter(): Promise<BixolonDeviceStatus> {
+export async function detectConnectedBixolonPrinter(options?: {
+  skipBridgeProbe?: boolean;
+}): Promise<BixolonDeviceStatus> {
   if (typeof navigator === 'undefined') {
     return {
       connected: false,
@@ -548,7 +569,10 @@ export async function detectConnectedBixolonPrinter(): Promise<BixolonDeviceStat
   }
 
   // 0. Check Local Windows Raw Spooler Bridge (127.0.0.1:45732 / localhost:45732) — ZERO browser print dialog!
-  if (localRawBridgeStatus === 'available' || (await probeLocalRawBridgeNow(650))) {
+  if (
+    localRawBridgeStatus === 'available' ||
+    (!options?.skipBridgeProbe && (await probeLocalRawBridgeNow(650)))
+  ) {
     const pName = detectedBridgePrinterName || 'BIXOLON SRP-350V';
     return {
       connected: true,
@@ -4273,7 +4297,7 @@ export async function printStockTransferThermalBixolon(
 // Keep silent Windows bridge status fresh whenever user returns to the web app tab
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && shouldAutoProbeLocalBridge()) {
       void probeLocalRawBridgeNow(350);
     }
   });

@@ -1,4 +1,5 @@
 import { LATEST_APP_VERSION } from '../types/amh';
+import { auth } from './firebase';
 
 function computeAndroidVersionCode(semver: string): number {
   const [maj = 2, min = 8, pat = 0] = semver
@@ -3118,7 +3119,6 @@ export function downloadWindowsDirectInstallerBat(opts: PackageBuilderOptions) {
 export async function downloadCppDesktopZip(appVersion?: string): Promise<void> {
   const headers: Record<string, string> = {};
   try {
-    const { auth } = await import('./firebase');
     const token = await auth.currentUser?.getIdToken();
     if (token) headers.Authorization = `Bearer ${token}`;
   } catch {

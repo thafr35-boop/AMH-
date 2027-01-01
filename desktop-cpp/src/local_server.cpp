@@ -113,42 +113,84 @@ static bool WriteFileBytesW(const std::wstring& p, const char* data, size_t size
 
 static std::string ExtractJsonStringField(const std::string& json, const std::string& key) {
   std::string needle = "\"" + key + "\"";
-  size_t pos = json.find(needle);
-  if (pos == std::string::npos) return "";
-  pos = json.find(':', pos + needle.size());
-  if (pos == std::string::npos) return "";
-  size_t q1 = json.find('"', pos + 1);
-  if (q1 == std::string::npos) return "";
-  std::string out;
-  for (size_t i = q1 + 1; i < json.size(); ++i) {
-    if (json[i] == '\\' && i + 1 < json.size()) {
-      out.push_back(json[i + 1]);
-      ++i;
-    } else if (json[i] == '"') {
-      return out;
-    } else {
-      out.push_back(json[i]);
+  size_t searchPos = 0;
+  while (searchPos < json.size()) {
+    size_t pos = json.find(needle, searchPos);
+    if (pos == std::string::npos) return "";
+    size_t afterKey = pos + needle.size();
+    while (afterKey < json.size() && (json[afterKey] == ' ' || json[afterKey] == '\t' || json[afterKey] == '\r' || json[afterKey] == '\n')) ++afterKey;
+    if (afterKey >= json.size() || json[afterKey] != ':') {
+      searchPos = afterKey;
+      continue;
     }
+    size_t valPos = afterKey + 1;
+    while (valPos < json.size() && (json[valPos] == ' ' || json[valPos] == '\t' || json[valPos] == '\r' || json[valPos] == '\n')) ++valPos;
+    if (valPos >= json.size() || json[valPos] != '"') {
+      searchPos = valPos;
+      continue;
+    }
+    std::string out;
+    for (size_t i = valPos + 1; i < json.size(); ++i) {
+      if (json[i] == '\\' && i + 1 < json.size()) {
+        char esc = json[i + 1];
+        switch (esc) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
+          default: out.push_back(esc); break;
+        }
+        ++i;
+      } else if (json[i] == '"') {
+        return out;
+      } else {
+        out.push_back(json[i]);
+      }
+    }
+    return "";
   }
   return "";
 }
 
 static int ExtractJsonIntField(const std::string& json, const std::string& key, int fallbackVal) {
   std::string needle = "\"" + key + "\"";
-  size_t pos = json.find(needle);
-  if (pos == std::string::npos) return fallbackVal;
-  pos = json.find(':', pos + needle.size());
-  if (pos == std::string::npos) return fallbackVal;
-  ++pos;
-  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '"')) ++pos;
-  int v = 0;
-  bool any = false;
-  while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
-    v = v * 10 + (json[pos] - '0');
-    any = true;
-    ++pos;
+  size_t searchPos = 0;
+  while (searchPos < json.size()) {
+    size_t pos = json.find(needle, searchPos);
+    if (pos == std::string::npos) return fallbackVal;
+    size_t afterKey = pos + needle.size();
+    while (afterKey < json.size() && (json[afterKey] == ' ' || json[afterKey] == '\t' || json[afterKey] == '\r' || json[afterKey] == '\n')) ++afterKey;
+    if (afterKey >= json.size() || json[afterKey] != ':') {
+      searchPos = afterKey;
+      continue;
+    }
+    size_t p = afterKey + 1;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '"')) ++p;
+    bool neg = false;
+    if (p < json.size() && json[p] == '-') {
+      neg = true;
+      ++p;
+    }
+    long long v = 0;
+    bool any = false;
+    while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+      if (v < 2000000000LL) {
+        v = v * 10 + (json[p] - '0');
+      }
+      any = true;
+      ++p;
+    }
+    if (!any) return fallbackVal;
+    long long signedVal = neg ? -v : v;
+    if (signedVal > 2147483647LL) return 2147483647;
+    if (signedVal < -2147483648LL) return -2147483647 - 1;
+    return static_cast<int>(signedVal);
   }
-  return any ? v : fallbackVal;
+  return fallbackVal;
 }
 
 static std::string FindHeaderValueCI(const std::string& headersBlock, const std::string& headerName) {

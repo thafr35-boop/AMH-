@@ -839,6 +839,7 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'; base-uri 'self'; object-src 'none'");
     const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').includes('https');
     if (IS_PROD && isHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -999,7 +1000,26 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '25mb' }));
+  const largeJsonParser = express.json({ limit: '25mb' });
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    const p = req.path;
+    const needsLargeBody =
+      p.startsWith('/api/sync/') ||
+      p.startsWith('/api/relay/') ||
+      p.startsWith('/api/backup/') ||
+      p.startsWith('/api/smart-pdf-') ||
+      p === '/api/smart-accountant' ||
+      p === '/api/whatsapp/send-document' ||
+      p === '/api/whatsapp/send-image' ||
+      p === '/api/whatsapp/send-group-document' ||
+      p === '/api/whatsapp/group-bot/sync';
+    if (needsLargeBody) {
+      largeJsonParser(req, res, next);
+    } else {
+      defaultJsonParser(req, res, next);
+    }
+  });
 
   app.get('/api/health', (_req, res) => {
     let liveVersion = '2.51.0';
