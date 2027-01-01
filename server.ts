@@ -833,18 +833,38 @@ ${JSON.stringify(snapshot).slice(0, 48000)}`;
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').includes('https');
+    if (IS_PROD && isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
   const TRUSTED_APP_HOSTS = new Set([
     'amh-studio.ai.studio',
     'ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app',
     'ais-dev-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app',
   ]);
+  for (const envUrl of [process.env.APP_URL, process.env.AMH_CLOUD_URL, process.env.VITE_AMH_CLOUD_ORIGIN]) {
+    if (envUrl && /^https?:\/\//i.test(envUrl.trim())) {
+      try {
+        TRUSTED_APP_HOSTS.add(new URL(envUrl.trim()).hostname.toLowerCase());
+      } catch {
+        // ignore invalid env URL
+      }
+    }
+  }
   const isTrustedAppOrigin = (origin: string, host: string): boolean => {
     try {
       const parsedOrigin = new URL(origin);
       return (
         parsedOrigin.host === host ||
-        TRUSTED_APP_HOSTS.has(parsedOrigin.hostname) ||
+        TRUSTED_APP_HOSTS.has(parsedOrigin.hostname.toLowerCase()) ||
         parsedOrigin.hostname === 'localhost' ||
         parsedOrigin.hostname === '127.0.0.1' ||
         parsedOrigin.protocol === 'capacitor:' ||
@@ -1112,7 +1132,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth-bridge/complete', (req, res) => {
+  app.post('/api/auth-bridge/complete', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     const host = typeof req.headers.host === 'string' ? req.headers.host : '';
@@ -1163,10 +1183,20 @@ async function startServer() {
       return;
     }
 
+    let verifiedEmail = email;
+    if (idToken) {
+      const verified = await verifyFirebaseBearerToken(`Bearer ${idToken}`);
+      if (!verified) {
+        res.status(401).json({ error: 'رمز المصادقة غير صالح أو منتهي الصلاحية.' });
+        return;
+      }
+      verifiedEmail = verified.email || '';
+    }
+
     entry.status = 'ready';
     entry.idToken = idToken;
     entry.accessToken = accessToken;
-    entry.email = email;
+    entry.email = verifiedEmail;
     entry.expiresInSec = expiresInSec;
     res.json({ ok: true });
   });
@@ -1729,6 +1759,40 @@ async function startServer() {
     next();
   });
 
+  const resolveTrustedSetupOrigin = (req: express.Request): string => {
+    const candidates: string[] = [];
+    const queryOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
+    if (queryOrigin && /^https?:\/\//i.test(queryOrigin)) {
+      candidates.push(queryOrigin);
+    }
+    const rawHostHeader = req.headers['x-forwarded-host'] || req.headers.host || '';
+    const hostHeader = (Array.isArray(rawHostHeader) ? rawHostHeader[0] : rawHostHeader)
+      .split(',')[0]
+      .trim();
+    const rawProtoHeader = req.headers['x-forwarded-proto'] || 'https';
+    const protoHeader = (Array.isArray(rawProtoHeader) ? rawProtoHeader[0] : rawProtoHeader)
+      .split(',')[0]
+      .trim();
+    if (hostHeader) {
+      candidates.push(`${protoHeader === 'http' ? 'http' : 'https'}://${hostHeader}`);
+    }
+    for (const candidate of candidates) {
+      try {
+        const parsed = new URL(candidate);
+        if (TRUSTED_APP_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return sanitizeProductionOrigin(`${parsed.protocol}//${parsed.host}`);
+        }
+      } catch {
+        // ignore malformed URL
+      }
+    }
+    const envOrigin = process.env.AMH_CLOUD_URL || process.env.APP_URL || '';
+    if (envOrigin) {
+      return sanitizeProductionOrigin(envOrigin);
+    }
+    return PERMANENT_PROD_ORIGIN;
+  };
+
   const serveWindowsSetupExe = (req: express.Request, res: express.Response, downloadFilename: string) => {
     try {
       const setupPathCandidates = [
@@ -1741,16 +1805,7 @@ async function startServer() {
         return;
       }
       const rawBuf = fs.readFileSync(existingPath);
-      const queryOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
-      const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '';
-      const protoHeader = req.headers['x-forwarded-proto'] || 'https';
-      const rawOrigin =
-        queryOrigin && /^https?:\/\//i.test(queryOrigin)
-          ? queryOrigin
-          : hostHeader
-            ? `${Array.isArray(protoHeader) ? protoHeader[0] : protoHeader}://${Array.isArray(hostHeader) ? hostHeader[0] : hostHeader}`
-            : PERMANENT_PROD_ORIGIN;
-      const inferredOrigin = sanitizeProductionOrigin(rawOrigin);
+      const inferredOrigin = resolveTrustedSetupOrigin(req);
       const patchedBuf = patchExeWithLiveOrigin(rawBuf, inferredOrigin);
       res.setHeader('Content-Type', 'application/vnd.microsoft.portable-executable');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
@@ -1768,7 +1823,7 @@ async function startServer() {
   });
 
   app.get('/downloads/AMH-Accounting.exe', (req, res) => {
-    serveWindowsSetupExe(req, res, 'AMH-Accounting-Setup.exe');
+    serveWindowsSetupExe(req, res, 'AMH-Accounting.exe');
   });
 
   app.get('/api/desktop-cpp-files', async (req, res) => {

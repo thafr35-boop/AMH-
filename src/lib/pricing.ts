@@ -94,7 +94,14 @@ export function resolveLatestSellingPriceBase(
   const baseCur = settings.baseCurrency || 'YER';
 
   for (const inv of invoices) {
-    if (inv.status === 'cancelled' || inv.invoiceType !== 'sale') continue;
+    if (
+      (inv as { isDeleted?: boolean }).isDeleted === true ||
+      inv.status === 'cancelled' ||
+      inv.status === 'draft' ||
+      inv.invoiceType !== 'sale'
+    ) {
+      continue;
+    }
     const invItems = inv.items || [];
     let matchedPrice = 0;
     for (let idx = invItems.length - 1; idx >= 0; idx--) {

@@ -166,7 +166,12 @@ export function DesktopAuthBridge() {
       setReturnTargetUrl(resolvedReturnUrl);
 
       let sentToOpener = false;
-      if (!isMobileBridge && typeof window !== 'undefined' && window.opener && !window.opener.closed) {
+      const hasExplicitReturnOrigin = Boolean(
+        returnOrigin &&
+          returnOrigin !== 'amh://auth' &&
+          /^https?:\/\/[^/]+$/i.test(returnOrigin)
+      );
+      if (!isMobileBridge && typeof window !== 'undefined' && window.opener && !window.opener.closed && hasExplicitReturnOrigin) {
         try {
           window.opener.postMessage(
             {
@@ -176,7 +181,7 @@ export function DesktopAuthBridge() {
               email,
               expiresInSec,
             },
-            returnOrigin && returnOrigin !== 'amh://auth' ? returnOrigin : '*'
+            returnOrigin
           );
           sentToOpener = true;
           setOpenerNotified(true);

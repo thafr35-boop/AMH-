@@ -254,7 +254,7 @@ interface UsbDevice {
 interface SerialPortInstance {
   open(options: { baudRate: number }): Promise<void>;
   close(): Promise<void>;
-  writable?: WritableStream<Uint8Array>;
+  writable?: WritableStream<Uint8Array> | null;
   getInfo?: () => { usbVendorId?: number; usbProductId?: number };
 }
 
@@ -605,9 +605,10 @@ export async function detectConnectedBixolonPrinter(): Promise<BixolonDeviceStat
     try {
       const ports = await navWithSerial.serial.getPorts();
       if (ports.length > 0) {
-        activeSerialPort = ports[0];
+        const port = ports[0];
+        activeSerialPort = port;
         notifyBridgeStatusListeners();
-        const info = activeSerialPort.getInfo?.() || {};
+        const info = port.getInfo?.() || {};
         const isBix = info.usbVendorId === 0x1504;
         return {
           connected: true,

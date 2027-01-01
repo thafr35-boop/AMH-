@@ -186,7 +186,9 @@ export function WhatsAppDispatchModal({
   }, [matchedParty, invoices, vouchers, settings, target]);
 
   const defaultRemainingDirection: 'on_you' | 'for_you' = useMemo(() => {
-    if (multiCurrencyRemaining) return multiCurrencyRemaining.direction;
+    if (multiCurrencyRemaining) {
+      return multiCurrencyRemaining.direction === 'for_you' ? 'for_you' : 'on_you';
+    }
     if (matchedParty && matchedParty.balance < 0) return 'for_you';
     return 'on_you';
   }, [matchedParty, multiCurrencyRemaining]);

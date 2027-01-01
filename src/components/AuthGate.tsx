@@ -104,6 +104,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(bridgeAuthError || null);
+  const [errorSource, setErrorSource] = useState<'auth' | 'pairing'>('auth');
   const [showPairingBox, setShowPairingBox] = useState<boolean>(
     isEmbeddedDesktop || isLocalhostMobile
   );
@@ -118,6 +119,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     () => getSavedCustomCloudOrigin() || ''
   );
   const [mobileCloudUrlMsg, setMobileCloudUrlMsg] = useState<string | null>(null);
+  const [mobileCloudUrlTone, setMobileCloudUrlTone] = useState<'success' | 'warning' | 'error'>('success');
   const completingRelayRef = useRef(false);
   const authPopupRef = useRef<Window | null>(null);
   const relaunchGuardRef = useRef(0);
@@ -136,12 +138,14 @@ export function AuthGate({ bridgeAuthError }: Props) {
     e.preventDefault();
     const raw = mobileCloudUrlInput.trim();
     if (!raw) {
+      setMobileCloudUrlTone('error');
       setMobileCloudUrlMsg('أدخل رابط الخادم السحابي المنشور.');
       return;
     }
     const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
     const saved = saveCustomCloudOrigin(withProto);
     if (!saved) {
+      setMobileCloudUrlTone('error');
       setMobileCloudUrlMsg('يرجى إدخال رابط https:// صحيح غير رابط معاينة داخلي.');
       return;
     }
@@ -158,8 +162,10 @@ export function AuthGate({ bridgeAuthError }: Props) {
     }
     setMobileCloudUrlInput(saved);
     updateActiveBridgeSession(null);
+    const usesGate = isPreviewAuthGateOrigin(saved);
+    setMobileCloudUrlTone(usesGate ? 'warning' : 'success');
     setMobileCloudUrlMsg(
-      isPreviewAuthGateOrigin(saved)
+      usesGate
         ? 'تم الحفظ، لكن هذا الرابط خاص بمعاينة AI Studio (يفضل رابط Publish العام).'
         : 'تم حفظ رابط الخادم السحابي بنجاح ✓ يمكنك الآن الدخول بحساب Google.'
     );
@@ -220,13 +226,13 @@ export function AuthGate({ bridgeAuthError }: Props) {
         | undefined;
       if (!data || data.type !== 'AMH_AUTH_BRIDGE_TOKENS') return;
       try {
-        const parsedOrigin = new URL(event.origin);
         const matchesActive =
-          activeBridgeSession?.bridgeOrigin &&
-          event.origin.replace(/\/+$/, '') === activeBridgeSession.bridgeOrigin.replace(/\/+$/, '');
-        const isTrustedRunApp =
-          parsedOrigin.protocol === 'https:' && parsedOrigin.hostname.endsWith('.run.app');
-        if (!matchesActive && !isTrustedRunApp) return;
+          Boolean(activeBridgeSession?.bridgeOrigin) &&
+          event.origin.replace(/\/+$/, '') === (activeBridgeSession?.bridgeOrigin || '').replace(/\/+$/, '');
+        if (!matchesActive) return;
+        if (authPopupRef.current && !authPopupRef.current.closed && event.source !== authPopupRef.current) {
+          return;
+        }
       } catch {
         return;
       }
@@ -470,6 +476,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
   };
 
   const handlePrimaryLogin = (forceAccountPicker = false) => {
+    setErrorSource('auth');
     if (isMobileApp || isLocalhostMobile) {
       void handleOpenMobileChromeAuthBridge(forceAccountPicker);
       return;
@@ -495,11 +502,13 @@ export function AuthGate({ bridgeAuthError }: Props) {
   const handlePairingSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOnline) {
+      setErrorSource('pairing');
       setError('يرجى التأكد من اتصال الجهاز بالإنترنت لتفعيل رمز الربط السحابي.');
       return;
     }
     const decoded = decodeDesktopPairingCode(pairingCode);
     if (!decoded.ok || !decoded.payload) {
+      setErrorSource('pairing');
       setError(decoded.error || 'رمز الربط غير صالح.');
       return;
     }
@@ -519,6 +528,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
       updateActiveBridgeSession(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
+      setErrorSource('pairing');
       setError(
         /expired|invalid|credential/i.test(msg)
           ? 'انتهت صلاحية رمز الربط أو تم استخدامه مسبقاً. يرجى إنشاء رمز ربط جديد ولصقه هنا.'
@@ -538,7 +548,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
     {
       icon: FileText,
       title: 'فوترة آلية وسندات وتحويل بين الصناديق',
-      desc: 'إصدار الفواتير وسندات القبض والصرف والتحويل المباشر بين الصناديق والمحافظ مع الطباعة الحرارية وA4.',
+      desc: 'إصدار الفواتير وسندات القبض والصرف والتحويل المباشر بين الصناديق والمحافظ مع الطباعة الحرارية و\u2066A4\u2069.',
     },
     {
       icon: Smartphone,
@@ -740,39 +750,41 @@ export function AuthGate({ bridgeAuthError }: Props) {
             {error && (
               <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 leading-relaxed space-y-2.5">
                 <div>{error}</div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={busy || pairingBusy || !isOnline}
-                    onClick={() => handlePrimaryLogin(false)}
-                    className="flex-1 py-2 px-3 btn-gold rounded-lg text-xs font-extrabold transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    <span>إعادة المحاولة</span>
-                  </button>
-                  {isEmbeddedDesktop && isOnline && (
+                {errorSource === 'auth' && (
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busy || pairingBusy}
-                      onClick={() => void handleOpenDesktopAuthBridge(false)}
-                      className="flex-1 py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
+                      disabled={busy || pairingBusy || !isOnline}
+                      onClick={() => handlePrimaryLogin(false)}
+                      className="flex-1 min-h-[40px] py-2 px-3 btn-gold rounded-lg text-xs font-extrabold transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                     >
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      <span>فتح نافذة Google الآمنة</span>
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                      <span>إعادة المحاولة</span>
                     </button>
-                  )}
-                  {(isMobileApp || isPhone) && isOnline && (
-                    <button
-                      type="button"
-                      disabled={busy || pairingBusy}
-                      onClick={() => void handleOpenMobileChromeAuthBridge(false)}
-                      className="flex-1 py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      <span>فتح Chrome</span>
-                    </button>
-                  )}
-                </div>
+                    {isEmbeddedDesktop && isOnline && (
+                      <button
+                        type="button"
+                        disabled={busy || pairingBusy}
+                        onClick={() => void handleOpenDesktopAuthBridge(false)}
+                        className="flex-1 min-h-[40px] py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        <span>فتح نافذة Google الآمنة</span>
+                      </button>
+                    )}
+                    {(isMobileApp || isPhone) && isOnline && (
+                      <button
+                        type="button"
+                        disabled={busy || pairingBusy}
+                        onClick={() => void handleOpenMobileChromeAuthBridge(false)}
+                        className="flex-1 min-h-[40px] py-2 px-3 bg-[#171C28] hover:bg-[#1E2434] border border-[#D4AF37]/40 text-[#E5C158] rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        <span>فتح Chrome</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -804,6 +816,9 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   <textarea
                     rows={1}
                     dir="ltr"
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="none"
                     value={pairingCode}
                     onChange={(e) => setPairingCode(e.target.value)}
                     placeholder="AMH-PAIR-..."
@@ -813,7 +828,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   <button
                     type="submit"
                     disabled={pairingBusy || !pairingCode.trim() || !isOnline}
-                    className="w-full min-h-[40px] py-2 px-4 btn-gold rounded-lg text-xs font-extrabold transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+                    className="w-full min-h-[44px] py-2 px-4 btn-gold rounded-lg text-xs font-extrabold transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
                   >
                     <ShieldCheck className="w-4 h-4" />
                     <span>
@@ -830,7 +845,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   type="button"
                   onClick={() => handlePrimaryLogin(true)}
                   disabled={pairingBusy}
-                  className="text-xs text-[#9BA2B0] hover:text-[#E5C158] underline disabled:opacity-50 transition-colors"
+                  className="min-h-[40px] px-2 text-xs text-[#9BA2B0] hover:text-[#E5C158] underline disabled:opacity-50 transition-colors"
                 >
                   استخدام حساب Google آخر
                 </button>
@@ -839,7 +854,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                 <button
                   type="button"
                   onClick={() => setShowPairingBox(true)}
-                  className="text-xs text-[#E5C158] hover:underline font-bold"
+                  className="min-h-[40px] px-2 text-xs text-[#E5C158] hover:underline font-bold"
                 >
                   الدخول برمز الربط (AMH-PAIR)
                 </button>
@@ -848,7 +863,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                 <button
                   type="button"
                   onClick={() => setShowMobileCloudConfig((v) => !v)}
-                  className={`text-xs hover:underline font-bold ${
+                  className={`min-h-[40px] px-2 text-xs hover:underline font-bold ${
                     mobileUsesPreviewGate ? 'text-amber-400' : 'text-[#9BA2B0]'
                   }`}
                 >
@@ -880,7 +895,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
                 )}
                 <div className="flex items-center gap-1.5">
                   <input
-                    type="text"
+                    type="url"
                     dir="ltr"
                     value={mobileCloudUrlInput}
                     onChange={(e) => {
@@ -892,20 +907,30 @@ export function AuthGate({ bridgeAuthError }: Props) {
                   />
                   <button
                     type="submit"
-                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold shrink-0"
+                    className="min-h-[38px] px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold shrink-0"
                   >
                     حفظ
                   </button>
                 </div>
                 {mobileCloudUrlMsg && (
-                  <div className="text-[11px] text-emerald-300">{mobileCloudUrlMsg}</div>
+                  <div
+                    className={`text-[11px] ${
+                      mobileCloudUrlTone === 'error'
+                        ? 'text-rose-300'
+                        : mobileCloudUrlTone === 'warning'
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                    }`}
+                  >
+                    {mobileCloudUrlMsg}
+                  </div>
                 )}
               </form>
             )}
 
-            <div className="pt-2.5 border-t border-white/[0.07] text-xs text-[#9BA2B0] flex items-center justify-between">
+            <div className="pt-2.5 border-t border-white/[0.07] text-xs text-[#9BA2B0] flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
               <span>واجهة محلية 100%</span>
-              <span>·</span>
+              <span aria-hidden="true">·</span>
               <span>بيانات سحابية متطابقة بين الهاتف والكمبيوتر</span>
             </div>
           </div>
@@ -921,16 +946,19 @@ export function AuthGate({ bridgeAuthError }: Props) {
           </h1>
           <p className="text-sm sm:text-base text-[#D5D9E2] leading-relaxed max-w-2xl">
             يوفر نظام <strong className="text-[#E5C158] font-semibold">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</strong> واجهة
-            تنفيذية فورية مدمجة بالكامل على الكمبيوتر مع مزامنة بيانات سحابية موحدة ولحظية.
+            تنفيذية فورية مدمجة بالكامل مع مزامنة بيانات سحابية موحدة ولحظية بين الهاتف والكمبيوتر.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
-            {capabilities.map((cap) => {
+            {capabilities.map((cap, idx) => {
               const Icon = cap.icon;
+              const isLastOdd = capabilities.length % 2 === 1 && idx === capabilities.length - 1;
               return (
                 <div
                   key={cap.title}
-                  className="amh-interactive-card bg-[#12161F] border border-white/[0.08] hover:border-[#D4AF37]/45 rounded-xl p-4 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+                  className={`amh-interactive-card bg-[#12161F] border border-white/[0.08] hover:border-[#D4AF37]/45 rounded-xl p-4 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                    isLastOdd ? 'sm:col-span-2' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-2 text-[#F8F9FA] font-semibold text-sm">
                     <Icon className="w-4 h-4 text-[#E5C158] shrink-0" />
@@ -947,7 +975,7 @@ export function AuthGate({ bridgeAuthError }: Props) {
       <footer className="border-t border-white/[0.07] bg-[#12161F]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 text-xs text-[#9BA2B0] flex items-center justify-between gap-2">
           <span className="truncate">AMH — عبدالرحمن ظافر للهواتف الذكية ومستلزماتها</span>
-          <span className="font-mono-num shrink-0">2026</span>
+          <span className="font-mono-num shrink-0" dir="ltr">© {new Date().getFullYear()}</span>
         </div>
       </footer>
     </div>

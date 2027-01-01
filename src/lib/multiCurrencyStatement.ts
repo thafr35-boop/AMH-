@@ -432,8 +432,13 @@ export function formatInvoiceRemainingAccountBalanceLabel(
     undefined,
     parties
   );
-  const dirLabel = summary.direction === 'for_you' ? 'لكم' : 'عليكم';
-  return `إجمالي باقي الحساب (${dirLabel}): ${summary.text}`;
+  const dirLabel =
+    summary.direction === 'mixed'
+      ? ''
+      : summary.direction === 'for_you'
+      ? ' (لكم)'
+      : ' (عليكم)';
+  return `إجمالي باقي الحساب${dirLabel}: ${summary.text}`;
 }
 
 export function formatVoucherRemainingAccountBalanceLabel(
@@ -460,8 +465,13 @@ export function formatVoucherRemainingAccountBalanceLabel(
     voucher,
     parties
   );
-  const dirLabel = summary.direction === 'for_you' ? 'لكم' : 'عليكم';
-  return `إجمالي باقي الحساب (${dirLabel}): ${summary.text}`;
+  const dirLabel =
+    summary.direction === 'mixed'
+      ? ''
+      : summary.direction === 'for_you'
+      ? ' (لكم)'
+      : ' (عليكم)';
+  return `إجمالي باقي الحساب${dirLabel}: ${summary.text}`;
 }
 
 export function formatPartyMultiCurrencyRemainingSummary(
@@ -473,7 +483,7 @@ export function formatPartyMultiCurrencyRemainingSummary(
   allParties?: Party[]
 ): {
   text: string;
-  direction: 'on_you' | 'for_you';
+  direction: 'on_you' | 'for_you' | 'mixed';
   currencySummaries: CurrencyBalanceSummary[];
 } {
   const baseCur: CurrencyCode = settings.baseCurrency || 'YER';
@@ -525,7 +535,11 @@ export function formatPartyMultiCurrencyRemainingSummary(
     nonZero.length > 0 && nonZero.every((s) => s.closingBalance < -0.009);
   const allPositive =
     nonZero.length > 0 && nonZero.every((s) => s.closingBalance > 0.009);
-  const direction: 'on_you' | 'for_you' = allNegative ? 'for_you' : 'on_you';
+  const direction: 'on_you' | 'for_you' | 'mixed' = allNegative
+    ? 'for_you'
+    : allPositive || nonZero.length <= 1
+    ? 'on_you'
+    : 'mixed';
 
   const parts = activeOrNonZero.map((s) => {
     const val = Math.abs(s.closingBalance);
@@ -572,7 +586,8 @@ export function computeAccountMultiCurrencyBalances(
 ): Record<CurrencyCode, CurrencyBalanceSummary> {
   const baseCur: CurrencyCode = settings.baseCurrency || 'YER';
   const ratesMap = getEffectiveRates(settings);
-  const code = account?.code || accountCodeFallback || '';
+  const rawCode = account?.code || accountCodeFallback || '';
+  const code = rawCode === '1102' ? '1101' : rawCode;
   const forceYerOnly = isMainCashboxCode(code);
   const accCur: CurrencyCode = forceYerOnly ? 'YER' : account?.currency || baseCur;
   const isDebitNormal = !account || account.type === 'asset' || account.type === 'expense';
@@ -632,9 +647,9 @@ export function computeAccountMultiCurrencyBalances(
               ? linkedInv.exchangeRateAtTime
               : Number(linkedInv?.exchangeRate) || 0;
           const fx =
-            !line.currency && invRateAtTime > 0
+            (!line.currency || line.currency === linkedInv?.currency) && invRateAtTime > 0
               ? invRateAtTime
-              : !line.currency && vRateAtTime > 0
+              : (!line.currency || line.currency === v.currency) && vRateAtTime > 0
               ? vRateAtTime
               : lineCur === baseCur
               ? 1
@@ -661,7 +676,6 @@ export function computeAccountMultiCurrencyBalances(
       }
     }
   }
-  const totalPostedBaseDelta = totalPostedBaseDeltaCents / 100;
 
   let openingByCur: Record<CurrencyCode, number>;
   if (account?.openingBalances && typeof account.openingBalances === 'object') {
@@ -843,9 +857,9 @@ export function computeAllAccountsMultiCurrencyMap(
             ? linkedInv.exchangeRateAtTime
             : Number(linkedInv?.exchangeRate) || 0;
         const fx =
-          !line.currency && invRateAtTime > 0
+          (!line.currency || line.currency === linkedInv?.currency) && invRateAtTime > 0
             ? invRateAtTime
-            : !line.currency && vRateAtTime > 0
+            : (!line.currency || line.currency === v.currency) && vRateAtTime > 0
             ? vRateAtTime
             : lineCur === baseCur
             ? 1

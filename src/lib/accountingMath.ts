@@ -29,7 +29,7 @@ export function safeSum(values: readonly number[], decimals = 2): number {
   let scaled = 0;
   for (let i = 0; i < values.length; i++) {
     const n = Number(values[i]);
-    if (Number.isFinite(n)) scaled += Math.round(n * factor);
+    if (Number.isFinite(n)) scaled += Math.round((n + Number.EPSILON * Math.sign(n)) * factor);
   }
   return scaled / factor;
 }
@@ -44,7 +44,8 @@ export function parseSafeAmount(raw: string | number | null | undefined, decimal
   const normalized = String(raw)
     .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
     .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
-    .replace(/,/g, '')
+    .replace(/[\u066C\u00A0\s,]/g, '')
+    .replace(/\u066B/g, '.')
     .trim();
   const parsed = Number(normalized);
   return Number.isFinite(parsed) ? roundMoney(parsed, decimals) : 0;

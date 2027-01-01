@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 function resolveAndAutoBumpVersion(isBuild: boolean): string {
-  const metaPath = path.resolve(__dirname, 'version-meta.json');
+  const metaPath = path.resolve(import.meta.dirname, 'version-meta.json');
   let base = '2.23';
   let build = 0;
   try {
@@ -70,8 +70,8 @@ export default defineConfig(({command}) => {
           short_name: 'AMH محاسبة',
           description:
             'نظام AMH المتكامل للمحاسبة والمستودعات وإدارة محلات الإلكترونيات والهواتف الذكية وورش الصيانة وتتبع IMEI والتقسيط.',
-          theme_color: '#0369a1',
-          background_color: '#f8fafc',
+          theme_color: '#0B0D11',
+          background_color: '#0B0D11',
           display: 'standalone',
           orientation: 'any',
           dir: 'rtl',
@@ -216,8 +216,8 @@ export default defineConfig(({command}) => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -231,7 +231,7 @@ export default defineConfig(({command}) => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     build: {

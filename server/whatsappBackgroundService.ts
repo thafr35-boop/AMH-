@@ -160,10 +160,10 @@ export async function verifyFirebaseBearerToken(
     );
     if (!res.ok) return null;
     const data = (await res.json()) as {
-      users?: Array<{ localId?: string; email?: string; disabled?: boolean }>;
+      users?: Array<{ localId?: string; email?: string; disabled?: boolean; emailVerified?: boolean }>;
     };
     const user = data.users?.[0];
-    if (!user || !user.localId || user.disabled) return null;
+    if (!user || !user.localId || user.disabled || user.emailVerified === false) return null;
 
     const uid = user.localId;
     const email = user.email || '';

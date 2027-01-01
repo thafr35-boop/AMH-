@@ -83,7 +83,7 @@ export function decodeDesktopPairingCode(raw: string): {
   } catch {
     return {
       ok: false,
-      error: 'تنسيق رمز الربط غير صحيح. تأكد من نسخ الرمز بالكامل (يبدأ بـ AMH-PAIR-).',
+      error: 'تنسيق رمز الربط غير صحيح. تأكد من نسخ الرمز بالكامل (يبدأ بـ \u2066AMH-PAIR-\u2069).',
     };
   }
 }

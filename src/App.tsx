@@ -4256,12 +4256,10 @@ export default function App() {
             | undefined;
           if (!data || data.type !== 'AMH_AUTH_BRIDGE_TOKENS') return;
           try {
-            const parsedOrigin = new URL(event.origin);
             const matchesSession =
+              Boolean(session.bridgeOrigin) &&
               event.origin.replace(/\/+$/, '') === session.bridgeOrigin.replace(/\/+$/, '');
-            const isTrustedRunApp =
-              parsedOrigin.protocol === 'https:' && parsedOrigin.hostname.endsWith('.run.app');
-            if (!matchesSession && !isTrustedRunApp) return;
+            if (!matchesSession) return;
           } catch {
             return;
           }

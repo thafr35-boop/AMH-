@@ -103,6 +103,7 @@ export function computeProductWeightedAverageFromHistory(
   const relevant = allInvoices
     .filter(
       (inv) =>
+        (inv as { isDeleted?: boolean }).isDeleted !== true &&
         inv.status !== 'draft' &&
         inv.status !== 'cancelled' &&
         Array.isArray(inv.items) &&
@@ -122,8 +123,6 @@ export function computeProductWeightedAverageFromHistory(
   let firstSaleRecordedCost = 0;
 
   for (const inv of relevant) {
-    const fx = getInvoiceExchangeRateToBase(inv, settings);
-    const netFactor = inv.invoiceType === 'purchase' ? getPurchaseInvoiceNetFactor(inv) : 1;
     const matching = inv.items.filter((it) => it.productId === product.id);
     for (const it of matching) {
       const qty = Math.max(0, Number(it.qty) || 0);
@@ -132,11 +131,6 @@ export function computeProductWeightedAverageFromHistory(
       if (inv.invoiceType === 'purchase') {
         purchaseCount += 1;
         netInvoiceQtyDelta += qty;
-        convertToBaseExact(
-          Math.max(0, Number(it.unitPrice) || 0) * netFactor,
-          fx,
-          6
-        );
         if (firstPrePurchaseCost <= 0 && Number(it.costPrice) > 0) {
           firstPrePurchaseCost = Number(it.costPrice);
         }

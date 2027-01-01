@@ -486,12 +486,16 @@ export function buildInvoiceWhatsAppMessage(
         )
       : null;
 
-  const direction: 'on_you' | 'for_you' =
+  const direction: 'on_you' | 'for_you' | 'mixed' =
     overrides?.remainingDirection ??
     multiRemaining?.direction ??
     (overrides?.party && overrides.party.balance < 0 ? 'for_you' : 'on_you');
   const directionPhrase =
-    direction === 'for_you' ? 'إجمالي لكم' : 'إجمالي عليكم';
+    direction === 'mixed'
+      ? 'إجمالي باقي الحساب'
+      : direction === 'for_you'
+      ? 'إجمالي لكم'
+      : 'إجمالي عليكم';
 
   const computedTotalRemaining =
     overrides?.totalRemainingDueText !== undefined
@@ -602,12 +606,16 @@ export function buildVoucherWhatsAppMessage(
         )
       : null;
 
-  const direction: 'on_you' | 'for_you' =
+  const direction: 'on_you' | 'for_you' | 'mixed' =
     overrides?.remainingDirection ??
     multiRemaining?.direction ??
     (overrides?.party && overrides.party.balance < 0 ? 'for_you' : 'on_you');
   const directionPhrase =
-    direction === 'for_you' ? 'إجمالي لكم' : 'إجمالي عليكم';
+    direction === 'mixed'
+      ? 'إجمالي باقي الحساب'
+      : direction === 'for_you'
+      ? 'إجمالي لكم'
+      : 'إجمالي عليكم';
 
   const computedTotalRemaining =
     overrides?.totalRemainingDueText !== undefined

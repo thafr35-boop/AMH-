@@ -19,7 +19,7 @@ namespace amh {
 
 static constexpr const char* kAmhCppVersion = "2.51.0";
 #ifndef AMH_DEFAULT_CLOUD_ORIGIN
-#define AMH_DEFAULT_CLOUD_ORIGIN "https://ais-pre-c7rzelhpabxm7rzgk4m4bd-25640570767.europe-west2.run.app"
+#define AMH_DEFAULT_CLOUD_ORIGIN "https://amh-studio.ai.studio"
 #endif
 static constexpr const char* kPermanentProdOrigin = AMH_DEFAULT_CLOUD_ORIGIN;
 

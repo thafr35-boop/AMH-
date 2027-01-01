@@ -396,11 +396,14 @@ export function generateRandomSalt(): string {
  * where window.crypto.subtle may be unavailable.
  */
 function sha256FallbackHex(input: string): string {
-  const utf8 = unescape(encodeURIComponent(input));
-  const msgLen = utf8.length;
+  const utf8Bytes =
+    typeof TextEncoder !== 'undefined'
+      ? Array.from(new TextEncoder().encode(input))
+      : Array.from(input, (ch) => ch.charCodeAt(0) & 0xff);
+  const msgLen = utf8Bytes.length;
   const words: number[] = [];
   for (let i = 0; i < msgLen; i++) {
-    words[i >> 2] |= (utf8.charCodeAt(i) & 0xff) << (24 - (i % 4) * 8);
+    words[i >> 2] |= (utf8Bytes[i] & 0xff) << (24 - (i % 4) * 8);
   }
   words[msgLen >> 2] |= 0x80 << (24 - (msgLen % 4) * 8);
   words[(((msgLen + 8) >> 6) + 1) * 16 - 1] = msgLen * 8;
@@ -463,7 +466,7 @@ function sha256FallbackHex(input: string): string {
   return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
 }
 
-export async function hashStaffPassword(password: string, salt: string): Promise<string> {
+async function hashLegacySha256(password: string, salt: string): Promise<string> {
   const normalized = `amh_staff_v1:${salt}:${password}`;
   if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
     try {
@@ -479,19 +482,71 @@ export async function hashStaffPassword(password: string, salt: string): Promise
   return sha256FallbackHex(normalized);
 }
 
+async function hashPbkdf2Sha256(password: string, salt: string, iterations = 100000): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle || typeof TextEncoder === 'undefined') {
+    return null;
+  }
+  try {
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(`amh_staff_v2:${password}`),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode(`amh_salt:${salt}`),
+        iterations,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256
+    );
+    const hex = Array.from(new Uint8Array(derived))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `pbkdf2$${iterations}$${hex}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function hashStaffPassword(password: string, salt: string): Promise<string> {
+  const strong = await hashPbkdf2Sha256(password, salt, 100000);
+  if (strong) return strong;
+  return hashLegacySha256(password, salt);
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export async function verifyStaffPassword(
   password: string,
   salt: string | undefined,
   expectedHash: string | undefined
 ): Promise<boolean> {
   if (!salt || !expectedHash) return false;
-  const computed = await hashStaffPassword(password, salt);
-  if (computed.length !== expectedHash.length) return false;
-  let diff = 0;
-  for (let i = 0; i < computed.length; i++) {
-    diff |= computed.charCodeAt(i) ^ expectedHash.charCodeAt(i);
+  if (expectedHash.startsWith('pbkdf2$')) {
+    const parts = expectedHash.split('$');
+    const iterations = Number(parts[1]);
+    if (parts.length === 3 && Number.isFinite(iterations) && iterations >= 10000 && iterations <= 1000000) {
+      const computed = await hashPbkdf2Sha256(password, salt, iterations);
+      return computed ? timingSafeEqualStr(computed, expectedHash) : false;
+    }
+    return false;
   }
-  return diff === 0;
+  // Backward-compatible verification for existing v1 SHA-256 hashes stored in Firestore
+  const computed = await hashLegacySha256(password, salt);
+  return timingSafeEqualStr(computed, expectedHash);
 }
 
 const STAFF_SESSION_KEY_PREFIX = 'amh_active_staff_v1_';

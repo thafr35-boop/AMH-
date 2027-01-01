@@ -20,7 +20,7 @@ service cloud.firestore {
     }
 
     function isBootstrapAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'Thafr35@gmail.com';
+      return isVerifiedUser() && request.auth.token.email.lower() == 'thafr35@gmail.com';
     }
 
     function isAdmin() {
@@ -713,7 +713,8 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (existing().status != 'completed' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['paidTotal', 'remainingTotal', 'nextDueDate', 'status', 'schedule', 'recordedBy', 'isDeleted', 'deletedAt', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['paidTotal', 'remainingTotal', 'nextDueDate', 'status', 'schedule', 'recordedBy', 'isDeleted', 'deletedAt', 'updatedAt'])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'updatedAt'])
         );
       allow delete: if isVerifiedUser() && isValidId(installmentId) && (isOwner(existing()) || isAdmin());
     }
@@ -816,19 +817,16 @@ service cloud.firestore {
     }
 
     match /waSessions/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-      allow list: if isBootstrapAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
       allow create: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId
         && isValidWaSession(incoming()) && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin())
+      allow update: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId
         && isValidWaSession(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().updatedAt == request.time
-        && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['bundleGzipB64', 'connectedPhone', 'connectedName', 'fileCount', 'revision', 'updatedAt'])
-        );
-      allow delete: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+        && incoming().diff(existing()).affectedKeys().hasOnly(['bundleGzipB64', 'connectedPhone', 'connectedName', 'fileCount', 'revision', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
     }
 
     match /trashItems/{trashId} {
